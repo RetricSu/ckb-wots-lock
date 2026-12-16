@@ -24,6 +24,15 @@ ckb-wots-lock/
 └── Makefile
 ```
 
+## 四档抗量子方案对比定位
+
+| 方案 | 定位 | 签名大小 | 状态需求 |
+| :--- | :--- | :--- | :--- |
+| **本仓库 v1：RFC 8391 WOTS+** | 标准教学基线 / One-Off | `2,144 B` | 严格一次性 |
+| **本仓库 v2：One-Off WOTS+C** | 区块链极致剪枝 One-Off | **`292 B`** | 严格一次性 |
+| **[`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)** | 通用钱包（有状态 + 无状态灾备） | `324 B` / `2,568 B` | 日常有状态 |
+| **[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)** | 主网通用无状态钱包 | `7,856 B+` | 无状态 |
+
 ## 快速开始
 
 ### 1. 环境准备
@@ -49,7 +58,7 @@ make test
 - [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
 - [ ] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试。
 - [ ] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，补充 `ckb-testtool` 正常/篡改/多输入同 Group 测试，实测二进制体积与 CKB-VM cycles，并与 SHRINCS / SPHINCS+ 横向对比。
-- [ ] **M4 — 进阶方向探索**：Partial Sighash（免重签提费）及向 XMSS + CKB 链上状态计数器演进。
+- [ ] **M4 — 区块链实战适配（v2）**：实现极致剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（无需改动 CKB L1 即可实现免重签提费），输出四档实测 cycles 横向评测，并探索 XMSS + CKB 链上状态计数器。
 
 ## 文档索引
 

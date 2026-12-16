@@ -243,7 +243,22 @@ Offset   Length     Field
 
 推荐缓解策略：
 1. **CPFP（Child Pays For Parent）提费**：绝不修改并重签已广播的 WOTS+ 交易，而是用新交易花掉其 Output 来补贴手续费。
-2. **Partial Sighash（后续扩展方向）**：若把签名范围限制在当前 WOTS+ Cell 及其目标 Output（允许外部单独追加手续费 Input 与找零 Output），手续费不足时只需更换外部手续费 Cell 重新组包，无需重签 WOTS+。
+2. **Lock Script 级 Partial Sighash（无需改动 CKB Layer 1）**：
+   - 在 Bitcoin 中，`SIGHASH_*` 规则硬编码在 Layer 1 共识里；而在 **CKB 中，Layer 1 不规定 sighash 算法**——合约之所以默认锁死整笔交易，是因为脚本主动调用了 `load_tx_hash()`。
+   - 因此，完全可以在 **Lock Script 应用层**（不调 `load_tx_hash()`，仅通过 syscalls 哈希指定交易子集）实现类似 `SIGHASH_SINGLE | ANYONECANPAY` 的 Partial 模式：
+
+```text
+[WOTS+ 签名只锁死左半边]                  [热钱包/Sponsor 可无限次替换右半边]
+  Input[0]: WOTS+ Cell      ───┐          Input[1]: 热钱包手续费 Cell
+                               ├──► TX
+  Output[0]: 收款人 + 金额   ───┘          Output[1]: 热钱包找零（调低 = 加费）
+```
+
+   - **Partial 模式安全不变量**：
+     1. 必须绑定当前 `Source::GroupInput` 每个 Cell 的 `OutPoint`（`tx_hash + index`，防重放与防花错 Cell）、`CellOutput`、`CellData` 与 `since`；
+     2. 必须绑定索引对齐的目标 Output（`Output[i]`，并校验其确实存在，防止输入输出错位），锁死收款人 Lock 与精确金额/数据；
+     3. 必须绑定当前 Witness 的 `input_type` 与 `output_type`；
+     4. 故意放开后续追加的手续费 Input 与找零 Output——Mempool 卡单时只需更换外部手续费 Cell 重新组包广播，**WOTS+ 冷钱包私钥永远只签一次名**。
 
 ### 4.3 地址复用与 Script Group 语义
 
@@ -264,18 +279,19 @@ Offset   Length     Field
   - 最终承诺：`SHA256(pk_root || pub_seed)` **1 次**，加上 `CKB_TX_MESSAGE_ALL` 约数次 SHA-256。
   - 总计平均约 **~1,775 次 SHA-256**（最坏 ~3,280 次），远低于 CKB 单笔交易默认 cycles 上限，且无任何动态堆分配（zero-alloc）与 `unsafe` 代码。
 
-### 5.2 与 CKB 生态方案对比：RFC 8391 WOTS+ vs `shrincs-lock` (WOTS+C / SHRINCS) vs SPHINCS+
+### 5.2 四档抗量子方案对比：v1 (RFC 8391) vs v2 (One-Off WOTS+C) vs SHRINCS vs SPHINCS+
 
-| 维度 | **本规范：RFC 8391 WOTS+** | **[`XuJiandong/shrincs-lock`](https://github.com/XuJiandong/shrincs-lock)（WOTS+C / SHRINCS）** | **[`quantum-resistant-lock-script`](https://github.com/nervosnetwork/quantum-resistant-lock-script)（SPHINCS+）** |
-| :--- | :--- | :--- | :--- |
-| **定位** | One-Off 一次性 Lock / 教学原型 | 有状态主路径 + 无状态灾备的通用钱包锁（Testnet） | 无状态通用抗量子锁（Mainnet） |
-| **底层 WOTS 参数** | $n = 32, w = 16, len = 67$ | $n = 16, w = 256, len = 16$（WOTS+C） | FIPS 205（$n=16/24/32, w=16$） |
-| **防链路推进伪造** | 3 条 **Checksum 链** | 签名端多线程 **Grinding** 搜索 4B `ctr`，使字节和恒等于 `2040` | Checksum 链 |
-| **单步 Tweaked Hash** | RFC 8391 Robust（每步 3 次 SHA-256：`key`, `bm`, `F`） | 现代 Simple（预热 `pk_seed` 满块后，每步 **1 次** SHA-256） | Simple / Robust（FIPS 205 用 Simple） |
-| **公钥根压缩** | `L-tree`（66 次 `RAND_HASH`） | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | `L-tree` / `WOTS+ pk` 压缩 |
-| **签名大小** | **2,144 B** | 有状态 **324 B**（其中 WOTS+C 仅 **292 B**）；无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
-| **CKB-VM Cycles** | 待 M3 实测（纯 Rust `sha2`） | **9.5M**（有状态）/ **19.4M**（无状态，`ckb-opt-sha256`） | **11M ~ 150M** |
-| **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
+| 维度 | **本仓库 v1：RFC 8391 WOTS+** | **本仓库 v2：One-Off WOTS+C** | **[`XuJiandong/shrincs-lock`](https://github.com/XuJiandong/shrincs-lock)（SHRINCS）** | **[`quantum-resistant-lock-script`](https://github.com/nervosnetwork/quantum-resistant-lock-script)（SPHINCS+）** |
+| :--- | :--- | :--- | :--- | :--- |
+| **定位** | 标准教学基线 / One-Off | 区块链极致剪枝 One-Off | 有状态主路径 + 无状态灾备的通用钱包锁（Testnet） | 无状态通用抗量子锁（Mainnet） |
+| **底层 WOTS 参数** | $n = 32, w = 16, len = 67$ | $n = 16, w = 256, len = 16$ | $n = 16, w = 256, len = 16$（WOTS+C） | FIPS 205（$n=16/24/32, w=16$） |
+| **防链路推进伪造** | 3 条 **Checksum 链** | 4B **Grinding** 常量和（`2040`） | 签名端多线程 **Grinding** 常量和（`2040`） | Checksum 链 |
+| **单步 Tweaked Hash** | RFC 8391 Robust（3 次 SHA-256/步） | Simple（预热满块，**1 次** SHA-256/步） | Simple（预热 `pk_seed` 满块，**1 次** SHA-256/步） | Simple / Robust（FIPS 205 用 Simple） |
+| **公钥根压缩** | `L-tree`（66 次 `RAND_HASH`） | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | `L-tree` / `WOTS+ pk` 压缩 |
+| **签名大小** | **2,144 B** | **`292 B`** | 有状态 **324 B** / 无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
+| **状态需求** | 严格一次性 | 严格一次性 | 日常有状态（带无状态兜底） | 无状态 |
+| **CKB-VM Cycles** | 待 M3 实测（纯 Rust `sha2`） | 待 M4 实测（对比 `ckb-opt-sha256`） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
+| **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | 极简 Safe Rust（或对照 `ckb-opt-sha256`） | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
 
 #### 为什么 `shrincs-lock` 不直接采用 RFC 8391
 
@@ -285,13 +301,16 @@ Offset   Length     Field
 4. **`L-tree` 开销**：标准 XMSS 的 `L-tree` 需要 66 次 `RAND_HASH`（264 次 SHA-256）；`shrincs-lock` 直接单次哈希压缩全部叶节点。
 5. **定位不同**：`shrincs-lock` 面向生产钱包极致省空间、省 cycles；而 **`ckb-wots-lock` 刻意以最干净的 RFC 8391 为起点**，用零依赖的 Safe Rust 讲透 WOTS+ 原语、Checksum、Tweakable Hash 与防双签机制，作为理解 `SPHINCS+` 与 `SHRINCS` 的桥梁，同时服务极简 One-Off 场景。
 
-### 5.3 向 XMSS 演进路线
+### 5.3 演进路线（v1 → v2 → v3 / XMSS）
 
-在当前 `WOTSP-SHA2_256` 基础就绪后，向完整 **XMSS** 演进的路径非常直接：
-1. 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，树的根哈希作为 `lock.args`。
-2. 在 `ADRS` 中启用 `ots_address = leaf_index` 与 `ltree_address = leaf_index`。
-3. Witness 中在 WOTS+ 签名后追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`（例如树高 $h = 10$ 支持 1,024 次签名，仅多 324 字节）。
-4. **CKB 特色状态管理**：可进一步探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`，从共识层杜绝客户端备份回滚导致的 WOTS+ 叶子复用。
+1. **v1 — 标准教学基线（M2 ~ M3）**：
+   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与双签伪造演示测试，给出真实 CKB-VM cycles 基准。
+2. **v2 — 区块链实战适配（M4）**：
+   - **One-Off `WOTS+C`（`292 B`）**：引入 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩，实现体积小于 SHRINCS（`324 B`）且完全无状态的极限 One-Off 锁，并同场对比纯 Rust `sha2` 与 `ckb-opt-sha256`。
+   - **纯合约层 Partial Sighash**：基于 Lock Script 自主控制签名覆盖范围（不改 L1），提供 `SIGHASH_SINGLE | ANYONECANPAY` 模式，彻底解决 One-Off 锁在 Mempool 中“提费不敢重签”的实战痛点。
+3. **v3 — 向 XMSS 演进探索**：
+   - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`（树高 $h = 10$ 支持 1,024 次签名，仅多 324 字节）。
+   - **CKB 特色状态管理**：探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`，与 `shrincs-lock` 的“本地状态 + 无状态灾备”路线形成机制对照。
 
 ---
 
