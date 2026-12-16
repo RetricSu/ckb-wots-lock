@@ -1,0 +1,290 @@
+import type {
+  DeploymentConfig,
+  DualChainInspection,
+  SighashMode,
+  TxOnChainStatus,
+  VaultChainStatus,
+  VaultInfo,
+  VaultVariant,
+  WalletSnapshot,
+} from "./types";
+
+/**
+ * Browser-only UI preview mode active strictly under `vite dev` when Tauri runtime
+ * globals are absent. Production desktop bundles always execute real Tauri IPC & RPC calls.
+ */
+export const isBrowserPreview = (): boolean =>
+  import.meta.env.DEV &&
+  typeof window !== "undefined" &&
+  !("__TAURI_INTERNALS__" in window);
+
+export const PREVIEW_SPONSOR_ADDRESS =
+  "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvwg2cen8extgq8s5puft8vf40px3f599cytcyd8";
+export const PREVIEW_SPONSOR_BALANCE = 50_544_9928_6375n;
+export const PREVIEW_TIP_BLOCK = "23407190";
+
+export const PREVIEW_DEPLOYMENTS: DeploymentConfig[] = [
+  {
+    network: "testnet",
+    variant: "wots-c",
+    rpcUrl: "https://testnet.ckb.dev/rpc",
+    explorerTxBaseUrl: "https://pudge.explorer.nervos.org/transaction/",
+    codeHash: "0xfe32c5bdcafb95d3f314a3856eda0c9a0c5c1db678b66918c7874b678695947f",
+    hashType: "type",
+    depTxHash: "0xa6bd7e6216e5429da0c6a095875b9c8297bab37d5d53612f9f7ec01b37069d53",
+    depIndex: 0,
+    depType: "code",
+  },
+  {
+    network: "devnet",
+    variant: "wots-c",
+    rpcUrl: "http://127.0.0.1:8114",
+    explorerTxBaseUrl: null,
+    codeHash: "0x6d7d04d47d07f25cc57a82eeda86df2757c3fe6606637ef60cbe88cb713fe335",
+    hashType: "type",
+    depTxHash: "0x2d47177a43b9adb805088d08f5d50f582233a1287f1ce57dded5af14ab68f0b4",
+    depIndex: 0,
+    depType: "code",
+  },
+  {
+    network: "devnet",
+    variant: "wots-plus",
+    rpcUrl: "http://127.0.0.1:8114",
+    explorerTxBaseUrl: null,
+    codeHash: "0xd392417d1db347c2b7e0b208d4751490649c80f61bdb135815bce3b989990690",
+    hashType: "type",
+    depTxHash: "0x4bfe86050e7f4dc3456fd02fd631051ddc8c6b732db600d54bb4b6c6a7154da0",
+    depIndex: 0,
+    depType: "code",
+  },
+];
+
+export interface PreviewVaultState {
+  info: VaultInfo;
+  address: string;
+  chainStatus: VaultChainStatus;
+  txStatus: TxOnChainStatus;
+}
+
+const PREVIEW_DIGEST_A =
+  "0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427bbc";
+const PREVIEW_DIGEST_B =
+  "0x7f4c9a18e2b50361d9c4f281a60e374d1b85f2c96a4103e7d8c21a90e3b47f12";
+
+export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultState[]> {
+  return {
+    "wots-c": [
+      {
+        info: {
+          index: 0,
+          variant: "wots-c",
+          lockArgsHex:
+            "0x9e348a10c4f82e71b30562d917440bc1f02a63d8e71a99c3810644a9c2817f04",
+          pkRootHex: "0xf02a63d8e71a99c3810644a9c2817f04",
+          pubSeedHex: "0x9e348a10c4f82e71b30562d917440bc1",
+          burnRecord: null,
+        },
+        address:
+          "ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287qtwcezjz6lx76plqg3zr3f58v39eduuenjyf8643ldj6llz4prge5zzfx8l",
+        chainStatus: {
+          lifecycle: "FUNDED",
+          balanceShannons: 15_000_000_000n,
+          liveCellCount: 1,
+          historyTxHashes: [
+            "0xddbd6d121622fa2d697e2577391e89c1174ea717641a476751d883a1f8569884",
+          ],
+        },
+        txStatus: "unknown",
+      },
+      {
+        info: {
+          index: 1,
+          variant: "wots-c",
+          lockArgsHex:
+            "0x3c91a47d2f0e8815b4c2619e08d37f12a7e5c0139b4f218c6e0d33a18f2b9c71",
+          pkRootHex: "0xa7e5c0139b4f218c6e0d33a18f2b9c71",
+          pubSeedHex: "0x3c91a47d2f0e8815b4c2619e08d37f12",
+          burnRecord: null,
+        },
+        address:
+          "ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287qduy7ffvqxqwcd85nh2u24ylhy8fxv6ak3j3s7ke3xuypyyss29zymv025s",
+        chainStatus: {
+          lifecycle: "UNUSED",
+          balanceShannons: 0n,
+          liveCellCount: 0,
+          historyTxHashes: [],
+        },
+        txStatus: "unknown",
+      },
+      {
+        info: {
+          index: 2,
+          variant: "wots-c",
+          lockArgsHex:
+            "0x58b0e2194f1c73a8d6029e4f11c8a530d9e471b23a08fc551e92a077b3d6e19a",
+          pkRootHex: "0xd9e471b23a08fc551e92a077b3d6e19a",
+          pubSeedHex: "0x58b0e2194f1c73a8d6029e4f11c8a530",
+          burnRecord: {
+            index: 2,
+            messageDigestHex: PREVIEW_DIGEST_A,
+            txHash:
+              "0x36e39815cad7c5bd7e265939aa7e3dfc60a428a790f89463a3264a90dbe19da7",
+            destination: PREVIEW_SPONSOR_ADDRESS,
+            cycles: 11_444_597,
+            witnessBytes: 293,
+            signedAtUnix: 1797415200,
+            variant: "wots-c",
+            sighashMode: "partial",
+            witnessLockHex: `0x01${"ab".repeat(292)}`,
+            ctr: 1389,
+            bumpCount: 0,
+            lastFeeShannons: 2000,
+            partialInputs: [
+              {
+                txHash:
+                  "0x14f579c08fc022942956d53fe2b8a1c29a49e3f596c5bcaabe353013ac1a2143",
+                index: 0,
+                capacityShannons: "15000000000",
+                outputDataHex: "0x",
+              },
+            ],
+            partialOutputShannons: "15000000000",
+          },
+        },
+        address:
+          "ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287qw78ukpsrhqfayr0j834e0tp5dw0schf6ncljngzx22vydclwrw7sz86cfs",
+        chainStatus: {
+          lifecycle: "BURNED",
+          balanceShannons: 0n,
+          liveCellCount: 0,
+          historyTxHashes: [
+            "0x36e39815cad7c5bd7e265939aa7e3dfc60a428a790f89463a3264a90dbe19da7",
+          ],
+        },
+        txStatus: "pending",
+      },
+      {
+        info: {
+          index: 3,
+          variant: "wots-c",
+          lockArgsHex:
+            "0x8177fa20c3b905e4192a4c8d30e1b57249a203e8c6712d9504b8fa12c70e33d8",
+          pkRootHex: "0x49a203e8c6712d9504b8fa12c70e33d8",
+          pubSeedHex: "0x8177fa20c3b905e4192a4c8d30e1b572",
+          burnRecord: {
+            index: 3,
+            messageDigestHex: PREVIEW_DIGEST_B,
+            txHash:
+              "0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8",
+            destination: PREVIEW_SPONSOR_ADDRESS,
+            cycles: 9_793_226,
+            witnessBytes: 292,
+            signedAtUnix: 1797414900,
+            variant: "wots-c",
+            sighashMode: "all",
+            witnessLockHex: `0x${"cd".repeat(292)}`,
+            ctr: 1063,
+            bumpCount: 0,
+            lastFeeShannons: 1164,
+            partialInputs: [],
+            partialOutputShannons: null,
+          },
+        },
+        address:
+          "ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287q28t5k5r0y3m4w2m79d8e5r7y3m9p6v0q2s4w6n8r2t5y7u9i1o3p5a7z2k4p3",
+        chainStatus: {
+          lifecycle: "BURNED",
+          balanceShannons: 0n,
+          liveCellCount: 0,
+          historyTxHashes: [
+            "0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8",
+          ],
+        },
+        txStatus: "committed",
+      },
+    ],
+    "wots-plus": [
+      {
+        info: {
+          index: 0,
+          variant: "wots-plus",
+          lockArgsHex:
+            "0x77b1a92e04cd88103b9f54e2c619a8037f40e1925c8a31d6f0b9e24c17a53308",
+          pkRootHex:
+            "0x11c48f20e7395a0bc621d8e4790f12a54b608e33d92a7c185e40f91b2c683d04",
+          pubSeedHex:
+            "0x90a1c7b2f834e61509c3d418e7b2a560f13d8274c90e6a1583b72f40d619c8e2",
+          burnRecord: null,
+        },
+        address:
+          "ckt1qrdeyfqrn3w89k2l0v4m8n6p2q4r6s8t0u2v4w6x8y0z2a4c6e8g0j2l4n6p8r0t2v4x6z8a0c2e4g6j8l0n2p4r6t8v0x2z4a6c8e0g2j4l6n8p",
+        chainStatus: {
+          lifecycle: "FUNDED",
+          balanceShannons: 50_000_000_000n,
+          liveCellCount: 1,
+          historyTxHashes: [],
+        },
+        txStatus: "unknown",
+      },
+    ],
+  };
+}
+
+export function previewToSnapshot(
+  items: PreviewVaultState[],
+): WalletSnapshot {
+  return {
+    masterSeedHex:
+      "0x6b2f94c018d3e7a455b02c891f7a3e649d108c2b7e5f4a901c83e6d520b4f819",
+    vaults: items.map((v) => v.info),
+  };
+}
+
+export function buildPreviewDualInspection(
+  digestHex: string,
+  partial: boolean,
+  ctr = 1063,
+): DualChainInspection {
+  // Deterministic 16-byte set summing strictly to SWN = 2040
+  const v2Digits = [184, 72, 219, 95, 146, 61, 203, 118, 44, 175, 130, 88, 169, 102, 193, 43];
+  const nibbleHex = digestHex.replace(/^0x/, "").padEnd(64, "a").slice(0, 64);
+  const messageDigits = Array.from({ length: 64 }, (_, i) =>
+    Number.parseInt(nibbleHex[i] ?? "0", 16),
+  );
+  const sumMsg = messageDigits.reduce((acc, d) => acc + d, 0);
+  const csum = 64 * 15 - sumMsg;
+  const checksumDigits = [(csum >> 8) & 0xf, (csum >> 4) & 0xf, csum & 0xf];
+  const signSteps = sumMsg + checksumDigits.reduce((a, b) => a + b, 0);
+  const recoverySteps = 1005 - signSteps;
+
+  return {
+    v1: {
+      messageDigestHex: digestHex,
+      messageDigits,
+      checksumDigits,
+      checksumValue: csum,
+      signSteps,
+      recoverySteps,
+      estSha256Calls: recoverySteps * 3 + 66 * 4 + 1,
+      sigBytes: 2144,
+      witnessLockBytes: partial ? 2177 : 2176,
+    },
+    v2: {
+      messageDigestHex: digestHex,
+      digits: v2Digits,
+      ctr,
+      constantSum: 2040,
+      signSteps: 2040,
+      recoverySteps: 2040,
+      estSha256Calls: 2043,
+      sigBytes: 292,
+      witnessLockBytes: partial ? 293 : 292,
+    },
+  };
+}
+
+export function buildPreviewDigest(vaultIndex: number, mode: SighashMode): string {
+  return mode === "partial"
+    ? `0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427b${vaultIndex}c`
+    : `0x7f4c9a18e2b50361d9c4f281a60e374d1b85f2c96a4103e7d8c21a90e3b47f${vaultIndex}2`;
+}

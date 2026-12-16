@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "WOTS+ One-Off Vault",
+  "productName": "WOTS One-Off Vault",
   "version": "0.1.0",
   "identifier": "org.nervos.wotsvault",
   "build": {
@@ -12,9 +12,9 @@
   "app": {
     "windows": [
       {
-        "title": "WOTS+ One-Off Vault",
-        "width": 1240,
-        "height": 840,
+        "title": "WOTS One-Off Vault",
+        "width": 1280,
+        "height": 860,
         "minWidth": 960,
         "minHeight": 680
       }
