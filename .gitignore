@@ -2,3 +2,7 @@
 /target
 /tests/failed_txs
 /Cargo.lock
+/apps/wots-vault/node_modules
+/apps/wots-vault/dist
+/apps/wots-vault/src-tauri/target
+/apps/wots-vault/src-tauri/gen

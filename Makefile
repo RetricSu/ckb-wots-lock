@@ -145,6 +145,9 @@ generate-native-simulator:
 prepare:
 	rustup target add riscv64imac-unknown-none-elf
 
+deploy-devnet: build
+	offckb deploy --network devnet --target build/release/wots-plus-lock -o deployment --type-id -y
+
 # Generate checksum info for reproducible build
 CHECKSUM_FILE := build/checksums-$(MODE).txt
 checksum: build
@@ -284,5 +287,5 @@ coverage-install:
 coverage-clean:
 	rm -rf $(COVERAGE_DIR)
 
-.PHONY: build test check clippy fmt cargo clean prepare checksum \
+.PHONY: build test check clippy fmt cargo clean prepare deploy-devnet checksum \
         build-sim build-sim-cov coverage-run-tests coverage coverage-html coverage-lcov coverage-install coverage-clean

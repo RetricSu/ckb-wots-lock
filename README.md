@@ -2,7 +2,7 @@
 
 基于 **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** 的 Nervos CKB 一次性抗量子 Lock Script（Rust 原型工程）。
 
-> **当前状态**：已完成 **M1 ~ M3**（`crates/wots-plus` RFC 8391 核心库 + `XMSS/xmss-reference` 官方 KAT 全字节通过、`contracts/wots-plus-lock` SHA-256 `CKB_TX_MESSAGE_ALL` 链上验证 + Layer 2/3 全量测试通过），ELF 体积 **65.77 KiB**、单输入 **15.2M cycles**。
+> **当前状态**：已完成 **M1 ~ M4（Devnet 狗粮闭环）**——`crates/wots-plus` 已过官方 `xmss-reference` KAT、`contracts/wots-plus-lock` 已部署至 `offckb` devnet，并完成 **`apps/wots-vault`（Tauri v2 + CCC）桌面钱包 v1** 真实 Devnet 注资与 Sweep 扫空验证（实测 **15,981,962 cycles**）。
 
 ## 为什么做这个项目
 
@@ -17,6 +17,9 @@ ckb-wots-lock/
 │   └── wots-plus/            # 纯 no_std / 0 unsafe / 0 alloc RFC 8391 WOTS+ (SHA2-256) 核心库与官方 KAT
 ├── contracts/
 │   └── wots-plus-lock/       # CKB Lock Script 合约（流式 RFC 446 CKB_TX_MESSAGE_ALL + WOTS+ 验签）
+├── apps/
+│   └── wots-vault/           # Tauri v2 + React + CCC One-Off Vault 桌面钱包与哈希链原理透视
+├── deployment/               # offckb 部署记录（devnet scripts.json / migrations）
 ├── scripts/
 │   └── verify_rfc446.py      # 独立 Python RFC 446 摘要与 Molecule WitnessArgs 交叉验算脚本
 ├── tests/                    # ckb-testtool Layer 2/3 集成测试与 cycles 基准测试
@@ -56,13 +59,28 @@ make build
 make test CARGO_ARGS="-- --nocapture"
 ```
 
+### 3. Devnet 部署与启动桌面钱包（Dogfooding）
+
+```bash
+# 1) 启动 offckb 本地 devnet（若尚未启动）
+offckb node
+
+# 2) 构建并部署 wots-plus-lock（Type ID）到 devnet
+make deploy-devnet
+
+# 3) 启动 Tauri v2 One-Off Vault 桌面钱包
+cd apps/wots-vault
+pnpm install
+pnpm tauri dev
+```
+
 ## 里程碑规划
 
 - [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
 - [x] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试（含 `XMSS/xmss-reference` 官方 KAT 全字节比对）。
-- [x] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，完成 `ckb-testtool` 全错误码/32KB 流式边界/输入篡改/多输入同 Group 测试与独立 Python 互验，实测 ELF 体积 **65.77 KiB**、CKB-VM **15.2M ~ 18.7M cycles**（Pudge Testnet 实弹部署可按需执行）。
-- [ ] **M4 — 区块链实战适配（v2）**：实现极致剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（无需改动 CKB L1 即可实现免重签提费），输出四档实测 cycles 横向评测，并探索 XMSS + CKB 链上状态计数器。
-- [ ] **M5 — 桌面端 One-Off Vault 钱包（Tauri v2 + CCC）**：实现真正可用的抗量子一次性保险库钱包（`Unused → Funded → Burned` 不可逆状态机、一等公民 Partial Sighash 提费、哈希链原理透视 Inspect 视图），并在 Phase 2 接入 CCC Remote Signing（带禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏）。
+- [x] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，完成 `ckb-testtool` 全错误码/32KB 流式边界/输入篡改/多输入同 Group 测试与独立 Python 互验，实测 ELF 体积 **65.77 KiB**、CKB-VM **15.2M ~ 18.7M cycles**。
+- [x] **M4 — Devnet 狗粮闭环与桌面端 `One-Off Vault` v1（Tauri v2 + CCC）**：通过 `offckb` 部署至本地 devnet，完成桌面钱包（`Unused → Funded → Burned` 不可逆生命周期锁、Devnet 一键注资、Sweep 扫空、67 链原理透视 Inspect 视图），并在真实 devnet 节点完成全流程 E2E 验证（**15,981,962 cycles**）。
+- [ ] **M5 — 区块链实战升级（v2）+ CCC Remote Signing + Testnet 部署**：实现极限剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（免重签提费），同步升级桌面钱包 Bump Fee、接入 CCC Remote Signing（带禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏），部署至 **Pudge Testnet** 并输出四档实测对比表。
 
 ## 文档索引
 
