@@ -2,7 +2,7 @@
 
 基于 **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** 与极限剪枝 **One-Off `WOTS+C`（292 B）** 的 Nervos CKB 一次性抗量子 Lock Script 工程。
 
-> **当前状态**：已完成 **M1 ~ M6**——v2 **`wots-c-lock`（Type ID，纯 release `47.37 KiB`）已部署至 CKB Pudge Testnet**，并在真实测试网节点完成 **单输入（`9,793,226` cycles）**、**多输入同 Script Group（`9,802,454` cycles）** 与 **Partial Sighash 293 B RBF 免重签 250x 提费替代（`11,452,227` cycles，含 Sponsor `secp256k1`）** 全套实弹回归。
+> **当前状态**：已完成 **M1 ~ M7**——v2 `wots-c-lock`（Type ID，`47.37 KiB`）已部署至 CKB Pudge Testnet 并完成实弹回归；[`apps/wots-vault`](apps/wots-vault) 桌面端已完成 **Testnet / Devnet 一键切换**、**v2/v1 双版本支持**、**Partial Sighash 免重签一键 Bump Fee** 以及 **v1 vs v2 哈希链对比透视**。
 
 ## 为什么做这个项目
 
@@ -94,7 +94,7 @@ pnpm tauri dev
 - [x] **M4 — Devnet 狗粮闭环与桌面端 `One-Off Vault` v1（Tauri v2 + CCC）**：通过 `offckb` 部署至本地 devnet，完成桌面钱包（`Unused → Funded → Burned` 不可逆生命周期锁、Devnet 一键注资、Sweep 扫空、67 链原理透视 Inspect 视图），并在真实 devnet 节点完成全流程 E2E 验证（**15,981,962 cycles**）。
 - [x] **M5 — 协议层区块链实战升级（v2：`WOTS+C` + Partial Sighash）**：实现极限剪枝 **One-Off `WOTS+C`（292 B）**（与 `XuJiandong/shrincs-rs` 100 组差分互验全绿）与纯合约层 **Partial Sighash**（免重签提费，无需改动 CKB L1），在 `ckb-testtool` 与 `offckb` devnet 跑通真实 E2E 并产出四档实测 cycles 对比表。
 - [x] **M6 — Pudge Testnet 部署与实弹回归**：将主力合约 v2 `wots-c-lock`（Type ID，`47.37 KiB`）部署至 **CKB Pudge Testnet**，完成真实节点上的单输入（`9,793,226 cycles`）、多输入同 Group（`9,802,454 cycles`）以及 Partial Sighash 替换手续费 RBF 重发（`txB = 0x8ba362b1...`，`11,452,227 cycles`）实弹回归验证（供后续 `apps/wots-vault` 对接）。
-- [ ] **M7 — 桌面应用打磨（App Refining）**：打磨 `apps/wots-vault` 交互体验、支持 Devnet / Testnet 网络切换、钱包内一键 Partial Sighash **Bump Fee（免重签提费）**，以及 v1（2,144 B）与 v2（292 B）Inspector 对比视图。
+- [x] **M7 — 桌面应用打磨（App Refining）**：完成 `apps/wots-vault` 精修（浅色档案仪器风格 OKLCH UI、Pudge Testnet / Devnet 与 v2/v1 双版本切换、已持久化冻结签名的钱包内一键 Partial Sighash **Bump Fee**，以及 **v1 vs v2 哈希链双模对比透视**）。
 - [ ] **M8 — CCC Remote Signing 集成**：实现 `SignerCkbWots*` 适配器并通过 `@ckb-ccc/core` `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 接入远程签名，强制落地禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏。
 
 ## 文档索引

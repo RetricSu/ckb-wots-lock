@@ -169,6 +169,35 @@ pub fn keygen(sk_seed: &[u8; N], pk_seed: &[u8; N]) -> ([u8; N], [u8; LOCK_ARGS_
     (pk_root, lock_args)
 }
 
+/// Grinds `ctr` using public parameters `(pk_seed, pk_root, r, msg)` until the 16 digits
+/// sum to `SWN = 2040`, returning `(ctr, digits)`.
+pub fn grind_preview(
+    pk_seed: &[u8; N],
+    pk_root: &[u8; N],
+    r: &[u8; R_LEN],
+    msg: &[u8],
+) -> Option<(u32, [u8; L])> {
+    let base = base_ctx(pk_seed);
+    let mut adrs = Adrs::default();
+    let digest = hash_message(&base, &mut adrs, r, pk_root, msg);
+
+    adrs.set_type_and_clear(SF_WOTS_GRIND);
+    let mut grind_prefix = base;
+    grind_prefix.update(adrs.bytes);
+    grind_prefix.update(digest);
+
+    for ctr in 0..=u32::MAX {
+        let mut ctx = grind_prefix.clone();
+        ctx.update(ctr.to_be_bytes());
+        let digits = finalize_16(ctx);
+        let sum: u32 = digits.iter().map(|&b| b as u32).sum();
+        if sum == SWN {
+            return Some((ctr, digits));
+        }
+    }
+    None
+}
+
 /// Signs `msg` using an explicit 32-byte randomizer `r`, grinding `ctr` until the 16 digits
 /// sum to `SWN = 2040`.
 ///
@@ -181,28 +210,9 @@ pub fn sign_with_randomizer(
     msg: &[u8],
 ) -> Option<([u8; SIG_BYTES], u32)> {
     let (pk_root, _) = keygen(sk_seed, pk_seed);
+    let (ctr, digits) = grind_preview(pk_seed, &pk_root, r, msg)?;
     let base = base_ctx(pk_seed);
     let mut adrs = Adrs::default();
-
-    let digest = hash_message(&base, &mut adrs, r, &pk_root, msg);
-
-    adrs.set_type_and_clear(SF_WOTS_GRIND);
-    let mut grind_prefix = base.clone();
-    grind_prefix.update(adrs.bytes);
-    grind_prefix.update(digest);
-
-    let mut found: Option<(u32, [u8; L])> = None;
-    for ctr in 0..=u32::MAX {
-        let mut ctx = grind_prefix.clone();
-        ctx.update(ctr.to_be_bytes());
-        let digits = finalize_16(ctx);
-        let sum: u32 = digits.iter().map(|&b| b as u32).sum();
-        if sum == SWN {
-            found = Some((ctr, digits));
-            break;
-        }
-    }
-    let (ctr, digits) = found?;
 
     let mut sig = [0u8; SIG_BYTES];
     sig[..R_LEN].copy_from_slice(r);

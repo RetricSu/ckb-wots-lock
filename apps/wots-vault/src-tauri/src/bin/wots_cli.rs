@@ -1,25 +1,8 @@
-use sha2::{Digest, Sha256};
 use std::env;
 use wots_plus::{encode_witness_lock, keygen, sign, wots_c};
-use wots_vault_lib::vault::{decode_hex_32, derive_vault_seeds, encode_0x};
-
-fn derive_wots_c_seeds(
-    master: &[u8; 32],
-    index: u32,
-) -> ([u8; wots_c::N], [u8; wots_c::N], [u8; wots_c::R_LEN]) {
-    let (sk32, pk32) = derive_vault_seeds(master, index);
-    let mut sk = [0u8; wots_c::N];
-    let mut pk = [0u8; wots_c::N];
-    sk.copy_from_slice(&sk32[..wots_c::N]);
-    pk.copy_from_slice(&pk32[..wots_c::N]);
-
-    let mut r_h = Sha256::new();
-    r_h.update(b"ckb-wots-c-rand-v1");
-    r_h.update(master);
-    r_h.update(index.to_be_bytes());
-    let r: [u8; wots_c::R_LEN] = r_h.finalize().into();
-    (sk, pk, r)
-}
+use wots_vault_lib::vault::{
+    decode_hex_32, derive_vault_seeds, derive_wots_c_seeds, encode_0x,
+};
 
 fn main() {
     let args: Vec<String> = env::args().collect();

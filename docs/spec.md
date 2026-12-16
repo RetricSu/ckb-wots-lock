@@ -354,8 +354,8 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
      - 单输入 `All`（292 B）：`0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8`（`9,793,226 cycles`）；
      - 多输入同 Script Group（292 B）：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）；
      - Partial Sighash Bump Fee（293 B）：单次签名后广播 `txA`（`0x36e39815...`，`2,000` shannons，`11,444,597 cycles`），未重签 WOTS+C 直接替换 Sponsor 广播 `txB`（`0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`，`500,000` shannons，`11,452,227 cycles`），成功 RBF 覆盖 `txA` 并上链确认。
-5. **桌面应用打磨（M7） & CCC Remote Signing（M8）**：
-   - 先在 M7 精修 `apps/wots-vault`（支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee、v1/v2 对比 Inspect 视图）；再在 M8 接入 CCC Remote Signing 与 3 条单签安全护栏。
+5. **桌面应用打磨（M7，已完成） & CCC Remote Signing（M8）**：
+   - M7 已在 `apps/wots-vault` 落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1 `wots-plus-lock`）、基于冻结 Witness 持久化的一键 Partial Sighash Bump Fee 与 Dual Chain Inspector；接下来在 M8 接入 CCC Remote Signing 与 3 条单签安全护栏。
 6. **远期探索 — 向 XMSS 演进（v3）**：
    - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`；并探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`。
 
@@ -365,10 +365,10 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 
 - **技术栈**：**Tauri v2**（Rust 后端直接复用本仓库 `crates/wots-plus`，零重复密码学实现）+ React/Vite + **CCC（`@ckb-ccc/core`）**。
 - **钱包 v1（M4，已完成）**：严格不可逆生命周期状态机（`Unused → Funded → Burned`）、Devnet 注资与 Sweep 扫空、67 条哈希链原理透视面板（Inspect View）。
-- **钱包 v2 精修（M7）**：
-  1. **Devnet / Pudge Testnet 网络切换**与多资产/交易详情打磨；
-  2. **一等公民 Partial Sighash 提费（Bump Fee）**：签发 WOTS+ 时支持 Lock Script 级 Partial Sighash（仅锁死本 Vault Input + 收款目标 Output），手续费由外部热钱包/手续费 Cell 独立拼装。网络拥堵时可在钱包内直接替换手续费 Cell 重发交易，**WOTS+ 密钥全程只签一次**；
-  3. **v1 / v2 Inspector 对比**：同时支持 RFC 8391（`2,144 B` Checksum 链）与 `WOTS+C`（`292 B` Grinding 计数器）可视化透视。
+- **钱包 v2 精修（M7，已完成）**：
+  1. **Pudge Testnet / Devnet 与 v2/v1 切换**：自动读取 `deployment/scripts.json` 中的 `testnet` 与 `devnet` 部署记录，支持 Sponsor 余额/地址管理与 Pudge Explorer 直链；
+  2. **一等公民 Partial Sighash 提费（Bump Fee）**：`WalletState` 在首次签名时持久化冻结的 `witnessLockHex`（293 B / 2,177 B）与 `partialInputs`，支持在 `BURNED` 回执面板中直接更换外部 Sponsor 手续费多次提费重发，**WOTS 密钥全程零二次接触**；
+  3. **v1 / v2 Dual Inspector 对比**：新增 `DualChainInspection` 与 16 链字节视图（`ctr` + `SWN=2040`）、67 链 RFC 8391 视图及同摘要对比表。
 - **CCC Remote Signing 集成（M8）**：
   - 参考 [`ckb-devrel/ccc#667`](https://github.com/ckb-devrel/ccc/pull/667)（`@ckb-ccc/sphincs-lock`）的适配器模式，实现 `SignerCkbWotsPublicKey` / `SignerCkbWotsPrivateKey`。
   - 通过 `@ckb-ccc/core` 的 **`SignerJsonRpcProviderSession`** 与 **`@ckb-ccc/libp2p`** 暴露单次远程签名能力，使任何接入 CCC 的 CKB dApp（如 `.cell`、UDT、Spore 应用）都能配对调用，并与 Partial Sighash 配合（dApp 端负责拼装与后续提费，Vault 端只签一次）。

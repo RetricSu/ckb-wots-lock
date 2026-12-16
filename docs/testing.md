@@ -137,5 +137,5 @@
 | **M4（Devnet 狗粮 + 钱包 v1）** | ✅ `make deploy-devnet` 部署 `offckb` devnet；`apps/wots-vault` 后端 `cargo test` + `clippy` + 前端 `pnpm build` 通过，真实 devnet 节点完成注资→Sweep 全流程 E2E（实测 15,981,962 cycles）。 |
 | **M5（v2 `WOTS+C` + Partial Sighash）** | ✅ `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100 组双向差分互验全绿；两套合约 ELF 体积 `66.45 KiB` / `63.11 KiB`；Partial Sighash 攻防用例与 `offckb` devnet 实测 E2E 全绿，并产出四档方案实测 cycles 对比表（`wots-c` **~10.4M** cycles）。 |
 | **M6（Pudge Testnet 回归）** | ✅ v2 `wots-c-lock`（Type ID，`47.37 KiB`）部署至 Pudge Testnet 并留存部署记录（`codeHash = 0xfe32c5bd...`）；真实 Testnet 上跑通单输入（`9,793,226 cycles`）、多输入同 Group（`9,802,454 cycles`）及 Partial Sighash RBF 提费重发交易（`0x8ba362b1...`，`11,452,227 cycles`）。 |
-| **M7（桌面应用打磨）** | `apps/wots-vault` 支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee 与 v1/v2 Inspector 对比，在 Testnet 完成端到端验证。 |
+| **M7（桌面应用打磨）** | ✅ `apps/wots-vault` 支持 Testnet / Devnet 切换、v2 `WOTS+C` 默认接入与 v1 兼容、持久化冻结签名的一键 Partial Sighash Bump Fee 与 v1/v2 Dual Inspector 对比（后端 5 个单测 + `clippy` + 前端 `tsc && vite build` 全绿，且脚本层已在 Pudge Testnet 端到端验证）。 |
 | **M8（CCC Remote Signing）** | 完成 `SignerCkbWots*` + `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 集成；3 条单签安全护栏集成测试全绿。 |

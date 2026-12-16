@@ -1,3 +1,14 @@
+export type VaultVariant = "wots-c" | "wots-plus";
+export type SighashMode = "all" | "partial";
+export type TxOnChainStatus = "pending" | "proposed" | "committed" | "rejected" | "unknown";
+
+export interface FrozenInputRef {
+  txHash: string;
+  index: number;
+  capacityShannons: string;
+  outputDataHex: string;
+}
+
 export interface BurnRecord {
   index: number;
   messageDigestHex: string;
@@ -6,10 +17,19 @@ export interface BurnRecord {
   cycles: number | null;
   witnessBytes: number;
   signedAtUnix: number;
+  variant: VaultVariant;
+  sighashMode: SighashMode;
+  witnessLockHex: string | null;
+  ctr: number | null;
+  bumpCount: number;
+  lastFeeShannons: number | null;
+  partialInputs: FrozenInputRef[];
+  partialOutputShannons: string | null;
 }
 
 export interface VaultInfo {
   index: number;
+  variant: VaultVariant;
   lockArgsHex: string;
   pkRootHex: string;
   pubSeedHex: string;
@@ -23,7 +43,9 @@ export interface WalletSnapshot {
 
 export interface DeploymentConfig {
   network: string;
+  variant?: VaultVariant;
   rpcUrl: string;
+  explorerTxBaseUrl?: string | null;
   codeHash: string;
   hashType: "type" | "data" | "data1" | "data2";
   depTxHash: string;
@@ -43,9 +65,27 @@ export interface ChainInspection {
   witnessLockBytes: number;
 }
 
+export interface WotsCInspection {
+  messageDigestHex: string;
+  digits: number[];
+  ctr: number;
+  constantSum: number;
+  signSteps: number;
+  recoverySteps: number;
+  estSha256Calls: number;
+  sigBytes: number;
+  witnessLockBytes: number;
+}
+
+export interface DualChainInspection {
+  v1: ChainInspection;
+  v2: WotsCInspection;
+}
+
 export interface SignVaultResult {
   witnessLockHex: string;
   inspection: ChainInspection;
+  dualInspection: DualChainInspection;
   burnRecord: BurnRecord;
 }
 

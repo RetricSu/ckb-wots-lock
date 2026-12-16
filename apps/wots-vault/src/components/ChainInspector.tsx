@@ -1,103 +1,269 @@
-import type { ChainInspection } from "../types";
+import { useEffect, useState } from "react";
+import type { DualChainInspection, SighashMode, VaultVariant } from "../types";
 
 interface ChainInspectorProps {
-  inspection: ChainInspection;
+  dual: DualChainInspection;
+  activeVariant: VaultVariant;
+  sighashMode?: SighashMode;
   actualCycles?: number | null;
 }
 
-export function ChainInspector({ inspection, actualCycles }: ChainInspectorProps) {
+type InspectorTab = "v2" | "v1" | "compare";
+
+export function ChainInspector({
+  dual,
+  activeVariant,
+  sighashMode,
+  actualCycles,
+}: ChainInspectorProps) {
+  const [tab, setTab] = useState<InspectorTab>(activeVariant === "wots-c" ? "v2" : "v1");
+
+  useEffect(() => {
+    setTab(activeVariant === "wots-c" ? "v2" : "v1");
+  }, [activeVariant]);
+
+  const { v1, v2 } = dual;
+
   return (
-    <div className="inspector-card">
+    <div className="inspector-root">
       <div className="inspector-header">
         <div>
-          <h3>WOTS+ 哈希链原理透视（RFC 8391 Inspect）</h3>
+          <h3>哈希链原理透视（Dual Chain Inspector）</h3>
           <p className="muted">
-            每个 nibble d ∈ [0, 15] 代表私钥端前进 d 步生成签名；链上 CKB-VM 补跑剩余 15 − d
-            步恢复公钥并通过 L-tree 压成 32B 根哈希。
+            {tab === "v2" &&
+              "v2 WOTS+C 通过 4B Grinding 枚举 ctr 使 16 条字节链和恒等于 SWN=2040，彻底省去 Checksum 链并采用 Simple Tweak（1 SHA-256/步）。"}
+            {tab === "v1" &&
+              "v1 RFC 8391 将 32B 摘要拆分为 64 个 nibble 链 + 3 条 Checksum 校验链；每步采用 Robust Bitmask（3 SHA-256/步）+ L-tree 压缩。"}
+            {tab === "compare" &&
+              "针对同一笔交易的 32B 消息摘要，直观对比 RFC 8391 教学基线与区块链剪枝 WOTS+C 的签名体积与链上计算量。"}
           </p>
         </div>
         <div className="badge-row">
-          <span className="pill">Witness: {inspection.witnessLockBytes} B</span>
-          <span className="pill">Sig: {inspection.sigBytes} B</span>
+          <div className="segmented" role="tablist" aria-label="Inspector View">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "v2"}
+              className={`seg-btn ${tab === "v2" ? "seg-active" : ""}`}
+              onClick={() => setTab("v2")}
+            >
+              v2 WOTS+C (16链 · {v2.witnessLockBytes} B)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "v1"}
+              className={`seg-btn ${tab === "v1" ? "seg-active" : ""}`}
+              onClick={() => setTab("v1")}
+            >
+              v1 RFC 8391 (67链 · {v1.witnessLockBytes} B)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "compare"}
+              className={`seg-btn ${tab === "compare" ? "seg-active" : ""}`}
+              onClick={() => setTab("compare")}
+            >
+              v1 vs v2 对比
+            </button>
+          </div>
           {actualCycles != null && (
-            <span className="pill pill-accent">
+            <span className="pill pill-accent num-tabular">
               实测 Cycles: {actualCycles.toLocaleString()}
             </span>
           )}
         </div>
       </div>
 
-      <div className="metrics-grid">
-        <div className="metric-box">
-          <span className="metric-label">签名步数 (0 → d)</span>
-          <span className="metric-value">{inspection.signSteps} / 1005</span>
-        </div>
-        <div className="metric-box">
-          <span className="metric-label">链上恢复步数 (d → 15)</span>
-          <span className="metric-value">{inspection.recoverySteps} / 1005</span>
-        </div>
-        <div className="metric-box">
-          <span className="metric-label">Winternitz Checksum</span>
-          <span className="metric-value">
-            {inspection.checksumValue} / 960 [{inspection.checksumDigits.join(", ")}]
-          </span>
-        </div>
-        <div className="metric-box">
-          <span className="metric-label">链上预估 SHA-256 次数</span>
-          <span className="metric-value">{inspection.estSha256Calls.toLocaleString()}</span>
-        </div>
-      </div>
-
-      <div className="legend-row">
-        <span className="legend-item">
-          <span className="dot dot-sign" /> 签名端步数 (d)
-        </span>
-        <span className="legend-item">
-          <span className="dot dot-recover" /> 链上 CKB-VM 恢复步数 (15 − d)
-        </span>
-        <span className="legend-item">
-          <span className="dot dot-csum" /> Checksum 校验链 (链 #64..#66)
-        </span>
-      </div>
-
-      <div className="chains-grid">
-        {inspection.messageDigits.map((digit, idx) => (
-          <div
-            key={idx}
-            className="chain-cell"
-            title={`Message Chain #${idx}: sign ${digit} steps, VM recovers ${15 - digit} steps`}
-          >
-            <div className="chain-top">
-              <span>#{idx}</span>
-              <span>{digit.toString(16).toUpperCase()}</span>
+      {tab === "v2" && (
+        <>
+          <div className="metrics-grid">
+            <div className="metric-box">
+              <span className="metric-label">Grinding 计数器 ctr</span>
+              <span className="metric-value num-tabular">{v2.ctr.toLocaleString()}</span>
             </div>
-            <div className="chain-bar">
-              <div
-                className="chain-fill-sign"
-                style={{ width: `${(digit / 15) * 100}%` }}
-              />
+            <div className="metric-box">
+              <span className="metric-label">常量和约束 SWN</span>
+              <span className="metric-value num-tabular">
+                {v2.constantSum} / 2040 (固定)
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Witness 封装长度</span>
+              <span className="metric-value num-tabular">
+                {v2.witnessLockBytes} B ({sighashMode === "partial" ? "Partial 0x01" : "All"})
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">链上预估 SHA-256 次数</span>
+              <span className="metric-value num-tabular">{v2.estSha256Calls.toLocaleString()}</span>
             </div>
           </div>
-        ))}
-        {inspection.checksumDigits.map((digit, idx) => (
-          <div
-            key={`c-${idx}`}
-            className="chain-cell chain-cell-csum"
-            title={`Checksum Chain #${64 + idx}: sign ${digit} steps, VM recovers ${15 - digit} steps`}
-          >
-            <div className="chain-top">
-              <span>C{idx}</span>
-              <span>{digit.toString(16).toUpperCase()}</span>
+
+          <div className="legend-row">
+            <span className="legend-item">
+              <span className="dot dot-sign" /> 签名推进步数 (0 → d)
+            </span>
+            <span className="legend-item">
+              <span className="dot dot-recover" /> 链上恢复步数 (d → 255)
+            </span>
+          </div>
+
+          <div className="chains-grid-c">
+            {v2.digits.map((digit, idx) => {
+              const pct = (digit / 255) * 100;
+              return (
+                <div
+                  key={idx}
+                  className="chain-cell-c"
+                  title={`Chain #${idx}: byte ${digit} (0x${digit.toString(16).padStart(2, "0")}), VM recovers ${255 - digit} steps`}
+                >
+                  <div className="chain-top-c">
+                    <span className="chain-idx">#{idx}</span>
+                    <span className="chain-byte num-tabular">
+                      {digit} <span className="chain-hex">0x{digit.toString(16).padStart(2, "0").toUpperCase()}</span>
+                    </span>
+                  </div>
+                  <div className="chain-bar">
+                    <div className="chain-fill-sign" style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className="chain-sub num-tabular">VM +{255 - digit} 步</div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {tab === "v1" && (
+        <>
+          <div className="metrics-grid">
+            <div className="metric-box">
+              <span className="metric-label">签名步数 (0 → d)</span>
+              <span className="metric-value num-tabular">{v1.signSteps} / 1005</span>
             </div>
-            <div className="chain-bar">
-              <div
-                className="chain-fill-csum"
-                style={{ width: `${(digit / 15) * 100}%` }}
-              />
+            <div className="metric-box">
+              <span className="metric-label">链上恢复步数 (d → 15)</span>
+              <span className="metric-value num-tabular">{v1.recoverySteps} / 1005</span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Winternitz Checksum</span>
+              <span className="metric-value num-tabular">
+                {v1.checksumValue} / 960 [{v1.checksumDigits.join(", ")}]
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">链上预估 SHA-256 次数</span>
+              <span className="metric-value num-tabular">{v1.estSha256Calls.toLocaleString()}</span>
             </div>
           </div>
-        ))}
-      </div>
+
+          <div className="legend-row">
+            <span className="legend-item">
+              <span className="dot dot-sign" /> 签名端步数 (d)
+            </span>
+            <span className="legend-item">
+              <span className="dot dot-recover" /> 链上恢复步数 (15 − d)
+            </span>
+            <span className="legend-item">
+              <span className="dot dot-csum" /> Checksum 校验链 (#64..#66)
+            </span>
+          </div>
+
+          <div className="chains-grid">
+            {v1.messageDigits.map((digit, idx) => (
+              <div
+                key={idx}
+                className="chain-cell"
+                title={`Message Chain #${idx}: sign ${digit} steps, VM recovers ${15 - digit} steps`}
+              >
+                <div className="chain-top">
+                  <span>#{idx}</span>
+                  <span className="num-tabular">{digit.toString(16).toUpperCase()}</span>
+                </div>
+                <div className="chain-bar">
+                  <div className="chain-fill-sign" style={{ width: `${(digit / 15) * 100}%` }} />
+                </div>
+              </div>
+            ))}
+            {v1.checksumDigits.map((digit, idx) => (
+              <div
+                key={`c-${idx}`}
+                className="chain-cell chain-cell-csum"
+                title={`Checksum Chain #${64 + idx}: sign ${digit} steps, VM recovers ${15 - digit} steps`}
+              >
+                <div className="chain-top">
+                  <span>C{idx}</span>
+                  <span className="num-tabular">{digit.toString(16).toUpperCase()}</span>
+                </div>
+                <div className="chain-bar">
+                  <div className="chain-fill-csum" style={{ width: `${(digit / 15) * 100}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {tab === "compare" && (
+        <div className="compare-wrap">
+          <table className="compare-table">
+            <thead>
+              <tr>
+                <th>对比维度</th>
+                <th>v1：RFC 8391 WOTS+</th>
+                <th>v2：One-Off WOTS+C (推荐)</th>
+                <th>优化收益</th>
+              </tr>
+            </thead>
+            <tbody className="num-tabular">
+              <tr>
+                <td>Witness 锁定载荷大小</td>
+                <td>{v1.witnessLockBytes.toLocaleString()} B</td>
+                <td>{v2.witnessLockBytes.toLocaleString()} B</td>
+                <td>缩小约 {(v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2)}×</td>
+              </tr>
+              <tr>
+                <td>哈希链总数</td>
+                <td>67 条（64 + 3 Checksum）</td>
+                <td>16 条（无 Checksum 链）</td>
+                <td>少 51 条链</td>
+              </tr>
+              <tr>
+                <td>防向前推进篡改</td>
+                <td>3 条 Checksum 链（w=16）</td>
+                <td>4B Grinding ctr={v2.ctr}（SWN=2040）</td>
+                <td>节省完整 Checksum 签名字节</td>
+              </tr>
+              <tr>
+                <td>单步哈希与根压缩</td>
+                <td>Robust 3 SHA-256/步 + L-tree</td>
+                <td>Simple 预热 1 SHA-256/步 + 扁平哈希</td>
+                <td>消去 BITMASK 与 L-tree</td>
+              </tr>
+              <tr>
+                <td>本次摘要预估 SHA-256</td>
+                <td>{v1.estSha256Calls.toLocaleString()} 次</td>
+                <td>{v2.estSha256Calls.toLocaleString()} 次</td>
+                <td>
+                  {(
+                    ((v1.estSha256Calls - v2.estSha256Calls) / v1.estSha256Calls) *
+                    100
+                  ).toFixed(1)}
+                  % 理论哈希对比
+                </td>
+              </tr>
+              <tr>
+                <td>实测 CKB-VM Cycles（单输入）</td>
+                <td>14.6M ~ 18.9M</td>
+                <td>9.79M ~ 10.4M</td>
+                <td>减少约 33% ~ 45% Cycles</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

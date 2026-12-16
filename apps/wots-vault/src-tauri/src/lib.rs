@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 use vault::{
-    BurnRecord, ChainInspection, SignVaultResult, WalletSnapshot, WalletState, decode_hex_32,
-    inspect_message,
+    BurnReceiptUpdate, BurnRecord, ChainInspection, DualChainInspection, FrozenInputRef,
+    SighashModeArg, SignRequest, SignVaultResult, VaultVariant, WalletSnapshot, WalletState,
+    decode_hex_32, inspect_dual, inspect_message,
 };
 
 struct AppState {
@@ -19,7 +20,9 @@ struct AppState {
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentConfig {
     pub network: String,
+    pub variant: String,
     pub rpc_url: String,
+    pub explorer_tx_base_url: Option<String>,
     pub code_hash: String,
     pub hash_type: String,
     pub dep_tx_hash: String,
@@ -44,7 +47,6 @@ fn find_deployment_scripts_json() -> Result<PathBuf, String> {
             candidates.push(ancestor.join("deployment").join("scripts.json"));
         }
     }
-    // Compile-time manifest dir fallback (`apps/wots-vault/src-tauri`)
     let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(repo_root) = manifest_root
         .parent()
@@ -57,86 +59,130 @@ fn find_deployment_scripts_json() -> Result<PathBuf, String> {
     candidates
         .into_iter()
         .find(|p| p.exists())
-        .ok_or_else(|| "deployment/scripts.json not found — run `make deploy-devnet` first".into())
+        .ok_or_else(|| "deployment/scripts.json not found — run `make deploy-devnet` or `make deploy-testnet` first".into())
 }
 
-#[tauri::command]
-fn get_deployment_config() -> Result<DeploymentConfig, String> {
+fn parse_deployment_entry(
+    json: &serde_json::Value,
+    network: &str,
+    script_key: &str,
+    variant: &str,
+) -> Option<DeploymentConfig> {
+    let script = json.get(network)?.get(script_key)?;
+    let cell_dep = script.get("cellDeps")?.get(0)?.get("cellDep")?;
+    let out_point = cell_dep.get("outPoint")?;
+
+    let (rpc_url, explorer_tx_base_url) = match network {
+        "testnet" => (
+            std::env::var("CKB_TESTNET_RPC_URL")
+                .unwrap_or_else(|_| "https://testnet.ckb.dev/rpc".into()),
+            Some("https://pudge.explorer.nervos.org/transaction/".into()),
+        ),
+        _ => (
+            std::env::var("CKB_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8114".into()),
+            None,
+        ),
+    };
+
+    Some(DeploymentConfig {
+        network: network.to_string(),
+        variant: variant.to_string(),
+        rpc_url,
+        explorer_tx_base_url,
+        code_hash: script.get("codeHash")?.as_str()?.to_string(),
+        hash_type: script.get("hashType")?.as_str()?.to_string(),
+        dep_tx_hash: out_point.get("txHash")?.as_str()?.to_string(),
+        dep_index: out_point.get("index")?.as_u64()? as u32,
+        dep_type: cell_dep.get("depType")?.as_str()?.to_string(),
+    })
+}
+
+fn read_all_deployments() -> Result<Vec<DeploymentConfig>, String> {
     let path = find_deployment_scripts_json()?;
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
     let json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid scripts.json: {e}"))?;
 
-    let script = json
-        .get("devnet")
-        .and_then(|d| d.get("wots-plus-lock"))
-        .ok_or_else(|| "devnet.wots-plus-lock missing in deployment/scripts.json".to_string())?;
+    let mut out = Vec::new();
+    for network in ["testnet", "devnet"] {
+        for (script_key, variant) in [("wots-c-lock", "wots-c"), ("wots-plus-lock", "wots-plus")] {
+            if let Some(cfg) = parse_deployment_entry(&json, network, script_key, variant) {
+                out.push(cfg);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no deployed scripts found in deployment/scripts.json".into());
+    }
+    Ok(out)
+}
 
-    let cell_dep = script
-        .get("cellDeps")
-        .and_then(|arr| arr.get(0))
-        .and_then(|item| item.get("cellDep"))
-        .ok_or_else(|| "cellDeps missing for devnet.wots-plus-lock".to_string())?;
-
-    let out_point = cell_dep
-        .get("outPoint")
-        .ok_or_else(|| "outPoint missing in cellDep".to_string())?;
-
-    Ok(DeploymentConfig {
-        network: "devnet".into(),
-        rpc_url: std::env::var("CKB_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8114".into()),
-        code_hash: script["codeHash"]
-            .as_str()
-            .ok_or("missing codeHash")?
-            .to_string(),
-        hash_type: script["hashType"]
-            .as_str()
-            .ok_or("missing hashType")?
-            .to_string(),
-        dep_tx_hash: out_point["txHash"]
-            .as_str()
-            .ok_or("missing dep txHash")?
-            .to_string(),
-        dep_index: out_point["index"].as_u64().ok_or("missing dep index")? as u32,
-        dep_type: cell_dep["depType"]
-            .as_str()
-            .ok_or("missing depType")?
-            .to_string(),
-    })
+fn parse_variant_opt(variant: Option<String>) -> Result<VaultVariant, String> {
+    match variant {
+        Some(raw) => VaultVariant::parse(&raw),
+        None => Ok(VaultVariant::WotsC),
+    }
 }
 
 #[tauri::command]
-fn load_wallet(state: State<'_, AppState>) -> Result<WalletSnapshot, String> {
+fn get_deployments() -> Result<Vec<DeploymentConfig>, String> {
+    read_all_deployments()
+}
+
+#[tauri::command]
+fn get_deployment_config() -> Result<DeploymentConfig, String> {
+    let all = read_all_deployments()?;
+    all.into_iter()
+        .next()
+        .ok_or_else(|| "no deployment config available".to_string())
+}
+
+#[tauri::command]
+fn load_wallet(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+) -> Result<WalletSnapshot, String> {
+    let v = parse_variant_opt(variant)?;
     let wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    wallet.snapshot()
+    wallet.snapshot(v)
 }
 
 #[tauri::command]
-fn create_next_vault(state: State<'_, AppState>) -> Result<WalletSnapshot, String> {
+fn create_next_vault(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+) -> Result<WalletSnapshot, String> {
+    let v = parse_variant_opt(variant)?;
     let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
     wallet.next_index += 1;
     wallet.save(&state.state_path)?;
-    wallet.snapshot()
+    wallet.snapshot(v)
 }
 
 #[tauri::command]
 fn import_master_seed(
     state: State<'_, AppState>,
     seed_hex: String,
+    variant: Option<String>,
 ) -> Result<WalletSnapshot, String> {
+    let v = parse_variant_opt(variant)?;
     let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
     *wallet = WalletState::from_master_seed(&seed_hex)?;
     wallet.save(&state.state_path)?;
-    wallet.snapshot()
+    wallet.snapshot(v)
 }
 
 #[tauri::command]
-fn reset_new_wallet(state: State<'_, AppState>) -> Result<WalletSnapshot, String> {
+fn reset_new_wallet(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+) -> Result<WalletSnapshot, String> {
+    let v = parse_variant_opt(variant)?;
     let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
     *wallet = WalletState::new_random();
     wallet.save(&state.state_path)?;
-    wallet.snapshot()
+    wallet.snapshot(v)
 }
 
 #[tauri::command]
@@ -146,20 +192,51 @@ fn preview_message_chains(message_digest_hex: String) -> Result<ChainInspection,
 }
 
 #[tauri::command]
+fn inspect_dual_chains(
+    state: State<'_, AppState>,
+    index: u32,
+    message_digest_hex: String,
+    partial: Option<bool>,
+) -> Result<DualChainInspection, String> {
+    let wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
+    let master_seed = decode_hex_32(&wallet.master_seed_hex)?;
+    let msg = decode_hex_32(&message_digest_hex)?;
+    inspect_dual(&master_seed, index, &msg, partial.unwrap_or(false))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
 fn sign_vault_tx(
     state: State<'_, AppState>,
+    variant: Option<String>,
+    sighash_mode: Option<String>,
     index: u32,
     message_digest_hex: String,
     tx_hash: String,
     destination: String,
+    partial_inputs: Option<Vec<FrozenInputRef>>,
+    partial_output_shannons: Option<String>,
+    fee_shannons: Option<u64>,
 ) -> Result<SignVaultResult, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let parsed_mode = match sighash_mode {
+        Some(raw) => SighashModeArg::parse(&raw)?,
+        None => SighashModeArg::All,
+    };
     let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
     wallet.sign_once_and_burn(
         &state.state_path,
-        index,
-        &message_digest_hex,
-        tx_hash,
-        destination,
+        SignRequest {
+            variant: parsed_variant,
+            sighash_mode: parsed_mode,
+            index,
+            msg_hex: message_digest_hex,
+            tx_hash,
+            destination,
+            partial_inputs: partial_inputs.unwrap_or_default(),
+            partial_output_shannons,
+            fee_shannons,
+        },
         now_unix(),
     )
 }
@@ -167,12 +244,26 @@ fn sign_vault_tx(
 #[tauri::command]
 fn update_burn_receipt(
     state: State<'_, AppState>,
+    variant: Option<String>,
     index: u32,
     tx_hash: String,
     cycles: Option<u64>,
+    fee_shannons: Option<u64>,
+    increment_bump: Option<bool>,
 ) -> Result<BurnRecord, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
     let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    wallet.update_burn_receipt(&state.state_path, index, tx_hash, cycles)
+    wallet.update_burn_receipt(
+        &state.state_path,
+        parsed_variant,
+        index,
+        BurnReceiptUpdate {
+            tx_hash,
+            cycles,
+            fee_shannons,
+            increment_bump: increment_bump.unwrap_or(false),
+        },
+    )
 }
 
 fn resolve_state_path() -> PathBuf {
@@ -197,12 +288,14 @@ pub fn run() {
             state_path,
         })
         .invoke_handler(tauri::generate_handler![
+            get_deployments,
             get_deployment_config,
             load_wallet,
             create_next_vault,
             import_master_seed,
             reset_new_wallet,
             preview_message_chains,
+            inspect_dual_chains,
             sign_vault_tx,
             update_burn_receipt,
         ])
