@@ -57,7 +57,7 @@ make test
 ## 里程碑规划
 
 - [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
-- [ ] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试。
+- [x] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试（含 `XMSS/xmss-reference` 官方 KAT 全字节比对）。
 - [ ] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，补充 `ckb-testtool` 正常/篡改/多输入同 Group 测试，实测二进制体积与 CKB-VM cycles，并与 SHRINCS / SPHINCS+ 横向对比。
 - [ ] **M4 — 区块链实战适配（v2）**：实现极致剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（无需改动 CKB L1 即可实现免重签提费），输出四档实测 cycles 横向评测，并探索 XMSS + CKB 链上状态计数器。
 - [ ] **M5 — 桌面端 One-Off Vault 钱包（Tauri v2 + CCC）**：实现真正可用的抗量子一次性保险库钱包（`Unused → Funded → Burned` 不可逆状态机、一等公民 Partial Sighash 提费、哈希链原理透视 Inspect 视图），并在 Phase 2 接入 CCC Remote Signing（带禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏）。

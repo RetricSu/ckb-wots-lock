@@ -49,7 +49,8 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
 | :--- | :--- | :--- | :--- |
 | `F(KEY, M)` | `SHA256(toByte(0, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 32B | WOTS+ 哈希链单步函数 |
 | `H(KEY, M)` | `SHA256(toByte(1, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 64B | `L-tree` 双节点随机化压缩 |
-| `PRF(KEY, M)` | `SHA256(toByte(3, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 32B | 派生密钥链、单步 `KEY` 与位掩码 `BM` |
+| `PRF(KEY, M)` | `SHA256(toByte(3, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 32B | 单步 `KEY` 与位掩码 `BM` 派生 |
+| `PRF_keygen(KEY, M)` | `SHA256(toByte(4, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 64B | 派生私钥链（NIST SP 800-208 / `xmss-reference`：`M = pub_seed \|\| ADRS`） |
 
 > 注：本规范在 WOTS+ 核心层不使用 `H_msg`（`toByte(2, 32)`）；交易消息摘要由 CKB 协议层的 `CKB_TX_MESSAGE_ALL`（见第 3.3 节）直接提供 32 字节 SHA-256 摘要。
 
@@ -104,11 +105,11 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
   3. `adrs.set_key_and_mask(1)` -> `bm = PRF(pub_seed, adrs)`
   4. `tmp = F(key, tmp XOR bm)`
 
-#### 3. 私钥派生 `derive_sk(sk_seed)`（Section 3.1.7）
+#### 3. 私钥派生 `derive_sk(sk_seed, pub_seed)`（Section 3.1.7 + SP 800-208）
 
 设置 `ADRS` 为 OTS 类型（`ots_address = 0`, `hash_address = 0`, `key_and_mask = 0`），对 `i in 0..67`：
 - `adrs.set_chain_address(i)`
-- `sk[i] = PRF(sk_seed, adrs)`
+- `sk[i] = PRF_keygen(sk_seed, pub_seed || adrs)`（与官方 `XMSS/xmss-reference` `expand_seed` 逐字节一致）
 
 #### 4. `RAND_HASH` 与 `L-tree` 公钥压缩（Alg 7 & Alg 8）
 
