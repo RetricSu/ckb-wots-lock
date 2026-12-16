@@ -237,28 +237,13 @@ Offset   Length     Field
 - 只要钱包对两笔不同的交易 $m_1, m_2$ 签过名，链上与内存池（Mempool）中就会暴露出两条消息在每条链上的较早节点 $\min(d_1[i], d_2[i])$。
 - 攻击者无需知道 `sk_seed`，即可在本地筛选出满足 $\forall i \in [0, 66],\; d_3[i] \ge \min(d_1[i], d_2[i])$ 的第三笔交易 $m_3$，通过继续向前哈希链构造出合法签名完成盗币。
 
-### 4.2 Mempool 重签 / RBF 风险与 CKB 解法
+### 4.2 Mempool 重签 / RBF 风险与规避
 
-即使 Cell 在链上最多只能被消费一次，**交易在未上链前的重签（如手续费过低需要替换交易、或者与其他共享 Input 冲突后重新凑费组包）** 同样构成双签灾难。
+即使 Cell 在链上最多只能被消费一次，**交易在未上链前的重签（如手续费过低需要替换交易、或者与其他共享 Input 冲突后重新凑费组包）** 同样构成双签风险。
 
-推荐缓解策略：
-1. **CPFP（Child Pays For Parent）提费**：绝不修改并重签已广播的 WOTS+ 交易，而是用新交易花掉其 Output 来补贴手续费。
-2. **Lock Script 级 Partial Sighash（无需改动 CKB Layer 1）**：
-   - 在 Bitcoin 中，`SIGHASH_*` 规则硬编码在 Layer 1 共识里；而在 **CKB 中，Layer 1 不规定 sighash 算法**——合约之所以默认锁死整笔交易，是因为脚本主动调用了 `load_tx_hash()`。
-   - 因此，完全可以在 **Lock Script 应用层**（不调 `load_tx_hash()`，仅通过 syscalls 哈希指定交易子集）实现类似 `SIGHASH_SINGLE | ANYONECANPAY` 的 Partial 模式：
-
-```text
-[WOTS+ 签名只锁死左半边]                  [热钱包/Sponsor 可无限次替换右半边]
-  Input[0]: WOTS+ Cell      ───┐          Input[1]: 热钱包手续费 Cell
-                               ├──► TX
-  Output[0]: 收款人 + 金额   ───┘          Output[1]: 热钱包找零（调低 = 加费）
-```
-
-   - **Partial 模式安全不变量**：
-     1. 必须绑定当前 `Source::GroupInput` 每个 Cell 的 `OutPoint`（`tx_hash + index`，防重放与防花错 Cell）、`CellOutput`、`CellData` 与 `since`；
-     2. 必须绑定索引对齐的目标 Output（`Output[i]`，并校验其确实存在，防止输入输出错位），锁死收款人 Lock 与精确金额/数据；
-     3. 必须绑定当前 Witness 的 `input_type` 与 `output_type`；
-     4. 故意放开后续追加的手续费 Input 与找零 Output——Mempool 卡单时只需更换外部手续费 Cell 重新组包广播，**WOTS+ 冷钱包私钥永远只签一次名**。
+推荐在钱包与应用层的缓解策略：
+1. **严格状态机约束（Burn-after-Sign）**：钱包一旦对某个一次性 Vault 密钥签发交易，立即将其本地状态永久锁定为 `Burned`，禁止二次签名。
+2. **CPFP（Child Pays For Parent）提费**：绝不修改并重签已广播的 WOTS+ 交易，而是用新交易花掉其 Output 来补贴手续费。
 
 ### 4.3 地址复用与 Script Group 语义
 
@@ -301,16 +286,18 @@ Offset   Length     Field
 4. **`L-tree` 开销**：标准 XMSS 的 `L-tree` 需要 66 次 `RAND_HASH`（264 次 SHA-256）；`shrincs-lock` 直接单次哈希压缩全部叶节点。
 5. **定位不同**：`shrincs-lock` 面向生产钱包极致省空间、省 cycles；而 **`ckb-wots-lock` 刻意以最干净的 RFC 8391 为起点**，用零依赖的 Safe Rust 讲透 WOTS+ 原语、Checksum、Tweakable Hash 与防双签机制，作为理解 `SPHINCS+` 与 `SHRINCS` 的桥梁，同时服务极简 One-Off 场景。
 
-### 5.3 演进路线（v1 → v2 → v3 / XMSS）
+### 5.3 演进路线（v1 → v2 → Desktop 一次性钱包）
 
 1. **v1 — 标准教学基线（M2 ~ M3）**：
-   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与双签伪造演示测试，给出真实 CKB-VM cycles 基准。
-2. **v2 — 区块链实战适配（M4）**：
-   - **One-Off `WOTS+C`（`292 B`）**：引入 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩，实现体积小于 SHRINCS（`324 B`）且完全无状态的极限 One-Off 锁，并同场对比纯 Rust `sha2` 与 `ckb-opt-sha256`。
-   - **纯合约层 Partial Sighash**：基于 Lock Script 自主控制签名覆盖范围（不改 L1），提供 `SIGHASH_SINGLE | ANYONECANPAY` 模式，彻底解决 One-Off 锁在 Mempool 中“提费不敢重签”的实战痛点。
-3. **v3 — 向 XMSS 演进探索**：
-   - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`（树高 $h = 10$ 支持 1,024 次签名，仅多 324 字节）。
-   - **CKB 特色状态管理**：探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`，与 `shrincs-lock` 的“本地状态 + 无状态灾备”路线形成机制对照。
+   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）在 `ckb-testtool` 跑通并实测 CKB-VM cycles，部署到 **CKB Testnet**。
+2. **v2 — 区块链极致剪枝（M4）**：
+   - **One-Off `WOTS+C`（`292 B`）**：引入 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩，实现体积小于 SHRINCS（`324 B`）且完全无状态的极限 One-Off 锁，输出与 `SHRINCS` / `SPHINCS+` 的四档横向评测。
+3. **Desktop 一次性钱包与教学可视化（M5，Tauri v2 + `@ckb-ccc/core`）**：
+   - **架构**：Tauri v2 Rust 后端直接复用 `crates/wots-plus`（零重复实现、无需 WASM 胶水），前端采用 `@ckb-ccc/core`（CCC）连接 CKB Testnet 查 Cell、组交易与广播。
+   - **真正可用的 One-Off Vault**：支持助记词 HD 派生多个一次性保险库 Cell（`Vault #0`, `#1`, `#2`…），内置严格不可逆生命周期状态机（`Unused → Funded → Burned` 签发后永久锁定），真实在 CKB Testnet 存币与一键 Sweep 扫空，并展示真实 Witness 体积、Cycles 与 Explorer 链接。
+   - **哈希链 X-Ray 透视可视化**：交互式展示 64 条消息链 + 3 条 Checksum 链的签名步数与链上补跑恢复步数、`L-tree` 压缩过程，以及 v2 `WOTS+C` Grinding 凑 `2040` 与签名体积从 `2,144 B → 292 B` 的直观对比。
+4. **远期参考（XMSS）**：
+   - 若后续扩展至多次签名，可在 WOTS+ 签名后追加 `leaf_index` 与 Merkle Auth Path（树高 $h=10$ 支持 1,024 次签名仅多 324 B），或结合 CKB 链上状态 Cell 追踪索引，与 `shrincs-lock` 的“本地状态 + 无状态灾备”路线对照。
 
 ---
 

@@ -56,9 +56,10 @@ make test
 ## 里程碑规划
 
 - [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
-- [ ] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试。
-- [ ] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，补充 `ckb-testtool` 正常/篡改/多输入同 Group 测试，实测二进制体积与 CKB-VM cycles，并与 SHRINCS / SPHINCS+ 横向对比。
-- [ ] **M4 — 区块链实战适配（v2）**：实现极致剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（无需改动 CKB L1 即可实现免重签提费），输出四档实测 cycles 横向评测，并探索 XMSS + CKB 链上状态计数器。
+- [ ] **M2 — `wots-plus` 核心库与单元测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及覆盖边界与篡改校验的单元测试。
+- [ ] **M3 — `wots-plus-lock` 链上验证与 Testnet 部署**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，补充 `ckb-testtool` 测试，实测二进制体积与 CKB-VM cycles，部署至 CKB Testnet。
+- [ ] **M4 — 区块链极限剪枝（v2 `WOTS+C`）**：实现极致精简的 **One-Off `WOTS+C`（292 B）**，输出与 `SHRINCS` / `SPHINCS+` 的四档实测横向评测。
+- [ ] **M5 — Desktop 一次性钱包 & 哈希链可视化**：基于 **Tauri v2 + CCC (`@ckb-ccc/core`)** 构建真正可用的 **One-Off Vault**（`Unused → Funded → Burned` 生命周期管理 + Testnet 真实存币/Sweep）与交互式 **哈希链 X-Ray 可视化**（展示 64+3 哈希链签名/恢复步数、`L-tree` 压缩及 `2,144 B → 292 B` 对比）。
 
 ## 文档索引
 
