@@ -17,6 +17,8 @@ pub enum Error {
     InvalidWitnessLockLength = 12,
     /// Recovered `SHA256(pk_root || pub_seed)` does not match `script.args`.
     SignatureVerificationFailed = 13,
+    /// Failed to build `CKB_TX_MESSAGE_ALL` (RFC 446) digest.
+    CkbTxMessageAll = 14,
 }
 
 impl From<SysError> for Error {

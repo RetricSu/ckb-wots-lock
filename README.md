@@ -6,8 +6,8 @@
 
 ## 为什么做这个项目
 
-- **抗量子签名基石**：WOTS+ 是 XMSS 与 SPHINCS+（SLH-DSA）的底层一次性签名原语，仅依赖标准哈希函数（SHA-256），没有任何椭圆曲线或格密码大数依赖。
-- **契合 CKB Cell 模型**：账户模型链无法直接使用一次性签名；而 CKB 的 Cell 天生只能被消费一次（One-Off），非常适合用 WOTS+ 构建极简抗量子锁，免去 XMSS 复杂的链下状态同步与 SPHINCS+ ~8KB+ 的签名体积负担。
+- **抗量子签名基石**：WOTS+ 是 XMSS、[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)（主网已部署）与 [`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)（测试网已部署的 324 B WOTS+C/XMSS 方案）的底层一次性签名原语，仅依赖标准哈希函数（SHA-256），没有任何椭圆曲线或格密码大数依赖。
+- **契合 CKB Cell 模型 & DevRel 阶梯教材**：账户模型链无法直接使用一次性签名；而 CKB 的 Cell 天生只能被消费一次（One-Off）。本项目用零 `unsafe`、零堆分配的纯 Rust 讲透标准 RFC 8391 WOTS+，并作为理解 SPHINCS+ 与 SHRINCS（WOTS+C）的桥梁。
 
 ## 工程结构
 
@@ -48,7 +48,7 @@ make test
 
 - [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
 - [ ] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试。
-- [ ] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `sighash_all` 与合约验签，补充 `ckb-testtool` 正常/篡改/多输入同 Group 测试，实测二进制体积与 CKB-VM cycles。
+- [ ] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，补充 `ckb-testtool` 正常/篡改/多输入同 Group 测试，实测二进制体积与 CKB-VM cycles，并与 SHRINCS / SPHINCS+ 横向对比。
 - [ ] **M4 — 进阶方向探索**：Partial Sighash（免重签提费）及向 XMSS + CKB 链上状态计数器演进。
 
 ## 文档索引

@@ -21,7 +21,8 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
 ### 1.2 核心设计原则
 
 - **RFC 8391 对齐**：底层 WOTS+ 算法严格遵循 RFC 8391（`WOTSP-SHA2_256`），便于与现有测试向量及 XMSS 标准兼容。
-- **单密码原语**：链上合约与 Sighash 统一使用 **SHA2-256**，最小化 RISC-V 二进制体积与依赖面。
+- **单密码原语**：链上合约与交易摘要统一使用 **SHA2-256**，最小化 RISC-V 二进制体积与依赖面。
+- **对齐 CKB 最新抗量子签名消息标准**：采用 **`CKB_TX_MESSAGE_ALL`（RFC 446）**（与 [`XuJiandong/shrincs-lock`](https://github.com/XuJiandong/shrincs-lock) 一致），将 Input Cell 内容纳入承诺范围，同时直接排除 `WitnessArgs.lock` 字段。
 - **公钥恢复（Public Key Recovery）**：与 CKB `secp256k1` 习惯一致，Witness 中不单独传完整公钥，而是从签名与消息摘要直接恢复出公钥根哈希 `pk_root`，再与 `lock.args` 比对。
 
 ---
@@ -50,7 +51,7 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
 | `H(KEY, M)` | `SHA256(toByte(1, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 64B | `L-tree` 双节点随机化压缩 |
 | `PRF(KEY, M)` | `SHA256(toByte(3, 32) \|\| KEY \|\| M)` | `KEY`: 32B, `M`: 32B | 派生密钥链、单步 `KEY` 与位掩码 `BM` |
 
-> 注：本规范在 WOTS+ 核心层不使用 `H_msg`（`toByte(2, 32)`）；交易消息摘要由 CKB 协议层的 `sighash_all`（见第 3.3 节）直接提供 32 字节 SHA-256 摘要。
+> 注：本规范在 WOTS+ 核心层不使用 `H_msg`（`toByte(2, 32)`）；交易消息摘要由 CKB 协议层的 `CKB_TX_MESSAGE_ALL`（见第 3.3 节）直接提供 32 字节 SHA-256 摘要。
 
 ### 2.3 32 字节地址结构 `ADRS`（RFC 8391 Section 2.5）
 
@@ -167,15 +168,27 @@ Offset   Length     Field
 32       2144 bytes signature  (67 * 32 bytes，按 chain 0..66 顺序拼接)
 ```
 
-### 3.3 `sighash_all` 消息摘要（SHA-256）
+### 3.3 `CKB_TX_MESSAGE_ALL` 交易摘要（RFC 446 + SHA-256）
 
-为保持合约仅依赖单一密码原语（SHA-256），`wots-plus-lock` 采用与 CKB 默认 `secp256k1_blake160_sighash_all` 相同覆盖范围的 **`SHA-256 sighash_all`**：
+参考 CKB 生态最新抗量子锁（[`shrincs-lock`](https://github.com/XuJiandong/shrincs-lock)）的实践，本规范采用 **[CKB_TX_MESSAGE_ALL (RFC 446)](https://github.com/nervosnetwork/rfcs/pull/446)** 构造待签名消息，底层哈希器采用 **SHA-256**（保持单原语特性）：
 
-1. 写入 `tx_hash`（32 bytes，通过 `load_tx_hash()` 获取）。
-2. 读取 `Source::GroupInput` 第 `0` 个 witness，解析为 `WitnessArgs`，将其 `lock` 字段替换为 **2,176 字节全零占位**（`[0u8; 2176]`），保留 `input_type` 与 `output_type`，重新 Molecule 序列化为 `zeroed_witness`；随后依次哈希 `(zeroed_witness.len() as u64).to_le_bytes()` 与 `zeroed_witness` 原文。
-3. 遍历 `Source::GroupInput` 中剩余所有 witness（`index = 1..`）：对每个 `w`，依次哈希 `(w.len() as u64).to_le_bytes()` 与 `w` 原文。
-4. 统计交易总 Input 数量 `input_count`，遍历 `Source::Input` 中索引 `i >= input_count` 的所有尾部多余 witness：对每个 `w`，依次哈希 `(w.len() as u64).to_le_bytes()` 与 `w` 原文。
-5. 输出 32 字节 SHA-256 摘要 `msg`，交由 WOTS+ 验签。
+- **域分离前缀**：Hasher 初始化后首先写入 16 字节域标签 `b"ckb-wots-msg----"`（类比 `shrincs-lock` 中 BLAKE2b 的 `personal = b"ckb-shrincs-msg-"`），防止跨协议签名重放。
+- **摘要输入顺序**（严格遵循 RFC 446）：
+  1. **交易哈希**：写入 `tx_hash`（32 bytes，通过 `load_tx_hash()` 获取）。
+  2. **所有 Input Cell 的内容**：遍历 `Source::Input` 中每个索引 `i`：
+     - 写入 `CellOutput` 原始字节（通过 `syscalls::load_cell` 读取）
+     - 写入 `(cell_data.len() as u32).to_le_bytes()`
+     - 写入 `cell_data` 原始字节（通过 `syscalls::load_cell_data` 读取）
+     - 同步累计总输入数 `input_cell_count`。
+  3. **当前 Script Group 的第 `0` 个 Witness**（解析为 Molecule `WitnessArgs`）：
+     - **直接排除 `lock` 字段**（无需像老式 `sighash_all` 那样回填定长全零占位，天然兼容不同变体长度的签名）
+     - 写入 `(input_type.len() as u32).to_le_bytes()` 与 `input_type` 原始字节
+     - 写入 `(output_type.len() as u32).to_le_bytes()` 与 `output_type` 原始字节。
+  4. **当前 Script Group 剩余 Witnesses**（`Source::GroupInput`，`index = 1..`）：
+     - 对每个 witness `w`，写入 `(w.len() as u32).to_le_bytes()` 与 `w` 原文。
+  5. **无对应 Input 的尾部多余 Witnesses**（`Source::Input`，`index >= input_cell_count`）：
+     - 对每个 witness `w`，写入 `(w.len() as u32).to_le_bytes()` 与 `w` 原文。
+- **内存安全实践（32 KB 分块流式加载）**：CKB-VM 总内存仅 4 MiB，而单个 `Witness` 或 `CellData` 可达数百 KB。读取 `CellOutput`、`CellData` 与 `Witness` 时应参考 `shrincs-lock` 采用定长缓冲区（如 `LOAD_BATCH_LENGTH = 32 * 1024`）分块 `load` 并流式喂入 `Sha256`，避免 OOM。
 
 ### 3.4 链上执行流程
 
@@ -187,7 +200,7 @@ Offset   Length     Field
         |                                         Error::EmptyWitnessLock (11)
         |                                         / InvalidWitnessLockLength (12)
         v 是
-[计算 SHA-256 sighash_all]
+[流式计算 SHA-256 CKB_TX_MESSAGE_ALL (RFC 446)]
         |
 [拆分 pub_seed (32B) || sig (2144B)]
         |
@@ -211,6 +224,7 @@ Offset   Length     Field
 | `11` | `EmptyWitnessLock` | `WitnessArgs.lock` 为 `None` |
 | `12` | `InvalidWitnessLockLength` | `WitnessArgs.lock` 长度不等于 `2,176` bytes |
 | `13` | `SignatureVerificationFailed` | 恢复出的 `lock_args` 与 `script.args` 不一致 |
+| `14` | `CkbTxMessageAll` | `CKB_TX_MESSAGE_ALL` 长度编码溢出或摘要构造失败 |
 
 ---
 
@@ -218,7 +232,7 @@ Offset   Length     Field
 
 ### 4.1 严格一次性原则（One-Time Use Invariant）
 
-同一对 `(sk_seed, pub_seed)` **绝对禁止对两条不同的 `sighash_all` 进行签名**。
+同一对 `(sk_seed, pub_seed)` **绝对禁止对两条不同的交易消息摘要（`CKB_TX_MESSAGE_ALL`）进行签名**。
 
 - 只要钱包对两笔不同的交易 $m_1, m_2$ 签过名，链上与内存池（Mempool）中就会暴露出两条消息在每条链上的较早节点 $\min(d_1[i], d_2[i])$。
 - 攻击者无需知道 `sk_seed`，即可在本地筛选出满足 $\forall i \in [0, 66],\; d_3[i] \ge \min(d_1[i], d_2[i])$ 的第三笔交易 $m_3$，通过继续向前哈希链构造出合法签名完成盗币。
@@ -235,7 +249,7 @@ Offset   Length     Field
 
 - **不要将同一个 WOTS+ `lock_args` 作为长期收款地址**。
 - 如果误向同一 `lock_args` 转入多个 Cell：
-  - 在**同一笔交易**中合并花掉所有这些 Cell：CKB 按 `lock_hash` 分组只执行一次脚本验证，所有 Cell 共享同一个 `sighash_all`，**安全**。
+  - 在**同一笔交易**中合并花掉所有这些 Cell：CKB 按 `lock_hash` 分组只执行一次脚本验证，所有 Cell 共享同一个 `CKB_TX_MESSAGE_ALL`，**安全**。
   - 分**两笔交易**先后花费：第二笔交易签名一旦广播即发生双签，存在被 Mempool 抢跑盗币的风险。
 
 ---
@@ -247,13 +261,31 @@ Offset   Length     Field
 - **链上验签哈希次数**：
   - 链恢复：`chain` 平均每条链约 $7.5$ 步 $\times 67 \approx 502$ 步（每步 3 次 SHA-256：`key`, `bm`, `F`），即平均约 **1,506 次** SHA-256（最坏 $15 \times 67 \times 3 = 3,015$ 次）。
   - `L-tree` 压缩：67 个叶子共有 66 次 `RAND_HASH`（每次 4 次 SHA-256：`key`, `bm0`, `bm1`, `H`），固定 **264 次** SHA-256。
-  - 最终承诺：`SHA256(pk_root || pub_seed)` **1 次**，加上 `sighash_all` 约数次 SHA-256。
-  - 总计平均约 **~1,775 次 SHA-256**（最坏 ~3,280 次），远低于 CKB 单笔交易默认 cycles 上限，且无堆内存动态密集分配需求。
-- **体积对比（概念参考）**：
-  - WOTS+（本规范）：`lock.args = 32 B`，`WitnessArgs.lock = 2,176 B`。
-  - SPHINCS+-128s（SLH-DSA-128s）：签名约 `7,856 B`。
+  - 最终承诺：`SHA256(pk_root || pub_seed)` **1 次**，加上 `CKB_TX_MESSAGE_ALL` 约数次 SHA-256。
+  - 总计平均约 **~1,775 次 SHA-256**（最坏 ~3,280 次），远低于 CKB 单笔交易默认 cycles 上限，且无任何动态堆分配（zero-alloc）与 `unsafe` 代码。
 
-### 5.2 向 XMSS 演进路线
+### 5.2 与 CKB 生态方案对比：RFC 8391 WOTS+ vs `shrincs-lock` (WOTS+C / SHRINCS) vs SPHINCS+
+
+| 维度 | **本规范：RFC 8391 WOTS+** | **[`XuJiandong/shrincs-lock`](https://github.com/XuJiandong/shrincs-lock)（WOTS+C / SHRINCS）** | **[`quantum-resistant-lock-script`](https://github.com/nervosnetwork/quantum-resistant-lock-script)（SPHINCS+）** |
+| :--- | :--- | :--- | :--- |
+| **定位** | One-Off 一次性 Lock / 教学原型 | 有状态主路径 + 无状态灾备的通用钱包锁（Testnet） | 无状态通用抗量子锁（Mainnet） |
+| **底层 WOTS 参数** | $n = 32, w = 16, len = 67$ | $n = 16, w = 256, len = 16$（WOTS+C） | FIPS 205（$n=16/24/32, w=16$） |
+| **防链路推进伪造** | 3 条 **Checksum 链** | 签名端多线程 **Grinding** 搜索 4B `ctr`，使字节和恒等于 `2040` | Checksum 链 |
+| **单步 Tweaked Hash** | RFC 8391 Robust（每步 3 次 SHA-256：`key`, `bm`, `F`） | 现代 Simple（预热 `pk_seed` 满块后，每步 **1 次** SHA-256） | Simple / Robust（FIPS 205 用 Simple） |
+| **公钥根压缩** | `L-tree`（66 次 `RAND_HASH`） | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | `L-tree` / `WOTS+ pk` 压缩 |
+| **签名大小** | **2,144 B** | 有状态 **324 B**（其中 WOTS+C 仅 **292 B**）；无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
+| **CKB-VM Cycles** | 待 M3 实测（纯 Rust `sha2`） | **9.5M**（有状态）/ **19.4M**（无状态，`ckb-opt-sha256`） | **11M ~ 150M** |
+| **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
+
+#### 为什么 `shrincs-lock` 不直接采用 RFC 8391
+
+1. **状态备份痛点（XMSS 死穴）**：RFC 8391 是纯有状态 XMSS；钱包在多设备间恢复静态备份极易造成 leaf 索引回滚与双签丢币。SHRINCS 在同一把公钥下保留了一条内置的 PORS+FP 无状态兜底路径，彻底消除了单点状态灾难。
+2. **8 倍签名体积差距**：RFC 8391 仅底层 WOTS+ 就占 **2,144 B**（因为 $n=32, w=16$ 且带 Checksum 链）；`shrincs-lock` 通过 WOTS+C（$n=16, w=256$ + 4B Grinding 取代 Checksum 链）把底层 OTS 压到 **292 B**，套上 XMSS 整条有状态签名也才 **324 B**。
+3. **3 倍哈希计算开销**：RFC 8391 沿用 2017 年前的 Robust Bitmask 构造（每步 3 次 PRF/F 调用）；而现代设计（FIPS 205 / SHRINCS）改用 Simple Tweakable Hash 并利用 `pk_seed` 填充为 64B 完整 SHA-256 block 预热上下文，每步压缩到 **1 次** SHA-256。
+4. **`L-tree` 开销**：标准 XMSS 的 `L-tree` 需要 66 次 `RAND_HASH`（264 次 SHA-256）；`shrincs-lock` 直接单次哈希压缩全部叶节点。
+5. **定位不同**：`shrincs-lock` 面向生产钱包极致省空间、省 cycles；而 **`ckb-wots-lock` 刻意以最干净的 RFC 8391 为起点**，用零依赖的 Safe Rust 讲透 WOTS+ 原语、Checksum、Tweakable Hash 与防双签机制，作为理解 `SPHINCS+` 与 `SHRINCS` 的桥梁，同时服务极简 One-Off 场景。
+
+### 5.3 向 XMSS 演进路线
 
 在当前 `WOTSP-SHA2_256` 基础就绪后，向完整 **XMSS** 演进的路径非常直接：
 1. 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，树的根哈希作为 `lock.args`。
@@ -265,11 +297,13 @@ Offset   Length     Field
 
 ## 6. 待确认的设计权衡（Open Questions）
 
-在进入核心代码实现前，以下 3 处权衡可按需要随时调整：
+在进入核心代码实现前，以下几处权衡可按需要随时调整（交易摘要已确定采用 **`CKB_TX_MESSAGE_ALL` / RFC 446**）：
 
-1. **`sighash_all` 哈希函数：SHA-256 vs BLAKE2b**
-   - 当前规范选 **SHA-256**，优点是合约只需一个密码原语（代码最简、RISC-V 体积最小）；若追求与 CKB 钱包基础设施生态（如通用签名器）对齐，也可改为标准 `ckbhash`（BLAKE2b）。
-2. **Winternitz 参数：$w = 16$ vs $w = 256$**
+1. **`CKB_TX_MESSAGE_ALL` 哈希函数：SHA-256 vs BLAKE2b**
+   - 当前规范选 **SHA-256**，优点是合约只需一个密码原语（代码最简、RISC-V 体积最小）；若追求与 `shrincs-lock` 及 CKB 生态钱包基础设施完全同构，也可改为 `ckb-hash`（BLAKE2b）。
+2. **SHA-256 实现：纯 Rust `sha2` vs `ckb-opt-sha256`**
+   - 默认用纯 Safe Rust `sha2`（零 `unsafe`、教学友好）；M3 阶段可对比切换 `ckb-opt-sha256` 后的 RISC-V cycles 收益。
+3. **Winternitz 参数：$w = 16$ vs $w = 256$**
    - 当前选 $w = 16$（签名 `2,144 B`，链长 15 步，验签 cycles 极低，与 RFC 8391 默认推荐一致）；若极致压缩 Witness 体积，可切到 $w = 256$（签名减半至 `1,088 B`，链长 255 步，验签哈希数约增 ~8.5 倍）。
-3. **公钥根压缩：`L-tree` vs 扁平哈希**
-   - 当前选 RFC 8391 标准 **`L-tree`**，与 XMSS/SPHINCS+ 规范保持一致，代价是增加 264 次 SHA-256；若仅用于纯一次性 WOTS+，也可简化为单次流式 `SHA256(pk[0] || ... || pk[66] || pub_seed)`。
+4. **公钥根压缩：`L-tree` vs 扁平哈希**
+   - 当前选 RFC 8391 标准 **`L-tree`**，与标准 XMSS 规范保持一致，代价是增加 264 次 SHA-256；若仅用于纯一次性 WOTS+，也可简化为单次流式 `SHA256(pk[0] || ... || pk[66] || pub_seed)`。

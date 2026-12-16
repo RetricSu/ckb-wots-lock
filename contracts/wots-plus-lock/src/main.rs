@@ -22,9 +22,10 @@ pub fn program_entry() -> i8 {
     // 1. Load `script.args` and check `args.len() == 32` (`Error::InvalidArgsLength`).
     // 2. Load witness[0] in `Source::GroupInput`, parse `WitnessArgs`, and extract `lock`
     //    (`Error::EmptyWitnessLock` / `Error::InvalidWitnessLockLength` if != 2,176 bytes).
-    // 3. Compute SHA-256 `sighash_all` across `tx_hash`, zeroed witness[0], remaining
-    //    group witnesses, and trailing witnesses beyond `inputs.len()`.
-    // 4. Parse `(pub_seed, sig)` and run `wots_plus::verify(&expected_args, pub_seed, sig, &sighash)`.
+    // 3. Streamingly compute SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) across `tx_hash`,
+    //    all input cells (`CellOutput || len || CellData`), witness[0] (`input_type` &
+    //    `output_type` only, excluding `lock`), remaining group witnesses, and trailing witnesses.
+    // 4. Parse `(pub_seed, sig)` and run `wots_plus::verify(&expected_args, pub_seed, sig, &msg)`.
     // 5. Return `0` on success or `Error::SignatureVerificationFailed as i8` on mismatch.
     let _ = error::Error::SignatureVerificationFailed;
     ckb_std::debug!("wots-plus-lock scaffold initialized");
