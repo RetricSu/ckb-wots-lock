@@ -150,6 +150,13 @@ deploy-devnet: build
 	cp build/release/wots-plus-lock build/release/wots-c-lock build/deploy/
 	offckb deploy --network devnet --target build/deploy -o deployment --type-id -y
 
+deploy-testnet:
+	mkdir -p build/release
+	$(MAKE) -e CUSTOM_RUSTFLAGS="" -C contracts/wots-c-lock build
+	rm -rf build/deploy-testnet && mkdir -p build/deploy-testnet
+	cp build/release/wots-c-lock build/deploy-testnet/
+	offckb deploy --network testnet --target build/deploy-testnet -o deployment --type-id $${PRIVKEY_FILE:+--privkey-file "$$PRIVKEY_FILE"} -y
+
 # Generate checksum info for reproducible build
 CHECKSUM_FILE := build/checksums-$(MODE).txt
 checksum: build
@@ -289,5 +296,5 @@ coverage-install:
 coverage-clean:
 	rm -rf $(COVERAGE_DIR)
 
-.PHONY: build test check clippy fmt cargo clean prepare deploy-devnet checksum \
+.PHONY: build test check clippy fmt cargo clean prepare deploy-devnet deploy-testnet checksum \
         build-sim build-sim-cov coverage-run-tests coverage coverage-html coverage-lcov coverage-install coverage-clean

@@ -348,8 +348,12 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 3. **v2 — 协议层区块链实战适配（M5，已完成）**：
    - **One-Off `WOTS+C`（`292 B`）**：已实现 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩（纯 Safe Rust `sha2`，`63.11 KiB` ELF，合约实测 **~10.4M cycles**），完成与 `XuJiandong/shrincs-rs` 的 100 组双向差分互验，签名体积小于 SHRINCS（`324 B`）且完全无状态。
    - **纯合约层 Partial Sighash**：基于共享库 `crates/wots-lock-common` 为 `wots-plus-lock` 与 `wots-c-lock` 统一提供 `SighashMode::PartialSingle`（`0x01`，`SIGHASH_SINGLE | ANYONECANPAY`），已在本地及 `offckb` devnet 跑通“单次签名后更换 Sponsor 手续费 Cell 与 10x 加费上链”。
-4. **Pudge Testnet 部署与实弹回归（M6）**：
-   - 将 v1 / v2 合约部署至 CKB Pudge Testnet，完成真实全节点环境下的单输入、多输入共享 Group 及 Partial Sighash 提费重发回归测试。
+4. **Pudge Testnet 部署与实弹回归（M6，已完成）**：
+   - 经评估 `apps/wots-vault` 后续直接面向 v2（`wots-c-lock`）演进，故优先将 v2 `wots-c-lock`（关闭 `debug-assertions` 裁剪后 `48,504 B` / `47.37 KiB`）以 **`--type-id`** 部署至 CKB Pudge Testnet（`codeHash = 0xfe32c5bdcafb95d3f314a3856eda0c9a0c5c1db678b66918c7874b678695947f`，部署 tx `0xa6bd7e6216e5429da0c6a095875b9c8297bab37d5d53612f9f7ec01b37069d53`）。
+   - 在 Pudge Testnet 真实节点跑通全部 3 项回归：
+     - 单输入 `All`（292 B）：`0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8`（`9,793,226 cycles`）；
+     - 多输入同 Script Group（292 B）：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）；
+     - Partial Sighash Bump Fee（293 B）：单次签名后广播 `txA`（`0x36e39815...`，`2,000` shannons，`11,444,597 cycles`），未重签 WOTS+C 直接替换 Sponsor 广播 `txB`（`0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`，`500,000` shannons，`11,452,227 cycles`），成功 RBF 覆盖 `txA` 并上链确认。
 5. **桌面应用打磨（M7） & CCC Remote Signing（M8）**：
    - 先在 M7 精修 `apps/wots-vault`（支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee、v1/v2 对比 Inspect 视图）；再在 M8 接入 CCC Remote Signing 与 3 条单签安全护栏。
 6. **远期探索 — 向 XMSS 演进（v3）**：

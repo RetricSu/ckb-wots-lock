@@ -31,6 +31,22 @@
       ]
     }
   },
-  "testnet": {},
+  "testnet": {
+    "wots-c-lock": {
+      "codeHash": "0xfe32c5bdcafb95d3f314a3856eda0c9a0c5c1db678b66918c7874b678695947f",
+      "hashType": "type",
+      "cellDeps": [
+        {
+          "cellDep": {
+            "outPoint": {
+              "txHash": "0xa6bd7e6216e5429da0c6a095875b9c8297bab37d5d53612f9f7ec01b37069d53",
+              "index": 0
+            },
+            "depType": "code"
+          }
+        }
+      ]
+    }
+  },
   "mainnet": {}
 }

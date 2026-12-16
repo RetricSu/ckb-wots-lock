@@ -110,12 +110,12 @@
 
 ## 4. Layer 4 — Pudge Testnet 实弹回归与钱包端验收
 
-### 4.1 Pudge Testnet 真实链上验证（M6）
+### 4.1 Pudge Testnet 真实链上验证（M6，已完成）
 
-- 将 `build/release/wots-plus-lock` 部署到 **CKB Pudge Testnet**，在真实节点与矿工共识下跑通：
-  1. 单 Input 解锁交易；
-  2. 多 Input 同 Script Group 合并解锁交易；
-  3. （M5 引入后）v2 Partial Sighash 替换手续费 Cell 连续重发交易（验证旧交易失效、加费交易成功上链）。
+- 已通过 `make deploy-testnet` 将主力合约 v2 `wots-c-lock`（Type ID，`48,504 B` / `47.37 KiB`）部署到 **CKB Pudge Testnet**（`codeHash = 0xfe32c5bdcafb95d3f314a3856eda0c9a0c5c1db678b66918c7874b678695947f`，部署 tx `0xa6bd7e6216e5429da0c6a095875b9c8297bab37d5d53612f9f7ec01b37069d53`），并通过 `apps/wots-vault/scripts/e2e-testnet-wots-c.ts` 在真实测试网节点与矿工共识下跑通：
+  1. 单 Input 解锁交易：`0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8`（`9,793,226 cycles`）；
+  2. 多 Input 同 Script Group 合并解锁交易：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）；
+  3. Partial Sighash 替换手续费 Cell RBF 重发交易：单次签名后先发 `txA`（`0x36e39815cad7c5bd7e265939aa7e3dfc60a428a790f89463a3264a90dbe19da7`），未重签 WOTS+C 切换 Sponsor B 加费 250x 后发 `txB`（`0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`，`11,452,227 cycles`），成功替换 `txA` 并上链确认。
 
 ### 4.2 桌面钱包与 CCC Remote Signing 护栏验收（M4 / M7 / M8）
 
@@ -136,6 +136,6 @@
 | **M3（v1 链上锁）** | ✅ `make build` 零警告且二进制 < 100 KB（实测 65.77 KiB）；`make test` 覆盖 Layer 2 全边界 + Layer 3 全错误码 + 独立 Python RFC 446 互验 + 最坏情况 cycles 记录。 |
 | **M4（Devnet 狗粮 + 钱包 v1）** | ✅ `make deploy-devnet` 部署 `offckb` devnet；`apps/wots-vault` 后端 `cargo test` + `clippy` + 前端 `pnpm build` 通过，真实 devnet 节点完成注资→Sweep 全流程 E2E（实测 15,981,962 cycles）。 |
 | **M5（v2 `WOTS+C` + Partial Sighash）** | ✅ `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100 组双向差分互验全绿；两套合约 ELF 体积 `66.45 KiB` / `63.11 KiB`；Partial Sighash 攻防用例与 `offckb` devnet 实测 E2E 全绿，并产出四档方案实测 cycles 对比表（`wots-c` **~10.4M** cycles）。 |
-| **M6（Pudge Testnet 回归）** | 合约部署至 Pudge Testnet 并留存部署记录；真实 Testnet 上跑通单输入、多输入共享 Group 及 Partial Sighash 提费重发交易。 |
+| **M6（Pudge Testnet 回归）** | ✅ v2 `wots-c-lock`（Type ID，`47.37 KiB`）部署至 Pudge Testnet 并留存部署记录（`codeHash = 0xfe32c5bd...`）；真实 Testnet 上跑通单输入（`9,793,226 cycles`）、多输入同 Group（`9,802,454 cycles`）及 Partial Sighash RBF 提费重发交易（`0x8ba362b1...`，`11,452,227 cycles`）。 |
 | **M7（桌面应用打磨）** | `apps/wots-vault` 支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee 与 v1/v2 Inspector 对比，在 Testnet 完成端到端验证。 |
 | **M8（CCC Remote Signing）** | 完成 `SignerCkbWots*` + `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 集成；3 条单签安全护栏集成测试全绿。 |
