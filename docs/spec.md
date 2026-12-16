@@ -295,7 +295,7 @@ Offset   Length     Field
 | **公钥根压缩** | `L-tree`（66 次 `RAND_HASH`） | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | `L-tree` / `WOTS+ pk` 压缩 |
 | **签名大小** | **2,144 B** | **`292 B`** | 有状态 **324 B** / 无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
 | **状态需求** | 严格一次性 | 严格一次性 | 日常有状态（带无状态兜底） | 无状态 |
-| **CKB-VM Cycles** | **15.2M ~ 18.7M**（纯 Rust `sha2` 实测） | 待 M4 实测（对比 `ckb-opt-sha256`） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
+| **CKB-VM Cycles** | **15.2M ~ 18.7M**（纯 Rust `sha2` 实测） | 待 M5 实测（对比 `ckb-opt-sha256`） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
 | **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | 极简 Safe Rust（或对照 `ckb-opt-sha256`） | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
 
 #### 为什么 `shrincs-lock` 不直接采用 RFC 8391
@@ -306,27 +306,33 @@ Offset   Length     Field
 4. **`L-tree` 开销**：标准 XMSS 的 `L-tree` 需要 66 次 `RAND_HASH`（264 次 SHA-256）；`shrincs-lock` 直接单次哈希压缩全部叶节点。
 5. **定位不同**：`shrincs-lock` 面向生产钱包极致省空间、省 cycles；而 **`ckb-wots-lock` 刻意以最干净的 RFC 8391 为起点**，用零依赖的 Safe Rust 讲透 WOTS+ 原语、Checksum、Tweakable Hash 与防双签机制，作为理解 `SPHINCS+` 与 `SHRINCS` 的桥梁，同时服务极简 One-Off 场景。
 
-### 5.3 演进路线（v1 → v2 → v3 / XMSS）
+### 5.3 演进路线（v1 → Devnet 狗粮 → v2 → Testnet → App 精修 → Remote Signing）
 
-1. **v1 — 标准教学基线（M2 ~ M3）**：
-   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与双签伪造演示测试，给出真实 CKB-VM cycles 基准。
-2. **v2 — 区块链实战适配（M4）**：
+1. **v1 — 标准教学基线（M2 ~ M3，已完成）**：
+   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与官方 `xmss-reference` KAT / 双签伪造演示测试，实测 ELF `65.77 KiB`、CKB-VM `15.2M ~ 18.7M cycles`。
+2. **Devnet 狗粮闭环与钱包 v1（M4，已完成）**：
+   - 通过 `offckb` 部署至本地 devnet 并构建 `apps/wots-vault`（Tauri v2 + CCC）v1，打通真实注资、Sweep 扫空（devnet 实测 `15,981,962 cycles`）与 67 链原理透视。
+3. **v2 — 协议层区块链实战适配（M5）**：
    - **One-Off `WOTS+C`（`292 B`）**：引入 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩，实现体积小于 SHRINCS（`324 B`）且完全无状态的极限 One-Off 锁，并同场对比纯 Rust `sha2` 与 `ckb-opt-sha256`。
    - **纯合约层 Partial Sighash**：基于 Lock Script 自主控制签名覆盖范围（不改 L1），提供 `SIGHASH_SINGLE | ANYONECANPAY` 模式，彻底解决 One-Off 锁在 Mempool 中“提费不敢重签”的实战痛点。
-3. **v3 — 向 XMSS 演进探索**：
-   - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`（树高 $h = 10$ 支持 1,024 次签名，仅多 324 字节）。
-   - **CKB 特色状态管理**：探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`，与 `shrincs-lock` 的“本地状态 + 无状态灾备”路线形成机制对照。
+4. **Pudge Testnet 部署与实弹回归（M6）**：
+   - 将 v1 / v2 合约部署至 CKB Pudge Testnet，完成真实全节点环境下的单输入、多输入共享 Group 及 Partial Sighash 提费重发回归测试。
+5. **桌面应用打磨（M7） & CCC Remote Signing（M8）**：
+   - 先在 M7 精修 `apps/wots-vault`（支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee、v1/v2 对比 Inspect 视图）；再在 M8 接入 CCC Remote Signing 与 3 条单签安全护栏。
+6. **远期探索 — 向 XMSS 演进（v3）**：
+   - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`；并探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`。
 
-### 5.4 桌面钱包与 CCC 生态集成规划（M5：`WOTS+ One-Off Vault`）
+### 5.4 桌面钱包与 CCC 生态集成规划（M4 / M7 / M8：`WOTS+ One-Off Vault`）
 
-在链上 Lock 合约就绪后，配套构建一个**真正可用、克制纯粹的桌面端抗量子一次性保险库钱包**（面向一次性冷存储与长期保管，而非日常高频钱包；不在钱包产品中包含攻击演示，双签伪造验证仅保留在 `wots-plus` Rust 单元测试中）：
+配套构建**真正可用、克制纯粹的桌面端抗量子一次性保险库钱包**（面向一次性冷存储与长期保管，而非日常高频钱包；不在钱包产品中包含攻击演示，双签伪造验证仅保留在 `wots-plus` Rust 单元测试中）：
 
 - **技术栈**：**Tauri v2**（Rust 后端直接复用本仓库 `crates/wots-plus`，零重复密码学实现）+ React/Vite + **CCC（`@ckb-ccc/core`）**。
-- **核心产品能力（钱包 v1）**：
-  1. **严格不可逆生命周期状态机**：基于助记词派生多组一次性 Vault（`Vault #0, #1, ...`），UI 强约束 **`Unused → Funded → Spent / Burned`**，一旦签过一次名立即持久化标记为 `Burned` 并永久禁止再次签名。
-  2. **一等公民 Partial Sighash 提费（Bump Fee）**：签发 WOTS+ 时默认/可选走第 4.2 节的 Lock Script 级 Partial Sighash（仅锁死本 Vault Input + 收款目标 Output），手续费由外部热钱包/手续费 Cell 独立拼装。网络拥堵时可在钱包内直接替换手续费 Cell 重发交易，**WOTS+ 密钥全程只签一次**。
-  3. **原理透视面板（Inspect View）**：在签名确认与交易详情中提供可选展开的密码学透视视图，直观呈现各条哈希链步数进度、Checksum（v1）或 Grinding 计数（v2）、公钥恢复路径、实际 Witness 大小与链上消耗 cycles。
-- **CCC 生态与 Remote Signing 集成（钱包 v2）**：
+- **钱包 v1（M4，已完成）**：严格不可逆生命周期状态机（`Unused → Funded → Burned`）、Devnet 注资与 Sweep 扫空、67 条哈希链原理透视面板（Inspect View）。
+- **钱包 v2 精修（M7）**：
+  1. **Devnet / Pudge Testnet 网络切换**与多资产/交易详情打磨；
+  2. **一等公民 Partial Sighash 提费（Bump Fee）**：签发 WOTS+ 时支持 Lock Script 级 Partial Sighash（仅锁死本 Vault Input + 收款目标 Output），手续费由外部热钱包/手续费 Cell 独立拼装。网络拥堵时可在钱包内直接替换手续费 Cell 重发交易，**WOTS+ 密钥全程只签一次**；
+  3. **v1 / v2 Inspector 对比**：同时支持 RFC 8391（`2,144 B` Checksum 链）与 `WOTS+C`（`292 B` Grinding 计数器）可视化透视。
+- **CCC Remote Signing 集成（M8）**：
   - 参考 [`ckb-devrel/ccc#667`](https://github.com/ckb-devrel/ccc/pull/667)（`@ckb-ccc/sphincs-lock`）的适配器模式，实现 `SignerCkbWotsPublicKey` / `SignerCkbWotsPrivateKey`。
   - 通过 `@ckb-ccc/core` 的 **`SignerJsonRpcProviderSession`** 与 **`@ckb-ccc/libp2p`** 暴露单次远程签名能力，使任何接入 CCC 的 CKB dApp（如 `.cell`、UDT、Spore 应用）都能配对调用，并与 Partial Sighash 配合（dApp 端负责拼装与后续提费，Vault 端只签一次）。
   - **Remote Signing 强制安全护栏（3 条硬约束）**：

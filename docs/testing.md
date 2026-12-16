@@ -95,7 +95,7 @@
    - 监控 `build/release/wots-plus-lock` 文件大小（目标 **< 100 KB**，严格远低于 500 KB 上限）；
    - 验证 `crates/wots-plus` 与核心验签路径保持 **0 `unsafe`** 与 **0 动态堆分配（zero-alloc）**。
 
-### 3.3 v2 Partial Sighash 攻防用例（M4）
+### 3.3 v2 Partial Sighash 攻防用例（M5）
 
 针对 Lock Script 级 `SIGHASH_SINGLE | ANYONECANPAY` 模式，必须包含以下 Mempool 模拟测试：
 
@@ -108,17 +108,18 @@
 
 ## 4. Layer 4 — Pudge Testnet 实弹回归与钱包端验收
 
-### 4.1 Pudge Testnet 真实链上验证（M3 / M4）
+### 4.1 Pudge Testnet 真实链上验证（M6）
 
 - 将 `build/release/wots-plus-lock` 部署到 **CKB Pudge Testnet**，在真实节点与矿工共识下跑通：
   1. 单 Input 解锁交易；
   2. 多 Input 同 Script Group 合并解锁交易；
-  3. （M4）v2 Partial Sighash 替换手续费 Cell 连续重发交易（验证旧交易失效、加费交易成功上链）。
+  3. （M5 引入后）v2 Partial Sighash 替换手续费 Cell 连续重发交易（验证旧交易失效、加费交易成功上链）。
 
-### 4.2 桌面钱包与 CCC Remote Signing 护栏验收（M5）
+### 4.2 桌面钱包与 CCC Remote Signing 护栏验收（M4 / M7 / M8）
 
-- **状态机防复签**：同一 Vault 完成一次签名后，本地立即持久化为 `Burned`；模拟强行再次发起本地签名 → **必须被拒绝**。
-- **CCC Remote Signing 三条硬护栏**：
+- **状态机防复签（M4 已实现）**：同一 Vault 完成一次签名后，本地立即持久化为 `Burned`；模拟强行再次发起本地签名 → **必须被拒绝**。
+- **桌面钱包精修（M7）**：Devnet / Testnet 网络切换、钱包内一键 Partial Sighash Bump Fee 真实上链验证、v1/v2 Inspector 数据一致。
+- **CCC Remote Signing 三条硬护栏（M8）**：
   1. 外部 dApp 发起 `sign_message` → **必须返回 `UserRejected` / 方法禁止**；
   2. 外部 dApp 连续发起两笔不同 `sign_transaction`（哪怕仅改动手续费）→ 第二笔 **必须触发单签熔断直接拒绝**；
   3. 同一 `requestId` 在 120 秒内因网络抖动重传 → 走 CCC `get_result` 缓存返回原结果，**绝不重新调起 WOTS+ 私钥签名**。
@@ -129,7 +130,10 @@
 
 | 里程碑 | 必须满足的合入门禁 |
 | :--- | :--- |
-| **M2（`wots-plus` 核心）** | `cargo test -p wots-plus` 全绿：包含 `XMSS/xmss-reference` 官方 KAT 全字节匹配、极值边界、Checksum 拦截、双签伪造自证测试，且零编译警告、零 `unsafe`。 |
-| **M3（v1 链上锁）** | `make build` 零警告且二进制 < 100 KB；`make test` 覆盖 Layer 2 全边界 + Layer 3 全错误码 + 独立 Python RFC 446 互验 + 最坏情况 cycles 记录；完成 Pudge Testnet 实弹交易验证。 |
-| **M4（v2 区块链适配）** | `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100+ 组差分互验全绿；Partial Sighash 攻防用例全绿；产出四档方案（RFC 8391 WOTS+ / One-Off WOTS+C / SHRINCS / SPHINCS+）真实 cycles 对比表。 |
-| **M5（One-Off Vault 钱包）** | 桌面端连 Pudge Testnet 完成真实入账/扫空/Partial Bump Fee 全流程；3 条 CCC Remote Signing 安全护栏集成测试全绿。 |
+| **M2（`wots-plus` 核心）** | ✅ `cargo test -p wots-plus` 全绿：包含 `XMSS/xmss-reference` 官方 KAT 全字节匹配、极值边界、Checksum 拦截、双签伪造自证测试，且零编译警告、零 `unsafe`。 |
+| **M3（v1 链上锁）** | ✅ `make build` 零警告且二进制 < 100 KB（实测 65.77 KiB）；`make test` 覆盖 Layer 2 全边界 + Layer 3 全错误码 + 独立 Python RFC 446 互验 + 最坏情况 cycles 记录。 |
+| **M4（Devnet 狗粮 + 钱包 v1）** | ✅ `make deploy-devnet` 部署 `offckb` devnet；`apps/wots-vault` 后端 `cargo test` + `clippy` + 前端 `pnpm build` 通过，真实 devnet 节点完成注资→Sweep 全流程 E2E（实测 15,981,962 cycles）。 |
+| **M5（v2 `WOTS+C` + Partial Sighash）** | `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100+ 组差分互验全绿；Partial Sighash 攻防用例全绿；`offckb` devnet 验证通过并产出四档方案（RFC 8391 WOTS+ / One-Off WOTS+C / SHRINCS / SPHINCS+）真实 cycles 对比表。 |
+| **M6（Pudge Testnet 回归）** | 合约部署至 Pudge Testnet 并留存部署记录；真实 Testnet 上跑通单输入、多输入共享 Group 及 Partial Sighash 提费重发交易。 |
+| **M7（桌面应用打磨）** | `apps/wots-vault` 支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee 与 v1/v2 Inspector 对比，在 Testnet 完成端到端验证。 |
+| **M8（CCC Remote Signing）** | 完成 `SignerCkbWots*` + `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 集成；3 条单签安全护栏集成测试全绿。 |

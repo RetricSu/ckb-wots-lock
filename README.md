@@ -35,7 +35,7 @@ ckb-wots-lock/
 | 方案 | 定位 | 签名大小 | CKB-VM Cycles | 状态需求 |
 | :--- | :--- | :--- | :--- | :--- |
 | **本仓库 v1：RFC 8391 WOTS+** | 标准教学基线 / One-Off | `2,144 B` | **15.2M ~ 18.7M**（实测，ELF `65.77 KiB`） | 严格一次性 |
-| **本仓库 v2：One-Off WOTS+C** | 区块链极致剪枝 One-Off | **`292 B`** | 待 M4 实测（对比 `ckb-opt-sha256`） | 严格一次性 |
+| **本仓库 v2：One-Off WOTS+C** | 区块链极致剪枝 One-Off | **`292 B`** | 待 M5 实测（对比 `ckb-opt-sha256`） | 严格一次性 |
 | **[`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)** | 通用钱包（有状态 + 无状态灾备） | `324 B` / `2,568 B` | **9.5M**（有状态）/ **19.4M**（无状态） | 日常有状态 |
 | **[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)** | 主网通用无状态钱包 | `7,856 B+` | **11M ~ 150M** | 无状态 |
 
@@ -80,7 +80,10 @@ pnpm tauri dev
 - [x] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试（含 `XMSS/xmss-reference` 官方 KAT 全字节比对）。
 - [x] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，完成 `ckb-testtool` 全错误码/32KB 流式边界/输入篡改/多输入同 Group 测试与独立 Python 互验，实测 ELF 体积 **65.77 KiB**、CKB-VM **15.2M ~ 18.7M cycles**。
 - [x] **M4 — Devnet 狗粮闭环与桌面端 `One-Off Vault` v1（Tauri v2 + CCC）**：通过 `offckb` 部署至本地 devnet，完成桌面钱包（`Unused → Funded → Burned` 不可逆生命周期锁、Devnet 一键注资、Sweep 扫空、67 链原理透视 Inspect 视图），并在真实 devnet 节点完成全流程 E2E 验证（**15,981,962 cycles**）。
-- [ ] **M5 — 区块链实战升级（v2）+ CCC Remote Signing + Testnet 部署**：实现极限剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（免重签提费），同步升级桌面钱包 Bump Fee、接入 CCC Remote Signing（带禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏），部署至 **Pudge Testnet** 并输出四档实测对比表。
+- [ ] **M5 — 协议层区块链实战升级（v2：`WOTS+C` + Partial Sighash）**：实现极限剪枝 **One-Off `WOTS+C`（292 B）**（与 `XuJiandong/shrincs-rs` 差分互验）与纯合约层 **Partial Sighash**（免重签提费，无需改动 CKB L1），在本地及 `offckb` devnet 验证并输出四档实测 cycles 对比表。
+- [ ] **M6 — Pudge Testnet 部署与实弹回归**：将合约部署至 **CKB Pudge Testnet**，完成真实节点上的单输入、多输入同 Group、以及 Partial Sighash 替换手续费重发回归验证。
+- [ ] **M7 — 桌面应用打磨（App Refining）**：打磨 `apps/wots-vault` 交互体验、支持 Devnet / Testnet 网络切换、钱包内一键 Partial Sighash **Bump Fee（免重签提费）**，以及 v1（2,144 B）与 v2（292 B）Inspector 对比视图。
+- [ ] **M8 — CCC Remote Signing 集成**：实现 `SignerCkbWots*` 适配器并通过 `@ckb-ccc/core` `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 接入远程签名，强制落地禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏。
 
 ## 文档索引
 
