@@ -1,0 +1,8 @@
+[package]
+name = "wots-plus"
+version = "0.1.0"
+edition = "2024"
+description = "Pure no_std RFC 8391 WOTS+ (SHA2-256, n=32, w=16) implementation"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
