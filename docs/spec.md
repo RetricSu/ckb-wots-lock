@@ -177,14 +177,13 @@ Offset   Length     Field
 - **摘要输入顺序**（严格遵循 RFC 446）：
   1. **交易哈希**：写入 `tx_hash`（32 bytes，通过 `load_tx_hash()` 获取）。
   2. **所有 Input Cell 的内容**：遍历 `Source::Input` 中每个索引 `i`：
-     - 写入 `CellOutput` 原始字节（通过 `syscalls::load_cell` 读取）
+     - 写入 `CellOutput` 原始 Molecule 字节（通过 `syscalls::load_cell` 读取，不额外加长度前缀）
      - 写入 `(cell_data.len() as u32).to_le_bytes()`
      - 写入 `cell_data` 原始字节（通过 `syscalls::load_cell_data` 读取）
      - 同步累计总输入数 `input_cell_count`。
   3. **当前 Script Group 的第 `0` 个 Witness**（解析为 Molecule `WitnessArgs`）：
      - **直接排除 `lock` 字段**（无需像老式 `sighash_all` 那样回填定长全零占位，天然兼容不同变体长度的签名）
-     - 写入 `(input_type.len() as u32).to_le_bytes()` 与 `input_type` 原始字节
-     - 写入 `(output_type.len() as u32).to_le_bytes()` 与 `output_type` 原始字节。
+     - 读取 `WitnessArgs` 中 `input_type` / `output_type` 的原始 Molecule `BytesOpt` 切片（`None` 为空，`Some` 为 `len_u32_le || payload`），分别写入 `(slice.len() as u32).to_le_bytes()` 与 `slice` 原始字节。
   4. **当前 Script Group 剩余 Witnesses**（`Source::GroupInput`，`index = 1..`）：
      - 对每个 witness `w`，写入 `(w.len() as u32).to_le_bytes()` 与 `w` 原文。
   5. **无对应 Input 的尾部多余 Witnesses**（`Source::Input`，`index >= input_cell_count`）：
@@ -272,13 +271,18 @@ Offset   Length     Field
 
 ## 5. 性能预算与演进路径
 
-### 5.1 理论开销估算（待实测后更新实际 CKB-VM Cycles）
+### 5.1 理论开销与 M3 实测基准（纯 Rust `sha2` + CKB-VM）
 
 - **链上验签哈希次数**：
   - 链恢复：`chain` 平均每条链约 $7.5$ 步 $\times 67 \approx 502$ 步（每步 3 次 SHA-256：`key`, `bm`, `F`），即平均约 **1,506 次** SHA-256（最坏 $15 \times 67 \times 3 = 3,015$ 次）。
   - `L-tree` 压缩：67 个叶子共有 66 次 `RAND_HASH`（每次 4 次 SHA-256：`key`, `bm0`, `bm1`, `H`），固定 **264 次** SHA-256。
   - 最终承诺：`SHA256(pk_root || pub_seed)` **1 次**，加上 `CKB_TX_MESSAGE_ALL` 约数次 SHA-256。
-  - 总计平均约 **~1,775 次 SHA-256**（最坏 ~3,280 次），远低于 CKB 单笔交易默认 cycles 上限，且无任何动态堆分配（zero-alloc）与 `unsafe` 代码。
+  - 总计平均约 **~1,775 次 SHA-256**（最坏 ~3,280 次），无任何动态堆分配（zero-alloc）与 `unsafe` 代码。
+- **M3 实测数据（`build/release/wots-plus-lock` + `ckb-testtool` RISC-V VM）**：
+  - **ELF 二进制体积**：**67,344 bytes（65.77 KiB）**（含 release debuginfo，未 strip，远低于 500 KB 上限）
+  - **单输入交易（`test_wots_unlock_success`）**：**15,210,723 cycles（~15.2M）**
+  - **多输入共享 Group 交易（2 输入 + `input_type`/`output_type` + 额外/尾部 witness）**：**17,153,225 cycles（~17.2M）**
+  - **近最坏情况交易（`630 / 1005` 链恢复步数）**：**18,681,284 cycles（~18.7M）**
 
 ### 5.2 四档抗量子方案对比：v1 (RFC 8391) vs v2 (One-Off WOTS+C) vs SHRINCS vs SPHINCS+
 
@@ -291,7 +295,7 @@ Offset   Length     Field
 | **公钥根压缩** | `L-tree`（66 次 `RAND_HASH`） | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | `L-tree` / `WOTS+ pk` 压缩 |
 | **签名大小** | **2,144 B** | **`292 B`** | 有状态 **324 B** / 无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
 | **状态需求** | 严格一次性 | 严格一次性 | 日常有状态（带无状态兜底） | 无状态 |
-| **CKB-VM Cycles** | 待 M3 实测（纯 Rust `sha2`） | 待 M4 实测（对比 `ckb-opt-sha256`） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
+| **CKB-VM Cycles** | **15.2M ~ 18.7M**（纯 Rust `sha2` 实测） | 待 M4 实测（对比 `ckb-opt-sha256`） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
 | **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | 极简 Safe Rust（或对照 `ckb-opt-sha256`） | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
 
 #### 为什么 `shrincs-lock` 不直接采用 RFC 8391

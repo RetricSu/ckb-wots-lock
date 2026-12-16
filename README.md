@@ -2,7 +2,7 @@
 
 基于 **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** 的 Nervos CKB 一次性抗量子 Lock Script（Rust 原型工程）。
 
-> **当前状态**：已完成 Workspace 脚手架搭建与协议规范（`docs/spec.md`），核心密码学库与链上合约处于骨架就绪阶段。
+> **当前状态**：已完成 **M1 ~ M3**（`crates/wots-plus` RFC 8391 核心库 + `XMSS/xmss-reference` 官方 KAT 全字节通过、`contracts/wots-plus-lock` SHA-256 `CKB_TX_MESSAGE_ALL` 链上验证 + Layer 2/3 全量测试通过），ELF 体积 **65.77 KiB**、单输入 **15.2M cycles**。
 
 ## 为什么做这个项目
 
@@ -14,10 +14,12 @@
 ```text
 ckb-wots-lock/
 ├── crates/
-│   └── wots-plus/            # 纯 no_std RFC 8391 WOTS+ (SHA2-256) 核心库骨架
+│   └── wots-plus/            # 纯 no_std / 0 unsafe / 0 alloc RFC 8391 WOTS+ (SHA2-256) 核心库与官方 KAT
 ├── contracts/
-│   └── wots-plus-lock/       # CKB Lock Script 合约（基于 ckb-script-templates）
-├── tests/                    # ckb-testtool 集成测试
+│   └── wots-plus-lock/       # CKB Lock Script 合约（流式 RFC 446 CKB_TX_MESSAGE_ALL + WOTS+ 验签）
+├── scripts/
+│   └── verify_rfc446.py      # 独立 Python RFC 446 摘要与 Molecule WitnessArgs 交叉验算脚本
+├── tests/                    # ckb-testtool Layer 2/3 集成测试与 cycles 基准测试
 ├── docs/
 │   ├── spec.md               # 密码学参数、CKB 协议格式、安全模型与演进规范
 │   └── testing.md            # 四层测试与外部交叉验证方案
@@ -27,12 +29,12 @@ ckb-wots-lock/
 
 ## 四档抗量子方案对比定位
 
-| 方案 | 定位 | 签名大小 | 状态需求 |
-| :--- | :--- | :--- | :--- |
-| **本仓库 v1：RFC 8391 WOTS+** | 标准教学基线 / One-Off | `2,144 B` | 严格一次性 |
-| **本仓库 v2：One-Off WOTS+C** | 区块链极致剪枝 One-Off | **`292 B`** | 严格一次性 |
-| **[`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)** | 通用钱包（有状态 + 无状态灾备） | `324 B` / `2,568 B` | 日常有状态 |
-| **[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)** | 主网通用无状态钱包 | `7,856 B+` | 无状态 |
+| 方案 | 定位 | 签名大小 | CKB-VM Cycles | 状态需求 |
+| :--- | :--- | :--- | :--- | :--- |
+| **本仓库 v1：RFC 8391 WOTS+** | 标准教学基线 / One-Off | `2,144 B` | **15.2M ~ 18.7M**（实测，ELF `65.77 KiB`） | 严格一次性 |
+| **本仓库 v2：One-Off WOTS+C** | 区块链极致剪枝 One-Off | **`292 B`** | 待 M4 实测（对比 `ckb-opt-sha256`） | 严格一次性 |
+| **[`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)** | 通用钱包（有状态 + 无状态灾备） | `324 B` / `2,568 B` | **9.5M**（有状态）/ **19.4M**（无状态） | 日常有状态 |
+| **[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)** | 主网通用无状态钱包 | `7,856 B+` | **11M ~ 150M** | 无状态 |
 
 ## 快速开始
 
@@ -50,15 +52,15 @@ rustup target add riscv64imac-unknown-none-elf
 # 编译 RISC-V 合约二进制 (build/release/wots-plus-lock) 与 workspace crate
 make build
 
-# 运行测试（当前为脚手架基线冒烟测试）
-make test
+# 运行全量测试（wots-plus 单测/KAT + ckb-testtool 集成测试 + Python RFC 446 互验）
+make test CARGO_ARGS="-- --nocapture"
 ```
 
 ## 里程碑规划
 
 - [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
 - [x] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试（含 `XMSS/xmss-reference` 官方 KAT 全字节比对）。
-- [ ] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，补充 `ckb-testtool` 正常/篡改/多输入同 Group 测试，实测二进制体积与 CKB-VM cycles，并与 SHRINCS / SPHINCS+ 横向对比。
+- [x] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，完成 `ckb-testtool` 全错误码/32KB 流式边界/输入篡改/多输入同 Group 测试与独立 Python 互验，实测 ELF 体积 **65.77 KiB**、CKB-VM **15.2M ~ 18.7M cycles**（Pudge Testnet 实弹部署可按需执行）。
 - [ ] **M4 — 区块链实战适配（v2）**：实现极致剪枝 **One-Off `WOTS+C`（292 B）** 与纯合约层 **Partial Sighash**（无需改动 CKB L1 即可实现免重签提费），输出四档实测 cycles 横向评测，并探索 XMSS + CKB 链上状态计数器。
 - [ ] **M5 — 桌面端 One-Off Vault 钱包（Tauri v2 + CCC）**：实现真正可用的抗量子一次性保险库钱包（`Unused → Funded → Burned` 不可逆状态机、一等公民 Partial Sighash 提费、哈希链原理透视 Inspect 视图），并在 Phase 2 接入 CCC Remote Signing（带禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏）。
 
