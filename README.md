@@ -19,7 +19,8 @@ ckb-wots-lock/
 │   └── wots-plus-lock/       # CKB Lock Script 合约（基于 ckb-script-templates）
 ├── tests/                    # ckb-testtool 集成测试
 ├── docs/
-│   └── spec.md               # 密码学参数、CKB 协议格式、安全模型与演进规范
+│   ├── spec.md               # 密码学参数、CKB 协议格式、安全模型与演进规范
+│   └── testing.md            # 四层测试与外部交叉验证方案
 ├── Cargo.toml
 └── Makefile
 ```
@@ -64,3 +65,4 @@ make test
 ## 文档索引
 
 - 完整技术规范：[`docs/spec.md`](docs/spec.md)
+- 四层测试与验证方案：[`docs/testing.md`](docs/testing.md)
