@@ -146,7 +146,9 @@ prepare:
 	rustup target add riscv64imac-unknown-none-elf
 
 deploy-devnet: build
-	offckb deploy --network devnet --target build/release/wots-plus-lock -o deployment --type-id -y
+	rm -rf build/deploy && mkdir -p build/deploy
+	cp build/release/wots-plus-lock build/release/wots-c-lock build/deploy/
+	offckb deploy --network devnet --target build/deploy -o deployment --type-id -y
 
 # Generate checksum info for reproducible build
 CHECKSUM_FILE := build/checksums-$(MODE).txt

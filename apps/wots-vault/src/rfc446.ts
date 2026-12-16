@@ -1,6 +1,7 @@
 import { ccc } from "@ckb-ccc/core";
 
 const MSG_DOMAIN_TAG = new TextEncoder().encode("ckb-wots-msg----");
+const MSG_DOMAIN_PARTIAL = new TextEncoder().encode("ckb-wots-part---");
 
 function u32Le(value: number): Uint8Array {
   const buf = new Uint8Array(4);
@@ -88,6 +89,65 @@ export async function computeCkbTxMessageAll(
     const wBytes = ccc.bytesFrom(tx.witnesses[idx]);
     chunks.push(u32Le(wBytes.length));
     chunks.push(wBytes);
+  }
+
+  const digest = await sha256(concatBytes(chunks));
+  return ccc.hexFrom(digest);
+}
+
+/**
+ * Computes the SHA-256 `PartialSingle` (`SIGHASH_SINGLE | ANYONECANPAY`) digest matching
+ * `crates/wots-lock-common/src/lib.rs` bit-for-bit.
+ */
+export async function computeCkbTxPartialMessage(
+  tx: ccc.Transaction,
+  groupInputCells: ReadonlyArray<{ cellOutput: ccc.CellOutput; outputData: ccc.Hex }>,
+  groupIndices: ReadonlyArray<number>,
+): Promise<ccc.Hex> {
+  if (groupIndices.length === 0 || groupInputCells.length !== groupIndices.length) {
+    throw new Error("groupIndices and groupInputCells must match and be non-empty");
+  }
+  if (tx.outputs.length === 0) {
+    throw new Error("Output[0] is required in PartialSingle mode");
+  }
+
+  const chunks: Uint8Array[] = [MSG_DOMAIN_PARTIAL];
+
+  // 1. Group inputs: CellInput || CellOutput || len(CellData) || CellData
+  for (let i = 0; i < groupIndices.length; i++) {
+    const idx = groupIndices[i];
+    const cell = groupInputCells[i];
+    chunks.push(tx.inputs[idx].toBytes());
+    chunks.push(cell.cellOutput.toBytes());
+    const dataBytes = ccc.bytesFrom(cell.outputData);
+    chunks.push(u32Le(dataBytes.length));
+    chunks.push(dataBytes);
+  }
+
+  // 2. Target Output[0]: CellOutput || len(CellData) || CellData
+  chunks.push(tx.outputs[0].toBytes());
+  const out0Data = ccc.bytesFrom(tx.outputsData[0] ?? "0x");
+  chunks.push(u32Le(out0Data.length));
+  chunks.push(out0Data);
+
+  // 3. First witness (`inputType` & `outputType` only) + remaining group witnesses
+  const firstIdx = groupIndices[0];
+  const firstRaw = tx.witnesses[firstIdx] ?? "0x";
+  const firstWitness = ccc.WitnessArgs.fromBytes(firstRaw);
+  const inputTypeSlice = ccc.mol.BytesOpt.encode(firstWitness.inputType);
+  const outputTypeSlice = ccc.mol.BytesOpt.encode(firstWitness.outputType);
+  chunks.push(u32Le(inputTypeSlice.length));
+  chunks.push(inputTypeSlice);
+  chunks.push(u32Le(outputTypeSlice.length));
+  chunks.push(outputTypeSlice);
+
+  for (let i = 1; i < groupIndices.length; i++) {
+    const idx = groupIndices[i];
+    if (idx < tx.witnesses.length) {
+      const wBytes = ccc.bytesFrom(tx.witnesses[idx]);
+      chunks.push(u32Le(wBytes.length));
+      chunks.push(wBytes);
+    }
   }
 
   const digest = await sha256(concatBytes(chunks));

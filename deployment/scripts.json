@@ -1,5 +1,20 @@
 {
   "devnet": {
+    "wots-c-lock": {
+      "codeHash": "0x6d7d04d47d07f25cc57a82eeda86df2757c3fe6606637ef60cbe88cb713fe335",
+      "hashType": "type",
+      "cellDeps": [
+        {
+          "cellDep": {
+            "outPoint": {
+              "txHash": "0x2d47177a43b9adb805088d08f5d50f582233a1287f1ce57dded5af14ab68f0b4",
+              "index": 0
+            },
+            "depType": "code"
+          }
+        }
+      ]
+    },
     "wots-plus-lock": {
       "codeHash": "0xd392417d1db347c2b7e0b208d4751490649c80f61bdb135815bce3b989990690",
       "hashType": "type",
@@ -7,7 +22,7 @@
         {
           "cellDep": {
             "outPoint": {
-              "txHash": "0xb312b1078a5a433ef2c20bc1c5e935a29588cc7a1cbc3ac308e8913dc408fbe7",
+              "txHash": "0x4bfe86050e7f4dc3456fd02fd631051ddc8c6b732db600d54bb4b6c6a7154da0",
               "index": 0
             },
             "depType": "code"

@@ -1,0 +1,9 @@
+[package]
+name = "wots-lock-common"
+version = "0.1.0"
+edition = "2024"
+description = "Shared no_std RFC 446 & Partial Sighash helpers for ckb-wots-lock contracts"
+
+[dependencies]
+ckb-std = "1.1"
+sha2 = { version = "0.10", default-features = false }

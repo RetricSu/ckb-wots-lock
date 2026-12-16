@@ -1,0 +1,13 @@
+[package]
+name = "wots-c-lock"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ckb-std = "1.1"
+wots-lock-common = { path = "../../crates/wots-lock-common" }
+wots-plus = { path = "../../crates/wots-plus", default-features = false }
+
+[features]
+library = []
+native-simulator = ["library", "ckb-std/native-simulator"]

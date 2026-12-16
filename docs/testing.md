@@ -79,9 +79,11 @@
 | `8` | `Encoding` | 损坏的 Molecule `WitnessArgs` 字节 |
 | `10` | `InvalidArgsLength` | `script.args` 为 `0 B`、`20 B`、`31 B`、`33 B` |
 | `11` | `EmptyWitnessLock` | `WitnessArgs.lock` 为 `None` |
-| `12` | `InvalidWitnessLockLength` | `WitnessArgs.lock` 为 `0 B`、`2,175 B`、`2,177 B`、`100 KB` |
+| `12` | `InvalidWitnessLockLength` | `WitnessArgs.lock` 为 `0 B`、`2,175 B`、`2,178 B`、`291 B`、`294 B`、`100 KB` |
 | `13` | `SignatureVerificationFailed` | 签名翻转 1 bit / 篡改 Output `capacity` 或 `lock` |
 | `14` | `CkbTxMessageAll` | `WitnessArgs` 解析或摘要构造异常 |
+| `15` | `InvalidSighashMode` | 显式模式字节非 `0x00` (`All`) / `0x01` (`PartialSingle`) |
+| `16` | `MissingTargetOutput` | `PartialSingle` 模式下交易缺少 `Output[0]` |
 
 > **防 Panic 铁律**：任何上述畸形输入或超大输入，在 CKB-VM 中只能返回对应错误码，**严禁发生 slice 越界 panic 或 OOM**。
 
@@ -133,7 +135,7 @@
 | **M2（`wots-plus` 核心）** | ✅ `cargo test -p wots-plus` 全绿：包含 `XMSS/xmss-reference` 官方 KAT 全字节匹配、极值边界、Checksum 拦截、双签伪造自证测试，且零编译警告、零 `unsafe`。 |
 | **M3（v1 链上锁）** | ✅ `make build` 零警告且二进制 < 100 KB（实测 65.77 KiB）；`make test` 覆盖 Layer 2 全边界 + Layer 3 全错误码 + 独立 Python RFC 446 互验 + 最坏情况 cycles 记录。 |
 | **M4（Devnet 狗粮 + 钱包 v1）** | ✅ `make deploy-devnet` 部署 `offckb` devnet；`apps/wots-vault` 后端 `cargo test` + `clippy` + 前端 `pnpm build` 通过，真实 devnet 节点完成注资→Sweep 全流程 E2E（实测 15,981,962 cycles）。 |
-| **M5（v2 `WOTS+C` + Partial Sighash）** | `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100+ 组差分互验全绿；Partial Sighash 攻防用例全绿；`offckb` devnet 验证通过并产出四档方案（RFC 8391 WOTS+ / One-Off WOTS+C / SHRINCS / SPHINCS+）真实 cycles 对比表。 |
+| **M5（v2 `WOTS+C` + Partial Sighash）** | ✅ `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100 组双向差分互验全绿；两套合约 ELF 体积 `66.45 KiB` / `63.11 KiB`；Partial Sighash 攻防用例与 `offckb` devnet 实测 E2E 全绿，并产出四档方案实测 cycles 对比表（`wots-c` **~10.4M** cycles）。 |
 | **M6（Pudge Testnet 回归）** | 合约部署至 Pudge Testnet 并留存部署记录；真实 Testnet 上跑通单输入、多输入共享 Group 及 Partial Sighash 提费重发交易。 |
 | **M7（桌面应用打磨）** | `apps/wots-vault` 支持 Devnet/Testnet 切换、一键 Partial Sighash Bump Fee 与 v1/v2 Inspector 对比，在 Testnet 完成端到端验证。 |
 | **M8（CCC Remote Signing）** | 完成 `SignerCkbWots*` + `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 集成；3 条单签安全护栏集成测试全绿。 |

@@ -1,0 +1,13 @@
+{
+  "cell_recipes": [
+    {
+      "name": "wots-plus-lock",
+      "tx_hash": "0x577cc9e1424ac91ba9107504a1f2458859d3d7d4951316a770deeadf0b436a66",
+      "index": 0,
+      "occupied_capacity": 6804000000000,
+      "data_hash": "0x3367e1a98cef9d21f7bc5def0a061b1c59bf20e06201880a1e4a63a2a0db38b0",
+      "type_id": "0xd392417d1db347c2b7e0b208d4751490649c80f61bdb135815bce3b989990690"
+    }
+  ],
+  "dep_group_recipes": []
+}

@@ -143,31 +143,54 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
   - `pk_root = ltree(&mut pk, pub_seed)`
   - 检查 `SHA256(pk_root || pub_seed) == expected_lock_args`（常时间比较）
 
+### 2.5 v2 协议精简变体：One-Off `WOTS+C`（292 B，M5 已实现）
+
+针对 CKB One-Off 场景，`crates/wots-plus::wots_c` 与 `contracts/wots-c-lock` 采用与 [`XuJiandong/shrincs-rs`](https://github.com/XuJiandong/shrincs-rs) `SHRINCS_B` 完全互操作的 **`WOTS+C`** 参数集，仍保持 **0 `unsafe`、0 动态堆分配** 的纯 Rust `no_std` 实现：
+
+| 参数 | 符号 | 值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 哈希截断长度 | $N$ | `16` bytes (128 bits) | 配合 32B 随机盐 `r` 防多目标/生日攻击 |
+| 消息随机盐长度 | `R_LEN` | `32` bytes | 用于随机化 `H_msg(pk_seed, r, pk_root, msg)` |
+| Winternitz 参数 | $W$ | `256` ($\log_2 W = 8$) | 每条链编码 1 个完整字节（`0..=255` 步） |
+| 链总数 | $L$ | `16` | $16 \times 8 = 128$ bits，**无 Checksum 链** |
+| Grinding 常量和 | `SWN` | `2040` | 签名端枚举 4B `ctr` 使 `sum(digits[0..16]) == 2040` |
+| 原始签名长度 | `SIG_BYTES` | **`292` bytes** | `r (32 B) \|\| ctr (4 B BE) \|\| sig_nodes (16 × 16 B)` |
+
+- **Simple Tweakable Hash（1 次 SHA-256 / 步）**：使用固定 64B 满块 `pk_seed (16 B) || [0u8; 48]` 预热 `Sha256` 上下文并 `.clone()` 复用，单步直接计算 `SHA256(prekeyed || adrs_be || node)[..16]`。
+- **扁平公钥压缩**：取消 66 次 `RAND_HASH` 的 `L-tree`，直接单次流式计算 `pk_root = SHA256(prekeyed || adrs_pk || pk_nodes[0..16])[..16]`。
+- **确定性签名扩展**：在桌面端等需要从 `(sk_seed, pk_seed, msg)` 确定性派生或重现的场景，可设 `r = SHA256("ckb-wots-c-r----" || sk_seed || pk_seed || msg)` 传给 `sign_with_randomizer`。
+
 ---
 
 ## 3. CKB Lock Script 协议规范
 
 ### 3.1 `lock.args` 格式（32 bytes）
 
-```text
-+----------------------------------+
-|  SHA256(pk_root || pub_seed)     |
-|           32 bytes               |
-+----------------------------------+
-```
-
-- **为什么用 32 字节而非 CKB 常见的 20 字节（blake160）**：在量子 Grover 算法下，原像搜索复杂度为 $O(2^{k/2})$。20 字节（160-bit）哈希在量子模型下仅剩 ~80-bit 安全强度；采用 32 字节（256-bit）可保持完整的 **128-bit 抗量子安全强度**。
-- 将 `pub_seed` 一起纳入哈希承诺，防止攻击者在已知 `pk_root` 的情况下自由替换 `pub_seed`。
-
-### 3.2 `WitnessArgs.lock` 格式（2,176 bytes）
-
-当前 Script Group 的首个 Witness（即 `load_witness(0, Source::GroupInput)`）必须为合法的 Molecule 编码 `WitnessArgs`，其 `lock` 字段包含定长 **2,176 字节**：
+- **v1（`wots-plus-lock`）**：`SHA256(pk_root || pub_seed)`（32 bytes）。
+- **v2（`wots-c-lock`）**：`pk_seed (16 B) || pk_root (16 B)`（32 bytes，与 `SHRINCS_B` / `WOTS+C` 一致）。
 
 ```text
-Offset   Length     Field
-0        32 bytes   pub_seed   (RFC 8391 公开随机种子)
-32       2144 bytes signature  (67 * 32 bytes，按 chain 0..66 顺序拼接)
+v1:  [       SHA256(pk_root || pub_seed) : 32 bytes        ]
+v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 ```
+
+- **为什么用 32 字节而非 CKB 常见的 20 字节（blake160）**：在量子 Grover 算法下，原像搜索复杂度为 $O(2^{k/2})$。20 字节（160-bit）哈希在量子模型下仅剩 ~80-bit 安全强度；v1 采用 32 字节公钥承诺，v2 采用 $16\text{ B} + 16\text{ B}$ `pk_seed || pk_root` 绑定结构，避免单目标与多目标碰撞降级。
+
+### 3.2 `WitnessArgs.lock` 格式与 `SighashMode` 前缀
+
+当前 Script Group 的首个 Witness（即 `load_witness(0, Source::GroupInput)`）必须为合法的 Molecule 编码 `WitnessArgs`，其 `lock` 字段支持**兼容定长原格式（隐式 `All`）**以及**显式 1 字节模式前缀**：
+
+| 合约 | 模式 | `WitnessArgs.lock` 长度 | 二进制布局 |
+| :--- | :--- | :--- | :--- |
+| **`wots-plus-lock` (v1)** | `All`（默认/兼容） | **`2,176 B`** | `pub_seed (32 B) \|\| sig (2,144 B)` |
+| **`wots-plus-lock` (v1)** | 显式 `SighashMode` | **`2,177 B`** | `mode (1 B) \|\| pub_seed (32 B) \|\| sig (2,144 B)` |
+| **`wots-c-lock` (v2)** | `All`（默认/兼容） | **`292 B`** | `r (32 B) \|\| ctr (4 B BE) \|\| nodes (256 B)` |
+| **`wots-c-lock` (v2)** | 显式 `SighashMode` | **`293 B`** | `mode (1 B) \|\| r (32 B) \|\| ctr (4 B BE) \|\| nodes (256 B)` |
+
+其中 `mode` 取值定义在共享库 `crates/wots-lock-common`：
+- `0x00` = `SighashMode::All`（覆盖整笔交易，使用域标签 `b"ckb-wots-msg----"`）；
+- `0x01` = `SighashMode::PartialSingle`（Lock Script 级 `SIGHASH_SINGLE | ANYONECANPAY`，使用域标签 `b"ckb-wots-part---"`）；
+- 其他字节均返回 `Error::InvalidSighashMode (15)`。
 
 ### 3.3 `CKB_TX_MESSAGE_ALL` 交易摘要（RFC 446 + SHA-256）
 
@@ -188,25 +211,31 @@ Offset   Length     Field
      - 对每个 witness `w`，写入 `(w.len() as u32).to_le_bytes()` 与 `w` 原文。
   5. **无对应 Input 的尾部多余 Witnesses**（`Source::Input`，`index >= input_cell_count`）：
      - 对每个 witness `w`，写入 `(w.len() as u32).to_le_bytes()` 与 `w` 原文。
-- **内存安全实践（32 KB 分块流式加载）**：CKB-VM 总内存仅 4 MiB，而单个 `Witness` 或 `CellData` 可达数百 KB。读取 `CellOutput`、`CellData` 与 `Witness` 时应参考 `shrincs-lock` 采用定长缓冲区（如 `LOAD_BATCH_LENGTH = 32 * 1024`）分块 `load` 并流式喂入 `Sha256`，避免 OOM。
+- **Lock Script 级 Partial Sighash（`SighashMode::PartialSingle`, `mode = 0x01`）**：
+  - 不调用 `load_tx_hash()`，改用 16 字节域标签 `b"ckb-wots-part---"`，仅承诺当前可验证的交易核心切片：
+    1. 遍历 `Source::GroupInput` 每个索引 `g`：依次写入 `CellInput` 原始 Molecule 字节（绑定 `OutPoint` 与 `since`）、`CellOutput` 原始 Molecule 字节、`(cell_data.len() as u32).to_le_bytes()` 与 `cell_data`；
+    2. 强制要求 `Output[0]`（`Source::Output, index = 0`）必须存在（否则返回 `Error::MissingTargetOutput (16)`），写入 `Output[0]` 的 `CellOutput` 原始字节、`(output_data.len() as u32).to_le_bytes()` 与 `output_data`；
+    3. 按 `hash_group_witnesses` 写入当前 Script Group `witness[0]`（排除 `lock`）的 `input_type`/`output_type` 与其余 `GroupInput` witnesses。
+  - **效果**：`Input[1..]` 手续费 Cell 与 `Output[1..]` 找零完全不进入签名消息；在 Mempool 拥堵时可由外部 Sponsor 无限次替换手续费 Cell 与找零金额（Bump Fee）并重新组包广播，**WOTS 私钥全程无需重签**。
+- **内存安全实践（32 KB 分块流式加载）**：CKB-VM 总内存仅 4 MiB，而单个 `Witness` 或 `CellData` 可达数百 KB。读取 `CellOutput`、`CellData`、`CellInput` 与 `Witness` 时采用定长缓冲区（`LOAD_BATCH_LENGTH = 32 * 1024`）分块 `load` 并流式喂入 `Sha256`，避免 OOM。
 
 ### 3.4 链上执行流程
 
 ```text
 [加载 Script.args] ---> len == 32 ? ---否---> Error::InvalidArgsLength (10)
         | 是
-[加载 GroupInput witness[0]] ---> 解析 WitnessArgs ---> lock 存在且 len == 2176 ?
+[加载 GroupInput witness[0]] ---> 解析 WitnessArgs ---> 校验 lock 长度 (raw 或 raw+1) ?
         |                                                       | 否
         |                                         Error::EmptyWitnessLock (11)
         |                                         / InvalidWitnessLockLength (12)
+        |                                         / InvalidSighashMode (15)
         v 是
-[流式计算 SHA-256 CKB_TX_MESSAGE_ALL (RFC 446)]
+[流式计算 CKB_TX_MESSAGE_ALL (0x00) 或 PartialSingle (0x01)]
         |
-[拆分 pub_seed (32B) || sig (2144B)]
+[v1: WOTS+ 补跑剩余链 + L-tree -> SHA256(pk_root || pub_seed)]
+[v2: WOTS+C 校验 SWN=2040 并补跑 16 链 -> pk_seed || pk_root]
         |
-[WOTS+ 补跑剩余链 + L-tree 恢复 pk_root]
-        |
-[SHA256(pk_root || pub_seed) == args ?] ---否---> Error::SignatureVerificationFailed (13)
+[== script.args ?] ---否---> Error::SignatureVerificationFailed (13)
         | 是
       成功 (0)
 ```
@@ -222,9 +251,11 @@ Offset   Length     Field
 | `8` | `Encoding` | `WitnessArgs` Molecule 反序列化失败 |
 | `10` | `InvalidArgsLength` | `script.args.len() != 32` |
 | `11` | `EmptyWitnessLock` | `WitnessArgs.lock` 为 `None` |
-| `12` | `InvalidWitnessLockLength` | `WitnessArgs.lock` 长度不等于 `2,176` bytes |
-| `13` | `SignatureVerificationFailed` | 恢复出的 `lock_args` 与 `script.args` 不一致 |
-| `14` | `CkbTxMessageAll` | `CKB_TX_MESSAGE_ALL` 长度编码溢出或摘要构造失败 |
+| `12` | `InvalidWitnessLockLength` | `WitnessArgs.lock` 长度不匹配合约 `raw_len`（或 `raw_len + 1`） |
+| `13` | `SignatureVerificationFailed` | 恢复出的 `lock_args` 与 `script.args` 不一致（含 WOTS+C `SWN != 2040`） |
+| `14` | `CkbTxMessageAll` | `CKB_TX_MESSAGE_ALL` / Partial 摘要长度编码溢出或构造失败 |
+| `15` | `InvalidSighashMode` | `mode` 前缀字节不是 `0x00` (`All`) 或 `0x01` (`PartialSingle`) |
+| `16` | `MissingTargetOutput` | `PartialSingle` 模式下交易不存在 `Output[0]` |
 
 ---
 
@@ -271,18 +302,20 @@ Offset   Length     Field
 
 ## 5. 性能预算与演进路径
 
-### 5.1 理论开销与 M3 实测基准（纯 Rust `sha2` + CKB-VM）
+### 5.1 实测基准数据（纯 Rust `sha2` + `ckb-testtool` RISC-V VM + Devnet）
 
-- **链上验签哈希次数**：
-  - 链恢复：`chain` 平均每条链约 $7.5$ 步 $\times 67 \approx 502$ 步（每步 3 次 SHA-256：`key`, `bm`, `F`），即平均约 **1,506 次** SHA-256（最坏 $15 \times 67 \times 3 = 3,015$ 次）。
-  - `L-tree` 压缩：67 个叶子共有 66 次 `RAND_HASH`（每次 4 次 SHA-256：`key`, `bm0`, `bm1`, `H`），固定 **264 次** SHA-256。
-  - 最终承诺：`SHA256(pk_root || pub_seed)` **1 次**，加上 `CKB_TX_MESSAGE_ALL` 约数次 SHA-256。
-  - 总计平均约 **~1,775 次 SHA-256**（最坏 ~3,280 次），无任何动态堆分配（zero-alloc）与 `unsafe` 代码。
-- **M3 实测数据（`build/release/wots-plus-lock` + `ckb-testtool` RISC-V VM）**：
-  - **ELF 二进制体积**：**67,344 bytes（65.77 KiB）**（含 release debuginfo，未 strip，远低于 500 KB 上限）
-  - **单输入交易（`test_wots_unlock_success`）**：**15,210,723 cycles（~15.2M）**
-  - **多输入共享 Group 交易（2 输入 + `input_type`/`output_type` + 额外/尾部 witness）**：**17,153,225 cycles（~17.2M）**
-  - **近最坏情况交易（`630 / 1005` 链恢复步数）**：**18,681,284 cycles（~18.7M）**
+- **v1 (`wots-plus-lock`, RFC 8391)**:
+  - **ELF 二进制体积**：**68,040 bytes（66.45 KiB）**（M5 共享 `wots-lock-common` + Partial Sighash 支持后；远低于 500 KB 上限）
+  - **单输入交易（2,176 B）**：**14,599,717 cycles（~14.6M）**
+  - **多输入共享 Group 交易（2 输入 + `input_type`/`output_type` + 额外/尾部 witness）**：**15,774,498 cycles（~15.8M）**
+  - **近最坏情况交易（`630 / 1005` 链恢复步数）**：**18,854,271 cycles（~18.9M）**
+  - **Partial Sighash 提费重发交易（2,177 B）**：**15,601,960 cycles（~15.6M）**
+- **v2 (`wots-c-lock`, One-Off WOTS+C)**：
+  - **ELF 二进制体积**：**64,624 bytes（63.11 KiB）**（纯 Safe Rust `sha2`，零 `unsafe`、零 C FFI）
+  - **单输入交易（292 B）**：**10,364,230 cycles（~10.4M）**
+  - **多输入共享 Group 交易**：**10,378,799 cycles（~10.4M）**
+  - **Partial Sighash 提费重发交易（293 B）**：**10,376,152 cycles（~10.4M）**
+  - **真实 `offckb` Devnet E2E（注资 + Sponsor A 0.005 CKB → 切换 Sponsor B 0.05 CKB 免重签提费上链）**：**12,012,964 / 12,026,197 cycles（含外部 `secp256k1` Sponsor 验签）**
 
 ### 5.2 四档抗量子方案对比：v1 (RFC 8391) vs v2 (One-Off WOTS+C) vs SHRINCS vs SPHINCS+
 
@@ -293,10 +326,10 @@ Offset   Length     Field
 | **防链路推进伪造** | 3 条 **Checksum 链** | 4B **Grinding** 常量和（`2040`） | 签名端多线程 **Grinding** 常量和（`2040`） | Checksum 链 |
 | **单步 Tweaked Hash** | RFC 8391 Robust（3 次 SHA-256/步） | Simple（预热满块，**1 次** SHA-256/步） | Simple（预热 `pk_seed` 满块，**1 次** SHA-256/步） | Simple / Robust（FIPS 205 用 Simple） |
 | **公钥根压缩** | `L-tree`（66 次 `RAND_HASH`） | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | 单次扁平 `SHA256(adrs \|\| pk_nodes)` | `L-tree` / `WOTS+ pk` 压缩 |
-| **签名大小** | **2,144 B** | **`292 B`** | 有状态 **324 B** / 无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
+| **签名大小** | **2,144 B**（Partial: `2,145 B`） | **`292 B`**（Partial: `293 B`） | 有状态 **324 B** / 无状态兜底 **2,568 B** | **7,856 B ~ 49,856 B** |
 | **状态需求** | 严格一次性 | 严格一次性 | 日常有状态（带无状态兜底） | 无状态 |
-| **CKB-VM Cycles** | **15.2M ~ 18.7M**（纯 Rust `sha2` 实测） | 待 M5 实测（对比 `ckb-opt-sha256`） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
-| **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | 极简 Safe Rust（或对照 `ckb-opt-sha256`） | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
+| **CKB-VM Cycles** | **14.6M ~ 18.9M**（纯 Rust `sha2` 实测） | **~10.4M**（纯 Safe Rust 实测） | **9.5M**（有状态）/ **19.4M**（无状态） | **11M ~ 150M** |
+| **实现复杂度** | 纯 Safe Rust、`no_std`、zero-alloc、无 `unsafe` | 纯 Safe Rust、`no_std`、无 `unsafe` | Rust + C (`ckb-opt-sha256`) `unsafe` 上下文镜像 + `alloc::Vec` | C / Rust / Hybrid |
 
 #### 为什么 `shrincs-lock` 不直接采用 RFC 8391
 
@@ -312,9 +345,9 @@ Offset   Length     Field
    - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与官方 `xmss-reference` KAT / 双签伪造演示测试，实测 ELF `65.77 KiB`、CKB-VM `15.2M ~ 18.7M cycles`。
 2. **Devnet 狗粮闭环与钱包 v1（M4，已完成）**：
    - 通过 `offckb` 部署至本地 devnet 并构建 `apps/wots-vault`（Tauri v2 + CCC）v1，打通真实注资、Sweep 扫空（devnet 实测 `15,981,962 cycles`）与 67 链原理透视。
-3. **v2 — 协议层区块链实战适配（M5）**：
-   - **One-Off `WOTS+C`（`292 B`）**：引入 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩，实现体积小于 SHRINCS（`324 B`）且完全无状态的极限 One-Off 锁，并同场对比纯 Rust `sha2` 与 `ckb-opt-sha256`。
-   - **纯合约层 Partial Sighash**：基于 Lock Script 自主控制签名覆盖范围（不改 L1），提供 `SIGHASH_SINGLE | ANYONECANPAY` 模式，彻底解决 One-Off 锁在 Mempool 中“提费不敢重签”的实战痛点。
+3. **v2 — 协议层区块链实战适配（M5，已完成）**：
+   - **One-Off `WOTS+C`（`292 B`）**：已实现 $n=16$ + 32B 随机盐 `r` + $w=256$ + 4B Grinding 常量和 + Simple Tweakable Hash（1 次 SHA-256/步）+ 扁平公钥压缩（纯 Safe Rust `sha2`，`63.11 KiB` ELF，合约实测 **~10.4M cycles**），完成与 `XuJiandong/shrincs-rs` 的 100 组双向差分互验，签名体积小于 SHRINCS（`324 B`）且完全无状态。
+   - **纯合约层 Partial Sighash**：基于共享库 `crates/wots-lock-common` 为 `wots-plus-lock` 与 `wots-c-lock` 统一提供 `SighashMode::PartialSingle`（`0x01`，`SIGHASH_SINGLE | ANYONECANPAY`），已在本地及 `offckb` devnet 跑通“单次签名后更换 Sponsor 手续费 Cell 与 10x 加费上链”。
 4. **Pudge Testnet 部署与实弹回归（M6）**：
    - 将 v1 / v2 合约部署至 CKB Pudge Testnet，完成真实全节点环境下的单输入、多输入共享 Group 及 Partial Sighash 提费重发回归测试。
 5. **桌面应用打磨（M7） & CCC Remote Signing（M8）**：

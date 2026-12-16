@@ -6,3 +6,6 @@ description = "Pure no_std RFC 8391 WOTS+ (SHA2-256, n=32, w=16) implementation"
 
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+shrincs-rs = { git = "https://github.com/XuJiandong/shrincs-rs" }

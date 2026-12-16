@@ -7,6 +7,8 @@
 //! Designed for one-off Nervos CKB lock scripts where each Cell is spent at most once,
 //! eliminating XMSS state-management hazards while keeping signature size at 2,144 bytes.
 
+pub mod wots_c;
+
 use sha2::{Digest, Sha256};
 
 /// Hash digest length in bytes (`n = 32` for SHA2-256).
