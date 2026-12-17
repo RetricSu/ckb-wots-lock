@@ -66,9 +66,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install prebuilt tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
-
       - name: Cache Tauri Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -79,11 +76,12 @@ jobs:
         run: pnpm --dir apps/wots-vault install --frozen-lockfile
 
       - name: Build Tauri release bundles
+        working-directory: apps/wots-vault
         env:
           CI: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          pnpm --dir apps/wots-vault tauri build \
+          pnpm dlx @tauri-apps/cli@2 build \
             --target ${{ matrix.target }} \
             --bundles ${{ matrix.bundles }}
 
