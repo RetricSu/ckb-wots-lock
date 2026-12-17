@@ -31,17 +31,17 @@ export function ChainInspector({
       <div className="inspector-header">
         <div className="inspector-title-wrap">
           <div className="inspector-icon-badge" aria-hidden="true">
-            <Cpu size={16} strokeWidth={1.9} />
+            <Cpu size={15} strokeWidth={1.9} />
           </div>
           <div>
-            <h3>哈希链原理透视（Dual Chain Inspector）</h3>
+            <h3>哈希链执行透视</h3>
             <p className="muted">
               {tab === "v2" &&
-                "v2 WOTS+C 通过 4B Grinding 枚举 ctr 使 16 条字节链和恒等于 SWN = 2040，彻底省去 Checksum 链并采用 Simple Tweak（1 SHA-256 / 步）。"}
+                "v2 WOTS+C 通过 4B Grinding 枚举 ctr 使 16 条字节链和恒等于 SWN = 2040，省去 Checksum 链并采用 Simple Tweak（1 SHA-256 / 步）。"}
               {tab === "v1" &&
-                "v1 RFC 8391 将 32B 摘要拆分为 64 个 nibble 链 + 3 条 Checksum 校验链；每步采用 Robust Bitmask（3 SHA-256 / 步）+ L-tree 压缩。"}
+                "v1 RFC 8391 将 32B 摘要拆为 64 个 nibble 链 + 3 条 Checksum 链；每步采用 Robust Bitmask（3 SHA-256 / 步）+ L-tree 压缩。"}
               {tab === "compare" &&
-                "针对同一笔交易的 32B 消息摘要，同屏对比 RFC 8391 教学基线与区块链剪枝 WOTS+C 的见证体积与链上计算量。"}
+                "对同一笔交易 32B 摘要，直观对比 RFC 8391 标准基线与剪枝 WOTS+C 的见证体积及链上验签开销。"}
             </p>
           </div>
         </div>
@@ -55,7 +55,7 @@ export function ChainInspector({
               className={`seg-btn ${tab === "v2" ? "seg-active" : ""}`}
               onClick={() => setTab("v2")}
             >
-              v2 WOTS+C (16链 · {v2.witnessLockBytes} B)
+              v2 WOTS+C ({v2.witnessLockBytes} B)
             </button>
             <button
               type="button"
@@ -64,7 +64,7 @@ export function ChainInspector({
               className={`seg-btn ${tab === "v1" ? "seg-active" : ""}`}
               onClick={() => setTab("v1")}
             >
-              v1 RFC 8391 (67链 · {v1.witnessLockBytes} B)
+              v1 RFC 8391 ({v1.witnessLockBytes} B)
             </button>
             <button
               type="button"
@@ -77,7 +77,7 @@ export function ChainInspector({
             </button>
           </div>
           {actualCycles != null && (
-            <span className="pill pill-accent num-tabular">
+            <span className="ok-badge ok-badge-funded num-tabular">
               实测 {actualCycles.toLocaleString()} cycles
             </span>
           )}
@@ -88,21 +88,21 @@ export function ChainInspector({
         <>
           <div className="metrics-grid">
             <div className="metric-box">
-              <span className="metric-label">Grinding 计数器 ctr</span>
-              <span className="metric-value num-tabular">{v2.ctr.toLocaleString()}</span>
+              <span className="metric-label">Grinding 计数器</span>
+              <span className="metric-value num-tabular">ctr = {v2.ctr.toLocaleString()}</span>
             </div>
             <div className="metric-box">
               <span className="metric-label">常量和约束 SWN</span>
-              <span className="metric-value num-tabular">{v2.constantSum} / 2040 (固定)</span>
+              <span className="metric-value num-tabular">{v2.constantSum} / 2040</span>
             </div>
             <div className="metric-box">
-              <span className="metric-label">Witness 封装长度</span>
+              <span className="metric-label">Witness 载荷</span>
               <span className="metric-value num-tabular">
                 {v2.witnessLockBytes} B ({sighashMode === "partial" ? "Partial 0x01" : "All 0x00"})
               </span>
             </div>
             <div className="metric-box">
-              <span className="metric-label">链上预估 SHA-256</span>
+              <span className="metric-label">预估 SHA-256</span>
               <span className="metric-value num-tabular">{v2.estSha256Calls.toLocaleString()} 次</span>
             </div>
           </div>
@@ -112,7 +112,7 @@ export function ChainInspector({
               <span className="dot dot-sign" /> 签名推进步数 (0 → d)
             </span>
             <span className="legend-item">
-              <span className="dot dot-recover" /> 链上 CKB-VM 恢复步数 (d → 255)
+              <span className="dot dot-recover" /> 链上恢复步数 (d → 255)
             </span>
           </div>
 
@@ -163,7 +163,7 @@ export function ChainInspector({
               </span>
             </div>
             <div className="metric-box">
-              <span className="metric-label">链上预估 SHA-256</span>
+              <span className="metric-label">预估 SHA-256</span>
               <span className="metric-value num-tabular">{v1.estSha256Calls.toLocaleString()} 次</span>
             </div>
           </div>
@@ -216,7 +216,7 @@ export function ChainInspector({
       )}
 
       {tab === "compare" && (
-        <div className="compare-section">
+        <>
           <div className="size-visual-box">
             <div className="size-row">
               <span className="size-label">v1 RFC 8391 Witness</span>
@@ -253,25 +253,27 @@ export function ChainInspector({
                   <td>Witness 锁定载荷大小</td>
                   <td>{v1.witnessLockBytes.toLocaleString()} B</td>
                   <td>{v2.witnessLockBytes.toLocaleString()} B</td>
-                  <td>缩小 {(v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2)}×</td>
+                  <td className="delta-good">
+                    缩小 {(v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2)}×
+                  </td>
                 </tr>
                 <tr>
                   <td>哈希链总数</td>
                   <td>67 条（64 + 3 Checksum）</td>
                   <td>16 条（无 Checksum 链）</td>
-                  <td>减少 51 条链</td>
+                  <td className="delta-good">减少 51 条链</td>
                 </tr>
                 <tr>
                   <td>防向前推进篡改</td>
                   <td>3 条 Checksum 链（w = 16）</td>
                   <td>4B Grinding ctr = {v2.ctr}（SWN = 2040）</td>
-                  <td>零 Checksum 字节</td>
+                  <td className="delta-good">零 Checksum 字节</td>
                 </tr>
                 <tr>
                   <td>单步哈希与根压缩</td>
                   <td>Robust 3 SHA-256 / 步 + L-tree</td>
                   <td>Simple 预热 1 SHA-256 / 步 + 扁平压缩</td>
-                  <td>消去 Bitmask 与 L-tree</td>
+                  <td className="delta-good">消去 Bitmask 与 L-tree</td>
                 </tr>
                 <tr>
                   <td>本次摘要预估 SHA-256</td>
@@ -283,7 +285,7 @@ export function ChainInspector({
                     }
                   >
                     {v2.estSha256Calls <= v1.estSha256Calls
-                      ? `减少 ${((((v1.estSha256Calls - v2.estSha256Calls) / v1.estSha256Calls) * 100)).toFixed(1)}%`
+                      ? `减少 ${(((v1.estSha256Calls - v2.estSha256Calls) / v1.estSha256Calls) * 100).toFixed(1)}%`
                       : `+${v2.estSha256Calls - v1.estSha256Calls} 次 (单步更轻，cycles 仍低)`}
                   </td>
                 </tr>
@@ -291,12 +293,12 @@ export function ChainInspector({
                   <td>实测 CKB-VM Cycles（单输入）</td>
                   <td>14.6M ~ 18.9M</td>
                   <td>9.79M ~ 10.4M</td>
-                  <td>节省约 33% ~ 45% Cycles</td>
+                  <td className="delta-good">节省约 33% ~ 45% Cycles</td>
                 </tr>
               </tbody>
             </table>
           </div>
-        </div>
+        </>
       )}
     </div>
   );

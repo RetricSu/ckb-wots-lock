@@ -9,7 +9,7 @@ interface QrCodeBoxProps {
 
 export function QrCodeBox({
   value,
-  size = 152,
+  size = 176,
   label = "Vault Address QR Code",
 }: QrCodeBoxProps) {
   const qr = useMemo(() => {
@@ -32,7 +32,7 @@ export function QrCodeBox({
     };
   }, [value]);
 
-  const quiet = 2;
+  const quiet = 1;
   const viewSize = qr.count + quiet * 2;
 
   return (

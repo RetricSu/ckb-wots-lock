@@ -13,8 +13,8 @@ export function HoldToSignButton({
   onConfirm,
   disabled = false,
   holdMs = 1200,
-  idleLabel = "按住 1.2 秒确认单次签名并永久销毁密钥",
-  holdingLabel = "继续按住，即将不可逆签署...",
+  idleLabel = "按住 1.2 秒确认单次签名",
+  holdingLabel = "继续按住，即将签署...",
 }: HoldToSignButtonProps) {
   const [holding, setHolding] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -66,7 +66,7 @@ export function HoldToSignButton({
   return (
     <button
       type="button"
-      className={`hold-btn ${holding ? "hold-btn-active" : ""}`}
+      className="hold-btn"
       disabled={disabled}
       onPointerDown={startHold}
       onPointerUp={cancelHold}
