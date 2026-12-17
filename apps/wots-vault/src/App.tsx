@@ -941,6 +941,17 @@ export function App() {
     return `${activeDeployment.explorerTxBaseUrl}${txHash}`;
   };
 
+  const openExternalUrl = (url: string | null) => {
+    if (!url) return;
+    if (previewMode) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    void invoke("open_external_url", { url }).catch((err) => {
+      setNotice({ kind: "err", text: String(err) });
+    });
+  };
+
   const canSpeedupSelected = Boolean(
     selectedVault?.burnRecord &&
       selectedVault.burnRecord.sighashMode === "partial" &&
@@ -1402,6 +1413,10 @@ export function App() {
                               href={explorerTxUrl(selectedVault.burnRecord.txHash) ?? "#"}
                               target="_blank"
                               rel="noreferrer"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                openExternalUrl(explorerTxUrl(selectedVault.burnRecord!.txHash));
+                              }}
                             >
                               <span>{t.home.explorerLink}</span>
                               <ExternalLink size={11} />
@@ -1570,6 +1585,10 @@ export function App() {
                                 href={explorerTxUrl(record.txHash) ?? "#"}
                                 target="_blank"
                                 rel="noreferrer"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  openExternalUrl(explorerTxUrl(record.txHash));
+                                }}
                               >
                                 <ExternalLink size={12} />
                               </a>
@@ -1704,6 +1723,12 @@ export function App() {
                         href={`${activeDeployment.explorerTxBaseUrl}${activeDeployment.depTxHash}`}
                         target="_blank"
                         rel="noreferrer"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          openExternalUrl(
+                            `${activeDeployment.explorerTxBaseUrl}${activeDeployment.depTxHash}`,
+                          );
+                        }}
                       >
                         <span>{t.settings.deployTxLink}</span>
                         <ExternalLink size={11} />
@@ -1928,6 +1953,10 @@ export function App() {
                   href="https://faucet.nervos.org/"
                   target="_blank"
                   rel="noreferrer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openExternalUrl("https://faucet.nervos.org/");
+                  }}
                 >
                   <span>{t.receive.faucetLink}</span>
                   <ExternalLink size={12} />

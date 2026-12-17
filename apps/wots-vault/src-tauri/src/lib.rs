@@ -284,6 +284,43 @@ fn resolve_state_path() -> PathBuf {
         .join("wallet-state.json")
 }
 
+fn validate_external_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.len() <= 8
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("only http(s) URLs without control characters are supported".into());
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(validated);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(validated);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", validated]);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed opening browser: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state_path = resolve_state_path();
@@ -306,6 +343,7 @@ pub fn run() {
             inspect_dual_chains,
             sign_vault_tx,
             update_burn_receipt,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -325,5 +363,16 @@ mod tests {
             .expect("testnet wots-c entry must exist");
         assert_eq!(testnet.hash_type, "type");
         assert!(testnet.code_hash.starts_with("0x"));
+    }
+
+    #[test]
+    fn test_validate_external_url_allows_https_and_rejects_bad_schemes() {
+        assert_eq!(
+            validate_external_url(" https://faucet.nervos.org/ ").unwrap(),
+            "https://faucet.nervos.org/"
+        );
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://a\nb").is_err());
     }
 }
