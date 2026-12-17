@@ -21,7 +21,6 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  DEFAULT_SPONSOR_PRIVKEY,
   DEVNET_ACCOUNT_1_ADDRESS,
   broadcastSponsoredPartialTx,
   buildVaultLockScript,
@@ -29,7 +28,6 @@ import {
   fetchVaultChainStatus,
   finalizeAndBroadcastSweep,
   formatCkb,
-  fundVaultFromSponsor,
   getSponsorBalance,
   getTxStatus,
   prepareSweepTx,
@@ -42,9 +40,14 @@ import { CopyButton } from "./components/CopyButton";
 import { HoldToSignButton } from "./components/HoldToSignButton";
 import { QrCodeBox } from "./components/QrCodeBox";
 import {
+  LOCALE_STORAGE_KEY,
+  TRANSLATIONS,
+  loadInitialLocale,
+  type Locale,
+} from "./i18n";
+import {
   PREVIEW_DEPLOYMENTS,
-  PREVIEW_SPONSOR_ADDRESS,
-  PREVIEW_SPONSOR_BALANCE,
+  PREVIEW_RECIPIENT_ADDRESS,
   PREVIEW_TIP_BLOCK,
   buildPreviewDigest,
   buildPreviewDualInspection,
@@ -80,6 +83,8 @@ type ThemeMode = "dark" | "light";
 const FALLBACK_SAMPLE_DIGEST =
   "0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427bbc";
 
+const isValidPrivateKeyHex = (raw: string): boolean => /^0x[0-9a-fA-F]{64}$/.test(raw.trim());
+
 function truncateMiddle(value: string, head = 10, tail = 6): string {
   if (value.length <= head + tail + 3) return value;
   return `${value.slice(0, head)}...${value.slice(-tail)}`;
@@ -87,6 +92,9 @@ function truncateMiddle(value: string, head = 10, tail = 6): string {
 
 export function App() {
   const previewMode = isBrowserPreview();
+
+  const [locale, setLocale] = useState<Locale>(loadInitialLocale);
+  const t = TRANSLATIONS[locale];
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
@@ -116,17 +124,16 @@ export function App() {
   const [previewStore, setPreviewStore] = useState<Record<VaultVariant, PreviewVaultState[]>>(
     createInitialPreviewState,
   );
-  const [previewSponsorBal, setPreviewSponsorBal] = useState<bigint>(PREVIEW_SPONSOR_BALANCE);
 
-  const [sponsorPrivKey, setSponsorPrivKey] = useState<string>(DEFAULT_SPONSOR_PRIVKEY);
-  const [sponsorInfo, setSponsorInfo] = useState<{
+  // Optional user-supplied external Secp256k1 fee payer (strictly empty by default, memory-only)
+  const [feePayerPrivKey, setFeePayerPrivKey] = useState<string>("");
+  const [feePayerInfo, setFeePayerInfo] = useState<{
     address: string;
     balanceShannons: bigint;
   } | null>(null);
 
   const [destAddress, setDestAddress] = useState<string>("");
-  const [fundAmount, setFundAmount] = useState<string>("150");
-  const [sighashMode, setSighashMode] = useState<SighashMode>("partial");
+  const [sighashMode, setSighashMode] = useState<SighashMode>("all");
   const [partialInitFee, setPartialInitFee] = useState<string>("2000");
   const [bumpFeeInput, setBumpFeeInput] = useState<string>("500000");
   const [speedupTarget, setSpeedupTarget] = useState<BurnRecord | null>(null);
@@ -141,6 +148,8 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
+  const hasValidFeePayer = isValidPrivateKeyHex(feePayerPrivKey);
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
@@ -149,6 +158,15 @@ export function App() {
       // Ignore storage errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [locale]);
 
   useEffect(() => {
     if (activeSheet === "none") return;
@@ -191,17 +209,17 @@ export function App() {
       snap: WalletSnapshot,
       dep: DeploymentConfig,
       ckbClient: ccc.ClientPublicTestnet,
-      sponsorKey: string,
+      feePayerKey: string,
     ) => {
-      const [tip, sponsor] = await Promise.all([
+      const trimmedKey = feePayerKey.trim();
+      const [tip, payer] = await Promise.all([
         ckbClient.getTip(),
-        getSponsorBalance(ckbClient, sponsorKey).catch(() => null),
+        isValidPrivateKeyHex(trimmedKey)
+          ? getSponsorBalance(ckbClient, trimmedKey).catch(() => null)
+          : Promise.resolve(null),
       ]);
       setTipBlock(tip.toString());
-      setSponsorInfo(sponsor);
-      if (sponsor) {
-        setDestAddress((prev) => prev || sponsor.address);
-      }
+      setFeePayerInfo(payer);
 
       const views = await Promise.all(
         snap.vaults.map(async (v) => {
@@ -230,7 +248,7 @@ export function App() {
       setDeployments(PREVIEW_DEPLOYMENTS);
       setSelectedNetwork("testnet");
       setSelectedVariant("wots-c");
-      setDestAddress(PREVIEW_SPONSOR_ADDRESS);
+      setDestAddress(PREVIEW_RECIPIENT_ADDRESS);
       return;
     }
 
@@ -261,11 +279,8 @@ export function App() {
       })),
     );
     setTipBlock(selectedNetwork === "testnet" ? PREVIEW_TIP_BLOCK : "60524");
-    setSponsorInfo({
-      address: PREVIEW_SPONSOR_ADDRESS,
-      balanceShannons: previewSponsorBal,
-    });
-  }, [previewMode, activeDeployment, selectedVariant, selectedNetwork, previewStore, previewSponsorBal]);
+    setFeePayerInfo(null);
+  }, [previewMode, activeDeployment, selectedVariant, selectedNetwork, previewStore]);
 
   useEffect(() => {
     if (previewMode || !activeDeployment) return;
@@ -273,9 +288,9 @@ export function App() {
 
     void (async () => {
       try {
-        setBusyAction(
-          `正在连接 ${activeDeployment.network === "testnet" ? "Pudge Testnet" : "Devnet"}...`,
-        );
+        const netLabel =
+          activeDeployment.network === "testnet" ? t.common.testnetFull : t.common.devnetFull;
+        setBusyAction(t.messages.connecting(netLabel));
         setPrepared(null);
         setDualInspection(null);
         const [snap, ckbClient] = await Promise.all([
@@ -285,7 +300,7 @@ export function App() {
         if (cancelled) return;
         setClient(ckbClient);
         setWallet(snap);
-        await syncChain(snap, activeDeployment, ckbClient, sponsorPrivKey);
+        await syncChain(snap, activeDeployment, ckbClient, feePayerPrivKey);
         if (!cancelled) setNotice(null);
       } catch (err) {
         if (!cancelled) {
@@ -300,7 +315,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [previewMode, activeDeployment, selectedVariant, sponsorPrivKey, syncChain]);
+  }, [previewMode, activeDeployment, selectedVariant, feePayerPrivKey, syncChain, t]);
 
   const selectedVault = useMemo(
     () => vaultViews.find((v) => v.index === selectedIndex) ?? vaultViews[0] ?? null,
@@ -419,17 +434,17 @@ export function App() {
 
   const handleRefresh = async () => {
     if (previewMode) {
-      setNotice({ kind: "ok", text: `已同步最新链上视图 (Tip #${tipBlock})` });
+      setNotice({ kind: "ok", text: t.messages.syncPreviewOk(tipBlock) });
       return;
     }
     if (!activeDeployment || !client) return;
     try {
-      setBusyAction("正在同步链上状态...");
+      setBusyAction(t.messages.syncingChain);
       const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
         variant: selectedVariant,
       });
       setWallet(freshWallet);
-      await syncChain(freshWallet, activeDeployment, client, sponsorPrivKey);
+      await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
       if (selectedVault?.burnRecord?.txHash) {
         const st = await getTxStatus(client, selectedVault.burnRecord.txHash);
         setBurnedTxStatus(st);
@@ -473,13 +488,13 @@ export function App() {
       }));
       setSelectedIndex(nextIdx);
       setNavPage("assets");
-      setNotice({ kind: "ok", text: `已新建一次性保险库 #${nextIdx}` });
+      setNotice({ kind: "ok", text: t.messages.createdVaultOk(nextIdx) });
       return;
     }
 
     if (!activeDeployment || !client) return;
     try {
-      setBusyAction("正在派生新的 One-Off 保险库...");
+      setBusyAction(t.messages.creatingVault);
       const snap = await invoke<WalletSnapshot>("create_next_vault", {
         variant: selectedVariant,
       });
@@ -487,75 +502,8 @@ export function App() {
       const newest = snap.vaults[snap.vaults.length - 1];
       setSelectedIndex(newest.index);
       setNavPage("assets");
-      await syncChain(snap, activeDeployment, client, sponsorPrivKey);
-      setNotice({ kind: "ok", text: `已新建一次性保险库 #${newest.index}` });
-    } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleFundFromSponsor = async () => {
-    if (!selectedVault || !activeDeployment) return;
-    if (selectedVault.chainStatus.lifecycle === "BURNED") {
-      setNotice({
-        kind: "err",
-        text: "该保险库已归档销毁，禁止再次向旧地址转入资金。",
-      });
-      return;
-    }
-    const amt = Number(fundAmount);
-    if (!Number.isFinite(amt) || amt < 61) {
-      setNotice({ kind: "err", text: "转入金额需至少 61 CKB（Cell 最小存储容量）" });
-      return;
-    }
-
-    if (previewMode) {
-      const addShannons = BigInt(Math.round(amt * 100_000_000));
-      setPreviewSponsorBal((b) => (b > addShannons ? b - addShannons : b));
-      setPreviewStore((prev) => ({
-        ...prev,
-        [selectedVariant]: prev[selectedVariant].map((item) =>
-          item.info.index === selectedVault.index
-            ? {
-                ...item,
-                chainStatus: {
-                  ...item.chainStatus,
-                  lifecycle: "FUNDED",
-                  balanceShannons: item.chainStatus.balanceShannons + addShannons,
-                  liveCellCount: item.chainStatus.liveCellCount + 1,
-                },
-              }
-            : item,
-        ),
-      }));
-      setActiveSheet("none");
-      setNotice({ kind: "ok", text: `已向保险库 #${selectedVault.index} 转入 ${amt} CKB` });
-      return;
-    }
-
-    if (!client || !wallet) return;
-    try {
-      const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
-      setBusyAction(`正在从 Sponsor 向保险库 #${selectedVault.index} 转入 ${amt} CKB...`);
-      const { txHash, status } = await fundVaultFromSponsor(
-        client,
-        sponsorPrivKey,
-        selectedVault.address,
-        amt,
-        true,
-        timeoutMs,
-      );
-      await syncChain(wallet, activeDeployment, client, sponsorPrivKey);
-      setActiveSheet("none");
-      setNotice({
-        kind: "ok",
-        text:
-          status === "committed"
-            ? `注资已上链确认：${txHash}`
-            : `注资交易已广播 (${status})：${txHash}`,
-      });
+      await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+      setNotice({ kind: "ok", text: t.messages.createdVaultOk(newest.index) });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -566,7 +514,11 @@ export function App() {
   const handlePrepareSendStep = async () => {
     if (!selectedVault || !activeDeployment) return;
     if (!destAddress.trim()) {
-      setNotice({ kind: "err", text: "请先输入收款地址" });
+      setNotice({ kind: "err", text: t.messages.enterDestErr });
+      return;
+    }
+    if (!previewMode && sighashMode === "partial" && !hasValidFeePayer) {
+      setNotice({ kind: "err", text: t.messages.partialKeyMissingErr });
       return;
     }
 
@@ -603,7 +555,7 @@ export function App() {
 
     if (!client) return;
     try {
-      setBusyAction("正在构造交易与签名摘要...");
+      setBusyAction(t.messages.preparingTx);
       const prep = await prepareSweepTx(
         client,
         activeDeployment,
@@ -629,7 +581,7 @@ export function App() {
   const handleConfirmSignAndSend = async () => {
     if (!selectedVault || !prepared || !activeDeployment) return;
     if (selectedVault.chainStatus.lifecycle === "BURNED") {
-      setNotice({ kind: "err", text: "保险库已归档，拒绝二次签名。" });
+      setNotice({ kind: "err", text: t.messages.vaultBurnedErr });
       return;
     }
 
@@ -639,14 +591,15 @@ export function App() {
       const simTxHash = isPartial
         ? "0x36e39815cad7c5bd7e265939aa7e3dfc60a428a790f89463a3264a90dbe19da7"
         : "0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8";
+      const witnessBytes =
+        selectedVariant === "wots-c" ? (isPartial ? 293 : 292) : isPartial ? 2177 : 2176;
       const burnRecord: BurnRecord = {
         index: selectedVault.index,
         messageDigestHex: prepared.messageDigestHex,
         txHash: simTxHash,
         destination: destAddress.trim(),
         cycles: isPartial ? 11_444_597 : 9_793_226,
-        witnessBytes:
-          selectedVariant === "wots-c" ? (isPartial ? 293 : 292) : isPartial ? 2177 : 2176,
+        witnessBytes,
         signedAtUnix: Math.floor(Date.now() / 1000),
         variant: selectedVariant,
         sighashMode: prepared.sighashMode,
@@ -681,8 +634,8 @@ export function App() {
       setNotice({
         kind: "ok",
         text: isPartial
-          ? `已签发并冻结 293 B 签名，交易确认中（支持随时免重签加速）`
-          : `转出交易已签名并上链确认：${simTxHash}`,
+          ? t.messages.broadcastPreviewPartialOk(witnessBytes)
+          : t.messages.broadcastPreviewCommittedOk(simTxHash),
       });
       return;
     }
@@ -691,12 +644,18 @@ export function App() {
 
     try {
       const initFee = BigInt(partialInitFee || "2000");
-      if (prepared.sighashMode === "partial" && initFee < 1_000n) {
-        setNotice({ kind: "err", text: "初始手续费需至少 1,000 shannons" });
-        return;
+      if (prepared.sighashMode === "partial") {
+        if (!hasValidFeePayer) {
+          setNotice({ kind: "err", text: t.messages.partialKeyMissingErr });
+          return;
+        }
+        if (initFee < 1_000n) {
+          setNotice({ kind: "err", text: t.messages.minInitFeeErr });
+          return;
+        }
       }
 
-      setBusyAction(`正在签署并锁定销毁保险库 #${selectedVault.index}...`);
+      setBusyAction(t.messages.signingAndBurning(selectedVault.index));
       const signRes = await invoke<SignVaultResult>("sign_vault_tx", {
         variant: selectedVariant,
         sighashMode: prepared.sighashMode,
@@ -712,7 +671,7 @@ export function App() {
       });
 
       if (prepared.sighashMode === "partial") {
-        setBusyAction("正在通过 Sponsor 广播 Partial Sighash 交易...");
+        setBusyAction(t.messages.broadcastingPartial);
         const res = await broadcastSponsoredPartialTx(
           client,
           activeDeployment,
@@ -720,7 +679,7 @@ export function App() {
           destAddress.trim(),
           prepared.outputShannons,
           signRes.witnessLockHex,
-          sponsorPrivKey,
+          feePayerPrivKey.trim(),
           initFee,
         );
         await invoke("update_burn_receipt", {
@@ -735,7 +694,7 @@ export function App() {
           variant: selectedVariant,
         });
         setWallet(freshWallet);
-        await syncChain(freshWallet, activeDeployment, client, sponsorPrivKey);
+        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
         const st = await getTxStatus(client, res.txHash);
         setBurnedTxStatus(st);
         setPrepared(null);
@@ -743,10 +702,10 @@ export function App() {
         setSendStep("form");
         setNotice({
           kind: "ok",
-          text: `交易已广播 (${st})：${res.txHash}（${res.cycles?.toLocaleString() ?? "?"} cycles）`,
+          text: t.messages.broadcastOk(st, res.txHash, res.cycles?.toLocaleString() ?? "?"),
         });
       } else {
-        setBusyAction("正在估算 Cycles 并等待链上确认...");
+        setBusyAction(t.messages.waitingCommit);
         const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
         const { txHash, cycles, status } = await finalizeAndBroadcastSweep(
           client,
@@ -767,14 +726,14 @@ export function App() {
           variant: selectedVariant,
         });
         setWallet(freshWallet);
-        await syncChain(freshWallet, activeDeployment, client, sponsorPrivKey);
+        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
         setBurnedTxStatus(status);
         setPrepared(null);
         setActiveSheet("none");
         setSendStep("form");
         setNotice({
           kind: "ok",
-          text: `交易已广播 (${status})：${txHash}（${cycles?.toLocaleString() ?? "?"} cycles）`,
+          text: t.messages.broadcastOk(status, txHash, cycles?.toLocaleString() ?? "?"),
         });
       }
     } catch (err) {
@@ -783,7 +742,7 @@ export function App() {
       }).catch(() => null);
       if (freshWallet && activeDeployment && client) {
         setWallet(freshWallet);
-        await syncChain(freshWallet, activeDeployment, client, sponsorPrivKey).catch(() => {});
+        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey).catch(() => {});
       }
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -800,7 +759,7 @@ export function App() {
     if (feeShannons <= currentFee) {
       setNotice({
         kind: "err",
-        text: `新矿工费 (${feeShannons.toLocaleString()} shannons) 必须高于当前 (${currentFee.toLocaleString()} shannons)`,
+        text: t.messages.newFeeTooLowErr(feeShannons.toLocaleString(), currentFee.toLocaleString()),
       });
       return;
     }
@@ -833,21 +792,27 @@ export function App() {
       setSpeedupTarget(null);
       setNotice({
         kind: "ok",
-        text: `交易加速成功 (${nextStatus})！复用同一份 ${burn.witnessBytes} B 冻结签名，矿工费提升至 ${feeShannons.toLocaleString()} shannons。`,
+        text: t.messages.previewBumpOk(
+          nextStatus,
+          burn.witnessBytes,
+          feeShannons.toLocaleString(),
+        ),
       });
       return;
     }
 
     if (!client || !activeDeployment) return;
+    if (!hasValidFeePayer) {
+      setNotice({ kind: "err", text: t.messages.partialKeyMissingErr });
+      return;
+    }
     if (!burn.witnessLockHex || !burn.partialOutputShannons || burn.partialInputs.length === 0) {
-      setNotice({ kind: "err", text: "缺少已冻结的 Partial Sighash 载荷，无法加速。" });
+      setNotice({ kind: "err", text: t.messages.missingPartialPayloadErr });
       return;
     }
 
     try {
-      setBusyAction(
-        `正在复用冻结签名将矿工费提升至 ${feeShannons.toLocaleString()} shannons...`,
-      );
+      setBusyAction(t.messages.bumpingFeeBusy(feeShannons.toLocaleString()));
       const res = await broadcastSponsoredPartialTx(
         client,
         activeDeployment,
@@ -855,7 +820,7 @@ export function App() {
         burn.destination,
         BigInt(burn.partialOutputShannons),
         burn.witnessLockHex,
-        sponsorPrivKey,
+        feePayerPrivKey.trim(),
         feeShannons,
       );
 
@@ -878,7 +843,7 @@ export function App() {
         res.txHash,
         activeDeployment.network === "testnet" ? 20_000 : 10_000,
       ).catch(() => "pending" as const);
-      await syncChain(freshWallet, activeDeployment, client, sponsorPrivKey);
+      await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
       const latestSt =
         postStatus === "committed" ? "committed" : await getTxStatus(client, res.txHash);
       setBurnedTxStatus(latestSt);
@@ -886,7 +851,7 @@ export function App() {
       setSpeedupTarget(null);
       setNotice({
         kind: "ok",
-        text: `交易加速成功 (${latestSt})：${res.txHash}（${res.cycles?.toLocaleString() ?? "?"} cycles）`,
+        text: t.messages.bumpSuccessOk(latestSt, res.txHash, res.cycles?.toLocaleString() ?? "?"),
       });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
@@ -898,7 +863,7 @@ export function App() {
   const handleImportSeed = async () => {
     if (previewMode || !activeDeployment || !client) return;
     try {
-      setBusyAction("正在导入 Master Seed...");
+      setBusyAction(t.messages.importingSeed);
       const snap = await invoke<WalletSnapshot>("import_master_seed", {
         seedHex: seedInput,
         variant: selectedVariant,
@@ -906,8 +871,8 @@ export function App() {
       setWallet(snap);
       setSelectedIndex(0);
       setSeedInput("");
-      await syncChain(snap, activeDeployment, client, sponsorPrivKey);
-      setNotice({ kind: "ok", text: "已导入 Master Seed 并重建保险库派生视图" });
+      await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+      setNotice({ kind: "ok", text: t.messages.importSeedOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -918,14 +883,14 @@ export function App() {
   const handleResetWallet = async () => {
     if (previewMode || !activeDeployment || !client) return;
     try {
-      setBusyAction("正在生成新随机 Master Seed...");
+      setBusyAction(t.messages.resettingSeed);
       const snap = await invoke<WalletSnapshot>("reset_new_wallet", {
         variant: selectedVariant,
       });
       setWallet(snap);
       setSelectedIndex(0);
-      await syncChain(snap, activeDeployment, client, sponsorPrivKey);
-      setNotice({ kind: "ok", text: "已生成全新钱包种子" });
+      await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+      setNotice({ kind: "ok", text: t.messages.resetSeedOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -957,6 +922,13 @@ export function App() {
     setActiveSheet("speedup");
   };
 
+  const navigateToSettingsFromSheet = () => {
+    setActiveSheet("none");
+    setSendStep("form");
+    setSpeedupTarget(null);
+    setNavPage("settings");
+  };
+
   const copyHeroAddress = () => {
     if (!selectedVault) return;
     void navigator.clipboard?.writeText(selectedVault.address);
@@ -980,16 +952,19 @@ export function App() {
   const selectedBadge = (() => {
     if (!selectedVault) return { cls: "ok-badge-unused", label: "" };
     if (selectedVault.chainStatus.lifecycle === "FUNDED") {
-      return { cls: "ok-badge-funded", label: "可用" };
+      return { cls: "ok-badge-funded", label: t.badge.funded };
     }
     if (selectedVault.chainStatus.lifecycle === "UNUSED") {
-      return { cls: "ok-badge-unused", label: "待注资" };
+      return { cls: "ok-badge-unused", label: t.badge.unused };
     }
     if (burnedTxStatus === "pending" || burnedTxStatus === "proposed") {
-      return { cls: "ok-badge-pending", label: "确认中" };
+      return { cls: "ok-badge-pending", label: t.badge.pending };
     }
-    return { cls: "ok-badge-burned", label: "已归档" };
+    return { cls: "ok-badge-burned", label: t.badge.burned };
   })();
+
+  const missingFeePayerForSend = !previewMode && sighashMode === "partial" && !hasValidFeePayer;
+  const missingFeePayerForSpeedup = !previewMode && !hasValidFeePayer;
 
   return (
     <div className="ok-shell">
@@ -1014,21 +989,23 @@ export function App() {
             type="button"
             className="ok-net-btn"
             onClick={handleToggleNetwork}
-            title="切换网络（Testnet / Devnet）"
+            title={t.nav.switchNetworkTitle}
           >
             <Globe size={11} />
-            <span>{selectedNetwork === "testnet" ? "Testnet" : "Devnet"}</span>
+            <span>
+              {selectedNetwork === "testnet" ? t.common.testnetShort : t.common.devnetShort}
+            </span>
           </button>
         </div>
 
-        <nav className="ok-nav" aria-label="主导航">
+        <nav className="ok-nav" aria-label={t.nav.mainNavAria}>
           <button
             type="button"
             className={`ok-nav-item ${navPage === "assets" ? "ok-nav-active" : ""}`}
             onClick={() => setNavPage("assets")}
           >
             <Wallet size={16} strokeWidth={1.9} />
-            <span>资产</span>
+            <span>{t.nav.assets}</span>
           </button>
           <button
             type="button"
@@ -1042,7 +1019,7 @@ export function App() {
             }
           >
             <Cpu size={16} strokeWidth={1.9} />
-            <span>原理</span>
+            <span>{t.nav.principle}</span>
           </button>
           <button
             type="button"
@@ -1050,20 +1027,20 @@ export function App() {
             onClick={() => setNavPage("settings")}
           >
             <Settings size={16} strokeWidth={1.9} />
-            <span>设置</span>
+            <span>{t.nav.settings}</span>
           </button>
         </nav>
 
         <div className="ok-rail-section">
           <div className="ok-rail-head">
-            <span>一次性保险库</span>
+            <span>{t.nav.vaultsTitle}</span>
             <button
               type="button"
               className="ok-icon-btn"
               onClick={handleCreateVault}
               disabled={!!busyAction}
-              title="新建一次性保险库"
-              aria-label="新建一次性保险库"
+              title={t.nav.createVaultAria}
+              aria-label={t.nav.createVaultAria}
             >
               <Plus size={14} strokeWidth={2.2} />
             </button>
@@ -1098,7 +1075,7 @@ export function App() {
                 >
                   <span className="ok-vault-left">
                     <span className={`ok-dot ${dotCls}`} aria-hidden="true" />
-                    <span>保险库 #{v.index}</span>
+                    <span>{t.hero.vaultName(v.index)}</span>
                   </span>
                   <span className="ok-vault-bal num-tabular">
                     {formatCkb(v.chainStatus.balanceShannons)} CKB
@@ -1117,7 +1094,7 @@ export function App() {
               />
               <span>
                 #{Number(tipBlock || 0).toLocaleString()}
-                {previewMode ? " · 预览" : ""}
+                {previewMode ? ` · ${t.common.previewTag}` : ""}
               </span>
             </span>
             <button
@@ -1125,21 +1102,32 @@ export function App() {
               className="ok-icon-btn"
               onClick={handleRefresh}
               disabled={!!busyAction}
-              title="刷新状态"
-              aria-label="刷新状态"
+              title={t.nav.refreshStatusTitle}
+              aria-label={t.nav.refreshStatusTitle}
             >
               <RefreshCw size={12} strokeWidth={2.1} />
             </button>
           </div>
 
-          <button
-            type="button"
-            className="ok-nav-item"
-            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-          >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-            <span>{theme === "dark" ? "切换浅色外观" : "切换深色外观"}</span>
-          </button>
+          <div className="ok-footer-controls">
+            <button
+              type="button"
+              className="ok-nav-item"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            >
+              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+              <span>{theme === "dark" ? t.nav.switchToLight : t.nav.switchToDark}</span>
+            </button>
+            <button
+              type="button"
+              className="ok-lang-pill"
+              onClick={() => setLocale((l) => (l === "en" ? "zh" : "en"))}
+              title={t.nav.languageSwitchTitle}
+              aria-label={t.nav.languageSwitchTitle}
+            >
+              {locale === "en" ? "中文" : "EN"}
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -1152,7 +1140,7 @@ export function App() {
               type="button"
               className="ok-icon-btn"
               onClick={() => setNotice(null)}
-              aria-label="关闭通知"
+              aria-label={t.common.close}
             >
               <X size={14} />
             </button>
@@ -1161,7 +1149,7 @@ export function App() {
 
         {busyAction && <div className="ok-busy">{busyAction}</div>}
 
-        {/* ==================== PAGE 1: 资产 ==================== */}
+        {/* ==================== PAGE 1: Assets ==================== */}
         {navPage === "assets" && (
           <main className="ok-container">
             {selectedVault ? (
@@ -1169,7 +1157,7 @@ export function App() {
                 <section className="ok-hero">
                   <div className="ok-hero-meta">
                     <div className="ok-account-line">
-                      <span className="ok-account-title">保险库 #{selectedVault.index}</span>
+                      <span className="ok-account-title">{t.hero.vaultName(selectedVault.index)}</span>
                       <button
                         type="button"
                         className="ok-addr-pill"
@@ -1198,14 +1186,13 @@ export function App() {
                       <span>CKB</span>
                     </div>
                     <div className="ok-balance-sub num-tabular">
-                      {selectedVault.chainStatus.lifecycle === "UNUSED" &&
-                        "全新一次性量子地址 · 尚未接收资金"}
+                      {selectedVault.chainStatus.lifecycle === "UNUSED" && t.hero.unusedSub}
                       {selectedVault.chainStatus.lifecycle === "FUNDED" &&
-                        `${selectedVault.chainStatus.liveCellCount} 个 Live Cell · 一次性私钥仅允许扫空 1 次`}
+                        t.hero.fundedSub(selectedVault.chainStatus.liveCellCount)}
                       {selectedVault.chainStatus.lifecycle === "BURNED" &&
                         (burnedTxStatus === "pending" || burnedTxStatus === "proposed"
-                          ? "已签名广播 · 等待打包确认（支持免重签加速）"
-                          : "已签发并销毁私钥 · 资金已转出")}
+                          ? t.hero.burnedPendingSub
+                          : t.hero.burnedConfirmedSub)}
                     </div>
                   </div>
 
@@ -1221,7 +1208,7 @@ export function App() {
                       }}
                     >
                       <ArrowUpRight size={15} strokeWidth={2.2} />
-                      <span>发送</span>
+                      <span>{t.hero.send}</span>
                     </button>
 
                     <button
@@ -1231,7 +1218,7 @@ export function App() {
                       onClick={() => setActiveSheet("receive")}
                     >
                       <ArrowDownLeft size={15} strokeWidth={2.1} />
-                      <span>收款</span>
+                      <span>{t.hero.receive}</span>
                     </button>
 
                     {canSpeedupSelected && selectedVault.burnRecord && (
@@ -1242,7 +1229,7 @@ export function App() {
                         onClick={() => openSpeedupFor(selectedVault.burnRecord!)}
                       >
                         <Zap size={14} strokeWidth={2.2} />
-                        <span>加速交易</span>
+                        <span>{t.hero.speedUp}</span>
                       </button>
                     )}
 
@@ -1259,7 +1246,7 @@ export function App() {
                       }
                     >
                       <Cpu size={14} strokeWidth={2} />
-                      <span>查看原理</span>
+                      <span>{t.hero.howItWorks}</span>
                     </button>
                   </div>
                 </section>
@@ -1272,7 +1259,7 @@ export function App() {
                     className={`ok-tab ${homeTab === "tokens" ? "ok-tab-active" : ""}`}
                     onClick={() => setHomeTab("tokens")}
                   >
-                    资产
+                    {t.tabs.assets}
                   </button>
                   <button
                     type="button"
@@ -1281,7 +1268,7 @@ export function App() {
                     className={`ok-tab ${homeTab === "vaults" ? "ok-tab-active" : ""}`}
                     onClick={() => setHomeTab("vaults")}
                   >
-                    全部保险库 ({vaultViews.length})
+                    {t.tabs.allVaults(vaultViews.length)}
                   </button>
                   <button
                     type="button"
@@ -1290,7 +1277,7 @@ export function App() {
                     className={`ok-tab ${homeTab === "activity" ? "ok-tab-active" : ""}`}
                     onClick={() => setHomeTab("activity")}
                   >
-                    交易记录 ({activityItems.length})
+                    {t.tabs.activity(activityItems.length)}
                   </button>
                 </div>
 
@@ -1312,7 +1299,7 @@ export function App() {
                             </span>
                             <span>·</span>
                             <span className="num-tabular">
-                              {selectedVault.chainStatus.liveCellCount} Live Cell
+                              {t.home.liveCellsCount(selectedVault.chainStatus.liveCellCount)}
                             </span>
                           </div>
                         </div>
@@ -1323,7 +1310,9 @@ export function App() {
                             {formatCkb(selectedVault.chainStatus.balanceShannons)} CKB
                           </div>
                           <div className="ok-row-sub">
-                            {selectedNetwork === "testnet" ? "Pudge Testnet" : "Local Devnet"}
+                            {selectedNetwork === "testnet"
+                              ? t.common.testnetFull
+                              : t.common.devnetFull}
                           </div>
                         </div>
                       </div>
@@ -1333,10 +1322,8 @@ export function App() {
                       <div className="ok-list-row">
                         <div className="ok-row-left">
                           <div>
-                            <div className="ok-row-title">尚未收到任何资产</div>
-                            <div className="ok-row-sub">
-                              点击「收款」获取二维码，或通过 Sponsor 热钱包直接注资。
-                            </div>
+                            <div className="ok-row-title">{t.home.noAssetsTitle}</div>
+                            <div className="ok-row-sub">{t.home.noAssetsSub}</div>
                           </div>
                         </div>
                         <button
@@ -1344,7 +1331,7 @@ export function App() {
                           className="ok-btn ok-btn-sm ok-btn-secondary"
                           onClick={() => setActiveSheet("receive")}
                         >
-                          获取收款地址
+                          {t.home.getReceiveAddr}
                         </button>
                       </div>
                     )}
@@ -1363,7 +1350,7 @@ export function App() {
                           </div>
                           <div>
                             <div className="ok-row-title">
-                              <span>一次性 Sweep 转出</span>
+                              <span>{t.home.oneOffSweep}</span>
                               <span
                                 className={`ok-badge ${
                                   burnedTxStatus === "committed"
@@ -1373,7 +1360,9 @@ export function App() {
                                       : "ok-badge-muted"
                                 }`}
                               >
-                                {burnedTxStatus === "committed" ? "已确认" : burnedTxStatus}
+                                {burnedTxStatus === "committed"
+                                  ? t.common.confirmed
+                                  : burnedTxStatus}
                               </span>
                             </div>
                             <div className="ok-row-sub num-tabular">
@@ -1391,7 +1380,7 @@ export function App() {
                               {selectedVault.burnRecord.bumpCount > 0 && (
                                 <>
                                   <span>·</span>
-                                  <span>已加速 {selectedVault.burnRecord.bumpCount} 次</span>
+                                  <span>{t.home.bumpedCount(selectedVault.burnRecord.bumpCount)}</span>
                                 </>
                               )}
                             </div>
@@ -1404,7 +1393,7 @@ export function App() {
                               className="ok-btn ok-btn-sm ok-btn-amber"
                               onClick={() => openSpeedupFor(selectedVault.burnRecord!)}
                             >
-                              加速
+                              {t.home.speedUpBtn}
                             </button>
                           )}
                           {explorerTxUrl(selectedVault.burnRecord.txHash) && (
@@ -1414,7 +1403,7 @@ export function App() {
                               target="_blank"
                               rel="noreferrer"
                             >
-                              <span>浏览器</span>
+                              <span>{t.home.explorerLink}</span>
                               <ExternalLink size={11} />
                             </a>
                           )}
@@ -1439,7 +1428,7 @@ export function App() {
                           <div className="ok-token-badge">#{v.index}</div>
                           <div>
                             <div className="ok-row-title">
-                              <span>保险库 #{v.index}</span>
+                              <span>{t.hero.vaultName(v.index)}</span>
                               <span
                                 className={`ok-badge ${
                                   v.chainStatus.lifecycle === "FUNDED"
@@ -1450,10 +1439,10 @@ export function App() {
                                 }`}
                               >
                                 {v.chainStatus.lifecycle === "FUNDED"
-                                  ? "可用"
+                                  ? t.badge.funded
                                   : v.chainStatus.lifecycle === "BURNED"
-                                    ? "已归档"
-                                    : "待注资"}
+                                    ? t.badge.burned
+                                    : t.badge.unused}
                               </span>
                             </div>
                             <div className="ok-row-sub mono">
@@ -1463,7 +1452,12 @@ export function App() {
                         </div>
 
                         <div className="ok-row-right" onClick={(e) => e.stopPropagation()}>
-                          <CopyButton value={v.address} label="复制" compact />
+                          <CopyButton
+                            value={v.address}
+                            label={t.common.copy}
+                            copiedLabel={t.common.copied}
+                            compact
+                          />
                           <div className="ok-row-amount num-tabular">
                             {formatCkb(v.chainStatus.balanceShannons)} CKB
                           </div>
@@ -1472,7 +1466,7 @@ export function App() {
                     ))}
 
                     <div className="ok-list-row">
-                      <span className="ok-row-sub">每个一次性保险库仅限签名转出 1 次，安全隔离不复用。</span>
+                      <span className="ok-row-sub">{t.home.vaultIsolationNote}</span>
                       <button
                         type="button"
                         className="ok-btn ok-btn-sm ok-btn-secondary"
@@ -1480,7 +1474,7 @@ export function App() {
                         disabled={!!busyAction}
                       >
                         <Plus size={13} />
-                        <span>新建一次性保险库</span>
+                        <span>{t.home.createVaultBtn}</span>
                       </button>
                     </div>
                   </div>
@@ -1489,7 +1483,7 @@ export function App() {
                 {homeTab === "activity" && (
                   <div className="ok-list">
                     {activityItems.length === 0 ? (
-                      <div className="ok-empty-line">当前暂无已签发的交易记录</div>
+                      <div className="ok-empty-line">{t.home.noActivity}</div>
                     ) : (
                       activityItems.map(({ vault, record, status }) => (
                         <div key={`${record.variant}-${record.index}`} className="ok-list-row">
@@ -1506,7 +1500,8 @@ export function App() {
                             <div>
                               <div className="ok-row-title">
                                 <span>
-                                  保险库 #{record.index} → {truncateMiddle(record.destination, 8, 6)}
+                                  {t.hero.vaultName(record.index)} →{" "}
+                                  {truncateMiddle(record.destination, 8, 6)}
                                 </span>
                                 <span
                                   className={`ok-badge ${
@@ -1517,7 +1512,7 @@ export function App() {
                                         : "ok-badge-muted"
                                   }`}
                                 >
-                                  {status === "committed" ? "已确认" : status}
+                                  {status === "committed" ? t.common.confirmed : status}
                                 </span>
                               </div>
                               <div className="ok-row-sub num-tabular">
@@ -1553,7 +1548,7 @@ export function App() {
                                   className="ok-btn ok-btn-sm ok-btn-amber"
                                   onClick={() => openSpeedupFor(record)}
                                 >
-                                  加速
+                                  {t.home.speedUpBtn}
                                 </button>
                               )}
                             <button
@@ -1567,7 +1562,7 @@ export function App() {
                                 )
                               }
                             >
-                              链图
+                              {t.home.inspectChainsLink}
                             </button>
                             {explorerTxUrl(record.txHash) && (
                               <a
@@ -1587,20 +1582,18 @@ export function App() {
                 )}
               </>
             ) : (
-              <div className="ok-empty-line">正在载入保险库...</div>
+              <div className="ok-empty-line">{t.home.loadingVaults}</div>
             )}
           </main>
         )}
 
-        {/* ==================== PAGE 2: 原理 ==================== */}
+        {/* ==================== PAGE 2: Principle ==================== */}
         {navPage === "inspector" && (
           <main className="ok-container">
             <div className="ok-page-head">
               <div>
-                <h1 className="ok-page-title">抗量子哈希链原理透视</h1>
-                <p className="muted">
-                  点选下方任意一条链，直观查看私钥签名步数与 CKB-VM 链上恢复验签过程。
-                </p>
+                <h1 className="ok-page-title">{t.principle.title}</h1>
+                <p className="muted">{t.principle.subtitle}</p>
               </div>
               <div className="ok-chip-row">
                 {vaultViews.map((v) => (
@@ -1616,8 +1609,8 @@ export function App() {
                       )
                     }
                   >
-                    保险库 #{v.index}
-                    {v.burnRecord ? " (实签)" : ""}
+                    {t.hero.vaultName(v.index)}
+                    {v.burnRecord ? t.principle.signedTag : ""}
                   </button>
                 ))}
               </div>
@@ -1627,6 +1620,7 @@ export function App() {
               <ChainInspector
                 dual={dualInspection}
                 activeVariant={selectedVariant}
+                locale={locale}
                 sighashMode={
                   selectedVault?.burnRecord?.sighashMode ?? prepared?.sighashMode ?? sighashMode
                 }
@@ -1634,23 +1628,23 @@ export function App() {
                 lockArgsHex={selectedVault?.lockArgsHex}
               />
             ) : (
-              <div className="ok-empty-line">正在计算双版本哈希链映射...</div>
+              <div className="ok-empty-line">{t.principle.computing}</div>
             )}
           </main>
         )}
 
-        {/* ==================== PAGE 3: 设置 ==================== */}
+        {/* ==================== PAGE 3: Settings ==================== */}
         {navPage === "settings" && (
           <main className="ok-container">
             <div className="ok-page-head">
-              <h1 className="ok-page-title">钱包与协议设置</h1>
+              <h1 className="ok-page-title">{t.settings.title}</h1>
             </div>
 
             <section className="ok-settings-group">
               <div className="ok-setting-row">
                 <div className="ok-setting-label">
-                  <strong>网络环境</strong>
-                  <span>切换 CKB Pudge Testnet 公网与本地 offckb Devnet</span>
+                  <strong>{t.settings.networkTitle}</strong>
+                  <span>{t.settings.networkSub}</span>
                 </div>
                 <div className="segmented">
                   {availableNetworks.map((net) => (
@@ -1660,7 +1654,7 @@ export function App() {
                       className={`seg-btn ${selectedNetwork === net ? "seg-active" : ""}`}
                       onClick={() => handleSelectNetwork(net)}
                     >
-                      {net === "testnet" ? "Pudge Testnet" : "Local Devnet"}
+                      {net === "testnet" ? t.common.testnetFull : t.common.devnetFull}
                     </button>
                   ))}
                 </div>
@@ -1668,8 +1662,8 @@ export function App() {
 
               <div className="ok-setting-row">
                 <div className="ok-setting-label">
-                  <strong>Lock 协议版本</strong>
-                  <span>Testnet 主力部署 v2 Type ID；Devnet 可对比 v1</span>
+                  <strong>{t.settings.protocolTitle}</strong>
+                  <span>{t.settings.protocolSub}</span>
                 </div>
                 <div className="segmented">
                   <button
@@ -1694,11 +1688,16 @@ export function App() {
               {activeDeployment && (
                 <div className="ok-setting-row">
                   <div className="ok-setting-label">
-                    <strong>合约 Type ID code_hash</strong>
+                    <strong>{t.settings.codeHashTitle}</strong>
                     <span className="mono">{activeDeployment.codeHash}</span>
                   </div>
                   <div className="ok-row-right">
-                    <CopyButton value={activeDeployment.codeHash} label="复制" compact />
+                    <CopyButton
+                      value={activeDeployment.codeHash}
+                      label={t.common.copy}
+                      copiedLabel={t.common.copied}
+                      compact
+                    />
                     {activeDeployment.explorerTxBaseUrl && (
                       <a
                         className="ok-link"
@@ -1706,7 +1705,7 @@ export function App() {
                         target="_blank"
                         rel="noreferrer"
                       >
-                        <span>部署交易</span>
+                        <span>{t.settings.deployTxLink}</span>
                         <ExternalLink size={11} />
                       </a>
                     )}
@@ -1716,8 +1715,8 @@ export function App() {
 
               <div className="ok-setting-row">
                 <div className="ok-setting-label">
-                  <strong>外观模式</strong>
-                  <span>支持高对比哑光深色与清爽浅色模式</span>
+                  <strong>{t.settings.appearanceTitle}</strong>
+                  <span>{t.settings.appearanceSub}</span>
                 </div>
                 <div className="segmented">
                   <button
@@ -1725,56 +1724,94 @@ export function App() {
                     className={`seg-btn ${theme === "dark" ? "seg-active" : ""}`}
                     onClick={() => setTheme("dark")}
                   >
-                    深色
+                    {t.settings.dark}
                   </button>
                   <button
                     type="button"
                     className={`seg-btn ${theme === "light" ? "seg-active" : ""}`}
                     onClick={() => setTheme("light")}
                   >
-                    浅色
+                    {t.settings.light}
+                  </button>
+                </div>
+              </div>
+
+              <div className="ok-setting-row">
+                <div className="ok-setting-label">
+                  <strong>{t.settings.languageTitle}</strong>
+                  <span>{t.settings.languageSub}</span>
+                </div>
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={`seg-btn ${locale === "en" ? "seg-active" : ""}`}
+                    onClick={() => setLocale("en")}
+                  >
+                    {t.settings.langEnglish}
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${locale === "zh" ? "seg-active" : ""}`}
+                    onClick={() => setLocale("zh")}
+                  >
+                    {t.settings.langChinese}
                   </button>
                 </div>
               </div>
             </section>
 
+            {/* Optional BYO External Fee Payer (strictly empty by default, never shared) */}
             <section className="ok-settings-group">
               <div className="ok-setting-row">
                 <div className="ok-setting-label">
-                  <strong>Sponsor 手续费热钱包</strong>
-                  <span className="mono">
-                    {sponsorInfo ? sponsorInfo.address : "-"}
-                  </span>
-                </div>
-                <div className="ok-row-right num-tabular">
-                  <span>{sponsorInfo ? `${formatCkb(sponsorInfo.balanceShannons)} CKB` : "-"}</span>
-                  {sponsorInfo && <CopyButton value={sponsorInfo.address} label="复制" compact />}
-                </div>
-              </div>
-
-              <div className="ok-setting-row">
-                <div className="ok-setting-label">
-                  <strong>Sponsor Secp256k1 私钥（仅内存）</strong>
-                  <span>用于支付 Partial Sighash 矿工费与快速测试注资</span>
+                  <strong>{t.settings.feePayerTitle}</strong>
+                  <span>{t.settings.feePayerSub}</span>
                 </div>
                 <div className="ok-row-right">
                   <input
                     className="ok-input ok-input-sm mono"
                     style={{ width: 250 }}
                     type="password"
-                    value={sponsorPrivKey}
-                    onChange={(e) => setSponsorPrivKey(e.target.value)}
+                    placeholder={t.settings.feePayerPlaceholder}
+                    value={feePayerPrivKey}
+                    onChange={(e) => setFeePayerPrivKey(e.target.value)}
                     disabled={previewMode}
                   />
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-sm ok-btn-ghost"
-                    onClick={() => setSponsorPrivKey(DEFAULT_SPONSOR_PRIVKEY)}
-                    disabled={previewMode}
-                  >
-                    默认 #0
-                  </button>
+                  {feePayerPrivKey && (
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-sm ok-btn-ghost"
+                      onClick={() => {
+                        setFeePayerPrivKey("");
+                        setFeePayerInfo(null);
+                      }}
+                      disabled={previewMode}
+                    >
+                      {t.common.clear}
+                    </button>
+                  )}
                 </div>
+              </div>
+
+              <div className="ok-setting-row">
+                <div className="ok-setting-label">
+                  <span className={feePayerInfo ? "mono" : undefined}>
+                    {feePayerInfo
+                      ? t.settings.feePayerConfigured(feePayerInfo.address)
+                      : t.settings.feePayerNotConfigured}
+                  </span>
+                </div>
+                {feePayerInfo && (
+                  <div className="ok-row-right num-tabular">
+                    <span>{formatCkb(feePayerInfo.balanceShannons)} CKB</span>
+                    <CopyButton
+                      value={feePayerInfo.address}
+                      label={t.common.copy}
+                      copiedLabel={t.common.copied}
+                      compact
+                    />
+                  </div>
+                )}
               </div>
             </section>
 
@@ -1782,7 +1819,7 @@ export function App() {
               <section className="ok-settings-group">
                 <div className="ok-setting-row">
                   <div className="ok-setting-label">
-                    <strong>Master Seed (32 B)</strong>
+                    <strong>{t.settings.masterSeedTitle}</strong>
                     <span className="mono">
                       {revealSeed
                         ? wallet.masterSeedHex
@@ -1796,16 +1833,21 @@ export function App() {
                       onClick={() => setRevealSeed((s) => !s)}
                     >
                       {revealSeed ? <EyeOff size={13} /> : <Eye size={13} />}
-                      <span>{revealSeed ? "隐藏" : "显示"}</span>
+                      <span>{revealSeed ? t.settings.hide : t.settings.reveal}</span>
                     </button>
-                    <CopyButton value={wallet.masterSeedHex} label="复制" compact />
+                    <CopyButton
+                      value={wallet.masterSeedHex}
+                      label={t.common.copy}
+                      copiedLabel={t.common.copied}
+                      compact
+                    />
                   </div>
                 </div>
 
                 <div className="ok-setting-row">
                   <div className="ok-setting-label">
-                    <strong>导入或重置 Master Seed</strong>
-                    <span>覆盖本地种子不会同步异机已销毁的 WOTS 记录，请谨慎操作</span>
+                    <strong>{t.settings.importResetTitle}</strong>
+                    <span>{t.settings.importResetSub}</span>
                   </div>
                   <div className="ok-row-right">
                     <input
@@ -1823,7 +1865,7 @@ export function App() {
                       onClick={handleImportSeed}
                       disabled={previewMode || !seedInput.trim() || !!busyAction}
                     >
-                      导入
+                      {t.settings.importBtn}
                     </button>
                     <button
                       type="button"
@@ -1831,7 +1873,7 @@ export function App() {
                       onClick={handleResetWallet}
                       disabled={previewMode || !!busyAction}
                     >
-                      重新生成
+                      {t.settings.resetBtn}
                     </button>
                   </div>
                 </div>
@@ -1841,23 +1883,23 @@ export function App() {
         )}
       </div>
 
-      {/* ==================== Focused Sheet 1: 收款 ==================== */}
+      {/* ==================== Focused Sheet 1: Receive ==================== */}
       {activeSheet === "receive" && selectedVault && (
         <div
           className="ok-backdrop"
           onClick={() => setActiveSheet("none")}
           role="dialog"
           aria-modal="true"
-          aria-label="收款地址"
+          aria-label={t.receive.dialogAria}
         >
           <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="ok-sheet-head">
-              <h2 className="ok-sheet-title">收款 · 保险库 #{selectedVault.index}</h2>
+              <h2 className="ok-sheet-title">{t.receive.title(selectedVault.index)}</h2>
               <button
                 type="button"
                 className="ok-icon-btn"
                 onClick={() => setActiveSheet("none")}
-                aria-label="关闭"
+                aria-label={t.common.close}
               >
                 <X size={16} />
               </button>
@@ -1866,15 +1908,20 @@ export function App() {
             <div className="ok-qr-center">
               <QrCodeBox value={selectedVault.address} size={178} />
               <span className="ok-row-sub">
-                仅接收 Nervos CKB ({selectedNetwork === "testnet" ? "Pudge Testnet" : "Devnet"}) ·
-                一次性抗量子地址
+                {t.receive.networkHint(
+                  selectedNetwork === "testnet" ? t.common.testnetFull : t.common.devnetShort,
+                )}
               </span>
             </div>
 
             <div className="ok-addr-box">{selectedVault.address}</div>
 
             <div className="ok-row-right" style={{ justifyContent: "space-between" }}>
-              <CopyButton value={selectedVault.address} label="复制收款地址" />
+              <CopyButton
+                value={selectedVault.address}
+                label={t.receive.copyAddress}
+                copiedLabel={t.common.copied}
+              />
               {selectedNetwork === "testnet" && (
                 <a
                   className="ok-link"
@@ -1882,45 +1929,16 @@ export function App() {
                   target="_blank"
                   rel="noreferrer"
                 >
-                  <span>Pudge 水龙头领币</span>
+                  <span>{t.receive.faucetLink}</span>
                   <ExternalLink size={12} />
                 </a>
               )}
-            </div>
-
-            <div className="ok-faucet-bar">
-              <div className="ok-label-row">
-                <span>从 Sponsor 热钱包快捷转入</span>
-                {sponsorInfo && (
-                  <span className="num-tabular">
-                    可用 {formatCkb(sponsorInfo.balanceShannons)} CKB
-                  </span>
-                )}
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  className="ok-input ok-input-sm num-tabular"
-                  type="number"
-                  min={61}
-                  step={50}
-                  value={fundAmount}
-                  onChange={(e) => setFundAmount(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="ok-btn ok-btn-sm ok-btn-primary"
-                  onClick={handleFundFromSponsor}
-                  disabled={!!busyAction || (!client && !previewMode)}
-                >
-                  转入 {fundAmount} CKB
-                </button>
-              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* ==================== Focused Sheet 2: 发送 (2-Step) ==================== */}
+      {/* ==================== Focused Sheet 2: Send (2-Step) ==================== */}
       {activeSheet === "send" && selectedVault && (
         <div
           className="ok-backdrop"
@@ -1930,14 +1948,14 @@ export function App() {
           }}
           role="dialog"
           aria-modal="true"
-          aria-label="发送交易"
+          aria-label={t.send.dialogAria}
         >
           <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="ok-sheet-head">
               <h2 className="ok-sheet-title">
                 {sendStep === "form"
-                  ? `发送 · 保险库 #${selectedVault.index}`
-                  : "交易签名确认（SignGuard）"}
+                  ? t.send.titleForm(selectedVault.index)
+                  : t.send.titleConfirm}
               </h2>
               <button
                 type="button"
@@ -1946,7 +1964,7 @@ export function App() {
                   setActiveSheet("none");
                   setSendStep("form");
                 }}
-                aria-label="关闭"
+                aria-label={t.common.close}
               >
                 <X size={16} />
               </button>
@@ -1956,30 +1974,21 @@ export function App() {
               <>
                 <div className="ok-field">
                   <div className="ok-label-row">
-                    <span>全部转出金额（一次性地址禁止拆分找零）</span>
+                    <span>{t.send.amountLabel}</span>
                   </div>
                   <div className="ok-amount-box num-tabular">
                     <span className="ok-amount-val">
                       {formatCkb(selectedVault.chainStatus.balanceShannons)} CKB
                     </span>
-                    <span className="ok-row-sub">全额 Sweep</span>
+                    <span className="ok-row-sub">{t.send.fullSweepBadge}</span>
                   </div>
                 </div>
 
                 <div className="ok-field">
                   <div className="ok-label-row">
-                    <span>收款地址</span>
-                    <div className="ok-chip-row">
-                      {sponsorInfo && (
-                        <button
-                          type="button"
-                          className="ok-chip"
-                          onClick={() => setDestAddress(sponsorInfo.address)}
-                        >
-                          填 Sponsor 地址
-                        </button>
-                      )}
-                      {selectedNetwork === "devnet" && (
+                    <span>{t.send.destLabel}</span>
+                    {selectedNetwork === "devnet" && (
+                      <div className="ok-chip-row">
                         <button
                           type="button"
                           className="ok-chip"
@@ -1987,8 +1996,8 @@ export function App() {
                         >
                           Devnet #1
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                   <input
                     className="ok-input mono"
@@ -2001,38 +2010,51 @@ export function App() {
 
                 <div className="ok-field">
                   <div className="ok-label-row">
-                    <span>矿工费与签名模式</span>
+                    <span>{t.send.feeModeLabel}</span>
                   </div>
                   <div className="ok-fee-grid">
-                    <button
-                      type="button"
-                      className={`ok-fee-card ${sighashMode === "partial" ? "ok-fee-card-active" : ""}`}
-                      onClick={() => setSighashMode("partial")}
-                    >
-                      <strong>Sponsor 代付（推荐）</strong>
-                      <span>Partial 0x01 · 支持免重签加速</span>
-                    </button>
                     <button
                       type="button"
                       className={`ok-fee-card ${sighashMode === "all" ? "ok-fee-card-active" : ""}`}
                       onClick={() => setSighashMode("all")}
                     >
-                      <strong>从余额扣除</strong>
-                      <span>RFC 446 0x00 · 标准全签</span>
+                      <strong>{t.send.selfPaidTitle}</strong>
+                      <span>{t.send.selfPaidSub}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`ok-fee-card ${sighashMode === "partial" ? "ok-fee-card-active" : ""}`}
+                      onClick={() => setSighashMode("partial")}
+                    >
+                      <strong>{t.send.partialTitle}</strong>
+                      <span>{t.send.partialSub}</span>
                     </button>
                   </div>
                 </div>
 
-                {sighashMode === "partial" && (
+                {missingFeePayerForSend && (
+                  <div className="ok-inline-info">
+                    <span>{t.send.partialFeeMissingNotice}</span>
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-sm ok-btn-secondary"
+                      onClick={navigateToSettingsFromSheet}
+                    >
+                      {t.send.goToSettings}
+                    </button>
+                  </div>
+                )}
+
+                {sighashMode === "partial" && !missingFeePayerForSend && (
                   <div className="ok-field">
                     <div className="ok-label-row">
-                      <span>初始矿工费 (shannons)</span>
+                      <span>{t.send.initFeeLabel}</span>
                     </div>
                     <div className="ok-chip-row">
                       {[
-                        { v: "2000", label: "低 2,000 (可测加速)" },
-                        { v: "50000", label: "标准 50,000" },
-                        { v: "500000", label: "快 500,000" },
+                        { v: "2000", label: t.send.feeLowLabel },
+                        { v: "50000", label: t.send.feeStdLabel },
+                        { v: "500000", label: t.send.feeFastLabel },
                       ].map((p) => (
                         <button
                           key={p.v}
@@ -2050,10 +2072,15 @@ export function App() {
                 <button
                   type="button"
                   className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                  disabled={!!busyAction || !destAddress.trim() || (!client && !previewMode)}
+                  disabled={
+                    !!busyAction ||
+                    !destAddress.trim() ||
+                    missingFeePayerForSend ||
+                    (!client && !previewMode)
+                  }
                   onClick={() => void handlePrepareSendStep()}
                 >
-                  下一步
+                  {t.send.nextBtn}
                 </button>
               </>
             ) : (
@@ -2061,47 +2088,47 @@ export function App() {
                 <>
                   <div className="ok-receipt">
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">转出金额</span>
+                      <span className="ok-receipt-k">{t.send.receiptAmount}</span>
                       <span className="ok-receipt-v num-tabular">
                         <strong>{formatCkb(prepared.outputShannons)} CKB</strong>
                       </span>
                     </div>
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">收款方</span>
+                      <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
                       <span className="ok-receipt-v mono" title={destAddress}>
                         {truncateMiddle(destAddress, 14, 10)}
                       </span>
                     </div>
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">矿工费</span>
+                      <span className="ok-receipt-k">{t.send.receiptFee}</span>
                       <span className="ok-receipt-v num-tabular">
                         {prepared.sighashMode === "partial"
-                          ? `Sponsor 代付 (${Number(partialInitFee || 0).toLocaleString()} shannons)`
-                          : `${formatCkb(prepared.feeShannons)} CKB (Vault 扣除)`}
+                          ? t.send.receiptFeeSponsor(Number(partialInitFee || 0))
+                          : t.send.receiptFeeVault(formatCkb(prepared.feeShannons))}
                       </span>
                     </div>
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">签名格式</span>
+                      <span className="ok-receipt-k">{t.send.receiptScheme}</span>
                       <span className="ok-receipt-v num-tabular">
                         {selectedVariant === "wots-c" ? "v2 WOTS+C" : "v1 RFC 8391"} ·{" "}
                         {prepared.sighashMode === "partial" ? "Partial 0x01" : "All 0x00"}
                       </span>
                     </div>
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">签名摘要</span>
+                      <span className="ok-receipt-k">{t.send.receiptDigest}</span>
                       <span className="ok-receipt-v mono" title={prepared.messageDigestHex}>
                         {truncateMiddle(prepared.messageDigestHex, 12, 10)}
                       </span>
                     </div>
                   </div>
 
-                  <div className="ok-warn-strip">
-                    签名并广播后，保险库 #{selectedVault.index} 私钥将永久失效，无法再次使用。
-                  </div>
+                  <div className="ok-warn-strip">{t.send.burnWarning(selectedVault.index)}</div>
 
                   <HoldToSignButton
                     onConfirm={() => void handleConfirmSignAndSend()}
                     disabled={!!busyAction}
+                    idleLabel={t.send.holdToSignIdle}
+                    holdingLabel={t.send.holdToSignHolding}
                   />
 
                   <button
@@ -2110,7 +2137,7 @@ export function App() {
                     disabled={!!busyAction}
                     onClick={() => setSendStep("form")}
                   >
-                    返回修改
+                    {t.send.backBtn}
                   </button>
                 </>
               )
@@ -2119,57 +2146,69 @@ export function App() {
         </div>
       )}
 
-      {/* ==================== Focused Sheet 3: 加速交易 ==================== */}
+      {/* ==================== Focused Sheet 3: Speed Up (RBF) ==================== */}
       {activeSheet === "speedup" && speedupTarget && (
         <div
           className="ok-backdrop"
           onClick={() => setActiveSheet("none")}
           role="dialog"
           aria-modal="true"
-          aria-label="加速交易"
+          aria-label={t.speedup.dialogAria}
         >
           <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="ok-sheet-head">
-              <h2 className="ok-sheet-title">加速交易（免重签 RBF）</h2>
+              <h2 className="ok-sheet-title">{t.speedup.title}</h2>
               <button
                 type="button"
                 className="ok-icon-btn"
                 onClick={() => setActiveSheet("none")}
-                aria-label="关闭"
+                aria-label={t.common.close}
               >
                 <X size={16} />
               </button>
             </div>
 
             <p className="muted" style={{ margin: 0 }}>
-              直接复用已冻结的 {speedupTarget.witnessBytes} B WOTS 签名，仅更换 Sponsor
-              手续费覆盖内存池中的旧交易，不触碰 WOTS 私钥。
+              {t.speedup.desc(speedupTarget.witnessBytes)}
             </p>
 
             <div className="ok-receipt">
               <div className="ok-receipt-row">
-                <span className="ok-receipt-k">当前交易</span>
+                <span className="ok-receipt-k">{t.speedup.currentTx}</span>
                 <span className="ok-receipt-v mono" title={speedupTarget.txHash}>
                   {truncateMiddle(speedupTarget.txHash, 12, 10)}
                 </span>
               </div>
               <div className="ok-receipt-row">
-                <span className="ok-receipt-k">当前手续费</span>
+                <span className="ok-receipt-k">{t.speedup.currentFee}</span>
                 <span className="ok-receipt-v num-tabular">
                   {(speedupTarget.lastFeeShannons ?? 0).toLocaleString()} shannons
                 </span>
               </div>
               <div className="ok-receipt-row">
-                <span className="ok-receipt-k">已冻结签名</span>
+                <span className="ok-receipt-k">{t.speedup.frozenSig}</span>
                 <span className="ok-receipt-v num-tabular">
-                  {speedupTarget.witnessBytes} B (已加速 {speedupTarget.bumpCount} 次)
+                  {t.speedup.frozenSigVal(speedupTarget.witnessBytes, speedupTarget.bumpCount)}
                 </span>
               </div>
             </div>
 
+            {missingFeePayerForSpeedup && (
+              <div className="ok-inline-info">
+                <span>{t.speedup.feeMissingNotice}</span>
+                <button
+                  type="button"
+                  className="ok-btn ok-btn-sm ok-btn-secondary"
+                  onClick={navigateToSettingsFromSheet}
+                >
+                  {t.send.goToSettings}
+                </button>
+              </div>
+            )}
+
             <div className="ok-field">
               <div className="ok-label-row">
-                <span>选择新矿工费 (shannons)</span>
+                <span>{t.speedup.newFeeLabel}</span>
               </div>
               <div className="ok-chip-row">
                 {[
@@ -2181,7 +2220,7 @@ export function App() {
                     val: String(Math.max((speedupTarget.lastFeeShannons ?? 2000) * 10, 50_000)),
                     label: "10×",
                   },
-                  { val: "500000", label: "极速" },
+                  { val: "500000", label: t.speedup.fastPreset },
                 ].map((opt) => (
                   <button
                     key={opt.label}
@@ -2206,11 +2245,11 @@ export function App() {
             <button
               type="button"
               className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-              disabled={!!busyAction || (!client && !previewMode)}
+              disabled={!!busyAction || missingFeePayerForSpeedup || (!client && !previewMode)}
               onClick={() => void handleConfirmBumpFee()}
             >
               <Zap size={15} strokeWidth={2.1} />
-              <span>确认免重签加速广播</span>
+              <span>{t.speedup.confirmBtn}</span>
             </button>
           </div>
         </div>

@@ -18,9 +18,8 @@ export const isBrowserPreview = (): boolean =>
   typeof window !== "undefined" &&
   !("__TAURI_INTERNALS__" in window);
 
-export const PREVIEW_SPONSOR_ADDRESS =
+export const PREVIEW_RECIPIENT_ADDRESS =
   "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvwg2cen8extgq8s5puft8vf40px3f599cytcyd8";
-export const PREVIEW_SPONSOR_BALANCE = 50_544_9928_6375n;
 export const PREVIEW_TIP_BLOCK = "23407190";
 
 export const PREVIEW_DEPLOYMENTS: DeploymentConfig[] = [
@@ -129,7 +128,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             messageDigestHex: PREVIEW_DIGEST_A,
             txHash:
               "0x36e39815cad7c5bd7e265939aa7e3dfc60a428a790f89463a3264a90dbe19da7",
-            destination: PREVIEW_SPONSOR_ADDRESS,
+            destination: PREVIEW_RECIPIENT_ADDRESS,
             cycles: 11_444_597,
             witnessBytes: 293,
             signedAtUnix: 1797415200,
@@ -176,7 +175,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             messageDigestHex: PREVIEW_DIGEST_B,
             txHash:
               "0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8",
-            destination: PREVIEW_SPONSOR_ADDRESS,
+            destination: PREVIEW_RECIPIENT_ADDRESS,
             cycles: 9_793_226,
             witnessBytes: 292,
             signedAtUnix: 1797414900,

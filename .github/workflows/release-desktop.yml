@@ -117,5 +117,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### macOS First-Launch Note (Gatekeeper)
+
+            These open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization, so macOS Gatekeeper may show `"WOTS One-Off Vault" is damaged and can't be opened` when downloaded via browser.
+
+            Drag `WOTS One-Off Vault.app` into `/Applications` and run once in Terminal:
+
+            ```bash
+            xattr -cr "/Applications/WOTS One-Off Vault.app"
+            ```
+
+            ---
           files: |
             release-assets/*

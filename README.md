@@ -2,133 +2,148 @@
 
 [![CI](https://github.com/RetricSu/ckb-wots-lock/actions/workflows/ci.yml/badge.svg)](https://github.com/RetricSu/ckb-wots-lock/actions/workflows/ci.yml)
 
-基于 **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** 与极限剪枝 **One-Off `WOTS+C`（292 B）** 的 Nervos CKB 一次性抗量子 Lock Script 工程。
+Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** and pruned **One-Off `WOTS+C` (292 B)**, paired with a standalone Tauri v2 desktop vault (**WOTS One-Off Vault**).
 
-> **当前状态**：已完成 **M1 ~ M7 + CI/桌面端 Release 打包**——v2 `wots-c-lock`（Type ID，`47.37 KiB`）已部署至 CKB Pudge Testnet 并完成实弹回归；[`apps/wots-vault`](apps/wots-vault) 桌面端支持独立离线配置（内置 `deployment/scripts.json` fallback）、**Testnet / Devnet 一键切换**、**v2/v1 双版本支持**、**Partial Sighash 免重签一键 Bump Fee**、**三层抗量子哈希链原理透视**，以及带缓存的 **x86_64 Linux (`deb`/`AppImage`) & macOS ARM64 (`dmg`/`app`)** Release 自动化构建。**M8（CCC Remote Signing）暂缓延后**。
+> **Status**: **M1–M7 + CI & Cross-Platform Desktop Releases complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. [`apps/wots-vault`](apps/wots-vault) ships standalone installers with embedded `deployment/scripts.json` fallback, **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**. **M8 (CCC Remote Signing)** is deferred to a future iteration.
 
-## 桌面钱包界面预览（WOTS One-Off Vault）
+## Desktop Wallet Preview (WOTS One-Off Vault)
 
-| 一次性保险库资产视图（Dark Mode） | Partial Sighash 免重签加速（RBF） |
+| Vault Assets View (Dark Mode) | Partial Sighash Keyless RBF Bump |
 | :---: | :---: |
-| ![WOTS One-Off Vault 主界面](docs/images/app-home-dark.png) | ![Partial Sighash 免重签 RBF 加速弹窗](docs/images/app-speedup-rbf.png) |
+| ![WOTS One-Off Vault Home](docs/images/app-home-dark.png) | ![Partial Sighash Keyless RBF Speed Up](docs/images/app-speedup-rbf.png) |
 
-| 抗量子哈希链三层原理透视（实签链步数追踪 + 单链放大镜） |
+| 3-Layer Post-Quantum Hash Chain Inspector (Pipeline · Chain Microscope · 4x4 Matrix) |
 | :---: |
-| ![抗量子哈希链三层原理透视](docs/images/app-principle-microscope.png) |
+| ![Post-Quantum Hash Chain Inspector](docs/images/app-principle-microscope.png) |
 
-## 为什么做这个项目
+- **Multi-language UI**: Defaults to **English**, with one-click switching to **中文** in the sidebar footer or Settings.
+- **Standalone & Safe by Default**: Uses **Vault Self-Paid (`All 0x00`)** sweeps out of the box with no bundled shared hot wallet or exposed test private keys. Choosing **Partial Sighash (`0x01`)** lets you supply your own in-memory Secp256k1 fee-payer key in Settings for keyless RBF fee bumps.
 
-- **抗量子签名基石**：WOTS+ 是 XMSS、[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)（主网已部署）与 [`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)（测试网已部署的 324 B WOTS+C/XMSS 方案）的底层一次性签名原语，仅依赖标准哈希函数（SHA-256），没有任何椭圆曲线或格密码大数依赖。
-- **契合 CKB Cell 模型 & DevRel 阶梯教材**：账户模型链无法直接使用一次性签名；而 CKB 的 Cell 天生只能被消费一次（One-Off）。本项目用零 `unsafe`、零堆分配的纯 Rust 讲透标准 RFC 8391 WOTS+，并作为理解 SPHINCS+ 与 SHRINCS（WOTS+C）的桥梁。
+## Download & Install Desktop App
 
-## 工程结构
+Prebuilt desktop bundles for **x86_64 Linux** (`.deb`, `.AppImage`) and **macOS Apple Silicon** (`aarch64` `.dmg`) are published on [**GitHub Releases (`v0.1.0`)**](https://github.com/RetricSu/ckb-wots-lock/releases/tag/v0.1.0).
+
+> **macOS First-Launch Note (Gatekeeper)**
+> Open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization. When launching a `.dmg`-installed app downloaded in a browser, macOS Gatekeeper may warn: *`"WOTS One-Off Vault" is damaged and can't be opened. You should move it to the Trash.`*
+>
+> Drag **`WOTS One-Off Vault.app`** into **`/Applications`**, click **Cancel**, and clear the browser quarantine attribute once:
+> ```bash
+> xattr -cr "/Applications/WOTS One-Off Vault.app"
+> ```
+
+## Why This Project
+
+- **Foundation of Hash-Based PQC**: WOTS+ is the underlying one-time signature primitive behind XMSS, [`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script) (live on CKB Mainnet), and [`SHRINCS`](https://github.com/XuJiandong/shrincs-lock) (324 B WOTS+C/XMSS on Testnet). It relies strictly on standard SHA-256 with zero elliptic-curve or lattice arithmetic.
+- **Natural Fit for CKB Cells & DevRel Education**: Account-model blockchains cannot safely enforce one-time keys at the UTXO layer; CKB Cells are inherently spent once (One-Off). This repo implements RFC 8391 WOTS+ and One-Off WOTS+C in pure **`no_std` / zero-`unsafe` / zero-alloc** Rust as an interactive bridge toward SPHINCS+ and SHRINCS.
+
+## Repository Structure
 
 ```text
 ckb-wots-lock/
 ├── crates/
-│   ├── wots-plus/            # 纯 no_std / 0 unsafe / 0 alloc：RFC 8391 WOTS+ 与 One-Off WOTS+C (292 B)
-│   └── wots-lock-common/     # 纯 no_std / 0 unsafe：RFC 446 CKB_TX_MESSAGE_ALL、Partial Sighash 与错误码
+│   ├── wots-plus/            # Pure no_std / 0 unsafe / 0 alloc: RFC 8391 WOTS+ & One-Off WOTS+C (292 B)
+│   └── wots-lock-common/     # Pure no_std / 0 unsafe: RFC 446 CKB_TX_MESSAGE_ALL, Partial Sighash & error codes
 ├── contracts/
-│   ├── wots-plus-lock/       # v1 CKB Lock Script（RFC 8391 WOTS+，66.45 KiB）
-│   └── wots-c-lock/          # v2 CKB Lock Script（One-Off WOTS+C 292 B，63.11 KiB）
+│   ├── wots-plus-lock/       # v1 CKB Lock Script (RFC 8391 WOTS+, 66.45 KiB)
+│   └── wots-c-lock/          # v2 CKB Lock Script (One-Off WOTS+C 292 B, 63.11 KiB / 47.37 KiB no-debug)
 ├── apps/
-│   └── wots-vault/           # Tauri v2 + React + CCC One-Off Vault 桌面钱包与哈希链原理透视
-├── deployment/               # offckb 部署记录（devnet scripts.json / migrations）
+│   └── wots-vault/           # Tauri v2 + React + CCC One-Off Vault desktop wallet & hash-chain inspector
+├── deployment/               # offckb deployment records (testnet & devnet scripts.json / migrations)
 ├── scripts/
-│   └── verify_rfc446.py      # 独立 Python RFC 446 摘要与 Molecule WitnessArgs 交叉验算脚本
-├── tests/                    # ckb-testtool Layer 2/3 集成测试与 cycles 基准测试
+│   └── verify_rfc446.py      # Independent Python verifier for RFC 446 digest & Molecule WitnessArgs
+├── tests/                    # ckb-testtool Layer 2/3 integration suite & cycles benchmarks
 ├── docs/
-│   ├── spec.md               # 密码学参数、CKB 协议格式、安全模型与演进规范
-│   └── testing.md            # 四层测试与外部交叉验证方案
+│   ├── spec.md               # Cryptographic parameters, CKB wire format, security model & roadmap
+│   └── testing.md            # Four-layer testing & differential cross-verification plan
 ├── Cargo.toml
 └── Makefile
 ```
 
-## 四档抗量子方案对比定位
+## Post-Quantum Lock Comparison
 
-| 方案 | 定位 | 签名大小 | CKB-VM Cycles | 状态需求 |
+| Scheme | Role | Signature Size | CKB-VM Cycles | State Model |
 | :--- | :--- | :--- | :--- | :--- |
-| **本仓库 v1：RFC 8391 WOTS+** | 标准教学基线 / One-Off | `2,144 B`（Partial `2,145 B`） | **14.6M ~ 18.9M**（实测，ELF `66.45 KiB`） | 严格一次性 |
-| **本仓库 v2：One-Off WOTS+C** | 区块链极致剪枝 One-Off | **`292 B`**（Partial `293 B`） | **~10.4M**（纯 Safe Rust 实测，ELF `63.11 KiB`） | 严格一次性 |
-| **[`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)** | 通用钱包（有状态 + 无状态灾备） | `324 B` / `2,568 B` | **9.5M**（有状态）/ **19.4M**（无状态） | 日常有状态 |
-| **[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)** | 主网通用无状态钱包 | `7,856 B+` | **11M ~ 150M** | 无状态 |
+| **v1 (This Repo): RFC 8391 WOTS+** | Standard Educational Baseline / One-Off | `2,144 B` (Partial `2,145 B`) | **14.6M – 18.9M** (measured, ELF `66.45 KiB`) | Strict One-Off |
+| **v2 (This Repo): One-Off WOTS+C** | Pruned Blockchain One-Off Vault | **`292 B`** (Partial `293 B`) | **~10.4M** (pure Safe Rust, ELF `63.11 KiB`) | Strict One-Off |
+| **[`SHRINCS`](https://github.com/XuJiandong/shrincs-lock)** | General Wallet (Stateful + Stateless Fallback) | `324 B` / `2,568 B` | **9.5M** (stateful) / **19.4M** (stateless) | Stateful (normal) |
+| **[`SPHINCS+`](https://github.com/nervosnetwork/quantum-resistant-lock-script)** | Mainnet Stateless General Wallet | `7,856 B+` | **11M – 150M** | Stateless |
 
-## Pudge Testnet 部署记录（v2 `wots-c-lock`, Type ID）
+## Pudge Testnet Deployment (`v2 wots-c-lock`, Type ID)
 
-- **合约二进制**：`48,504 B`（`47.37 KiB`，关闭 `debug-assertions` 编译，[`make deploy-testnet`](Makefile)）
-- **Type ID `codeHash`**：`0xfe32c5bdcafb95d3f314a3856eda0c9a0c5c1db678b66918c7874b678695947f`（`hashType: "type"`，见 [`deployment/scripts.json`](deployment/scripts.json)）
-- **部署交易**：`0xa6bd7e6216e5429da0c6a095875b9c8297bab37d5d53612f9f7ec01b37069d53`（`outPoint.index = 0`）
-- **实弹回归（[`apps/wots-vault/scripts/e2e-testnet-wots-c.ts`](apps/wots-vault/scripts/e2e-testnet-wots-c.ts)）**：
-  - **单输入 `All`（292 B）**：`0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8`（`9,793,226 cycles`）
-  - **多输入同 Group `All`（292 B）**：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）
-  - **Partial Sighash Bump Fee（293 B）**：`txA` `0x36e39815...`（2,000 shannons，`11,444,597 cycles`）在内存池被冻结合约签名的 `txB` `0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`（500,000 shannons，`11,452,227 cycles`）RBF 替换并上链确认
+- **Contract Binary**: `48,504 B` (`47.37 KiB`, compiled without `debug-assertions` via [`make deploy-testnet`](Makefile))
+- **Type ID `codeHash`**: `0xfe32c5bdcafb95d3f314a3856eda0c9a0c5c1db678b66918c7874b678695947f` (`hashType: "type"`, see [`deployment/scripts.json`](deployment/scripts.json))
+- **Deploy Transaction**: `0xa6bd7e6216e5429da0c6a095875b9c8297bab37d5d53612f9f7ec01b37069d53` (`outPoint.index = 0`)
+- **Live Testnet Regressions ([`apps/wots-vault/scripts/e2e-testnet-wots-c.ts`](apps/wots-vault/scripts/e2e-testnet-wots-c.ts))**:
+  - **Single-Input `All` (`292 B`)**: `0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8` (`9,793,226 cycles`)
+  - **Multi-Input Same Lock Group `All` (`292 B`)**: `0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150` (`9,802,454 cycles`)
+  - **Partial Sighash RBF Bump (`293 B`)**: `txA` `0x36e39815...` (2,000 shannons, `11,444,597 cycles`) replaced in the mempool and confirmed via frozen-signature `txB` `0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0` (500,000 shannons, `11,452,227 cycles`)
 
-## 快速开始
+## Quick Start
 
-### 1. 环境准备
+### 1. Prerequisites
 
-确保已安装 Rust、Clang（LLVM）以及 CKB RISC-V 编译目标：
+Ensure Rust, Clang/LLVM (16+), and the CKB RISC-V target are installed:
 
 ```bash
 rustup target add riscv64imac-unknown-none-elf
 ```
 
-### 2. 编译合约与测试
+### 2. Build Contracts & Run Tests
 
 ```bash
-# 编译 RISC-V 合约二进制 (build/release/wots-plus-lock) 与 workspace crate
+# Build RISC-V contract binaries (build/release/) and workspace crates
 make build
 
-# 运行全量测试（wots-plus 单测/KAT + ckb-testtool 集成测试 + Python RFC 446 互验）
+# Run full test suite (wots-plus KAT + SHRINCS differential tests + ckb-testtool + Python RFC 446 cross-check)
 make test CARGO_ARGS="-- --nocapture"
 ```
 
-### 3. Devnet 部署与启动桌面钱包（Dogfooding）
+### 3. Devnet Deployment & Desktop App Development
 
 ```bash
-# 1) 启动 offckb 本地 devnet（若尚未启动）
+# 1) Start local offckb Devnet (if not already running)
 offckb node
 
-# 2) 构建并部署 wots-plus-lock（Type ID）到 devnet
+# 2) Build and deploy contracts to local Devnet
 make deploy-devnet
 
-# 3) 启动 Tauri v2 One-Off Vault 桌面钱包
+# 3) Run the Tauri v2 desktop wallet in dev mode
 cd apps/wots-vault
 pnpm install
 pnpm tauri dev
 ```
 
-### 4. 桌面端 Release 构建（x86_64 Linux & macOS ARM64）
+### 4. Build Desktop Releases (`x86_64 Linux` & `macOS ARM64`)
 
-`apps/wots-vault` 在编译期已将 [`deployment/scripts.json`](deployment/scripts.json) 作为 fallback 内嵌进二进制（同时保留 `WOTS_DEPLOYMENT_PATH` / 本地仓库覆盖优先），因此打包后的独立安装包（`.dmg` / `.deb` / `.AppImage`）无需额外配置即可直连 Pudge Testnet。
+[`deployment/scripts.json`](deployment/scripts.json) is embedded directly into the desktop binary at compile time as a fallback (while `WOTS_DEPLOYMENT_PATH` or a local repo checkout takes precedence), so standalone `.dmg`, `.deb`, and `.AppImage` packages work out of the box against Pudge Testnet.
 
 ```bash
-# 本地构建 macOS Apple Silicon (.app & .dmg)
+# Build Apple Silicon macOS bundles locally (.app & .dmg)
 CI=true pnpm --dir apps/wots-vault tauri build \
   --target aarch64-apple-darwin \
   --bundles app,dmg
 ```
 
-仓库已配置带缓存的 GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）与跨平台桌面端 Release 构建流（[`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml)，初期覆盖 `ubuntu-22.04` `x86_64-unknown-linux-gnu` 与 `macos-latest` `aarch64-apple-darwin`）：
+Cached GitHub Actions workflows handle continuous checks ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) and cross-platform release builds ([`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml), targeting `ubuntu-22.04` `x86_64-unknown-linux-gnu` and `macos-latest` `aarch64-apple-darwin`):
 
 ```bash
-# 打 tag 自动触发跨平台桌面端 Release 并上传 .dmg / .deb / .AppImage
-git tag v0.1.0 && git push --tags
+# Tag and push to trigger cross-platform builds & publish .dmg / .deb / .AppImage assets
+git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0
 ```
 
-## 里程碑规划
+## Milestones
 
-- [x] **M1 — 工程脚手架与 Spec 定稿**：基于 `ckb-script-templates` 初始化 workspace，定义接口骨架与错误码，完成 [`docs/spec.md`](docs/spec.md)。
-- [x] **M2 — `wots-plus` 核心库与安全验证测试**：实现完整 RFC 8391 `WOTSP-SHA2_256`、`base_w` + checksum，以及单元测试与“双签伪造”演示测试（含 `XMSS/xmss-reference` 官方 KAT 全字节比对）。
-- [x] **M3 — `wots-plus-lock` 链上验证与 Benchmark**：实现 SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) 与合约验签，完成 `ckb-testtool` 全错误码/32KB 流式边界/输入篡改/多输入同 Group 测试与独立 Python 互验，实测 ELF 体积 **65.77 KiB**、CKB-VM **15.2M ~ 18.7M cycles**。
-- [x] **M4 — Devnet 狗粮闭环与桌面端 `One-Off Vault` v1（Tauri v2 + CCC）**：通过 `offckb` 部署至本地 devnet，完成桌面钱包（`Unused → Funded → Burned` 不可逆生命周期锁、Devnet 一键注资、Sweep 扫空、67 链原理透视 Inspect 视图），并在真实 devnet 节点完成全流程 E2E 验证（**15,981,962 cycles**）。
-- [x] **M5 — 协议层区块链实战升级（v2：`WOTS+C` + Partial Sighash）**：实现极限剪枝 **One-Off `WOTS+C`（292 B）**（与 `XuJiandong/shrincs-rs` 100 组差分互验全绿）与纯合约层 **Partial Sighash**（免重签提费，无需改动 CKB L1），在 `ckb-testtool` 与 `offckb` devnet 跑通真实 E2E 并产出四档实测 cycles 对比表。
-- [x] **M6 — Pudge Testnet 部署与实弹回归**：将主力合约 v2 `wots-c-lock`（Type ID，`47.37 KiB`）部署至 **CKB Pudge Testnet**，完成真实节点上的单输入（`9,793,226 cycles`）、多输入同 Group（`9,802,454 cycles`）以及 Partial Sighash 替换手续费 RBF 重发（`txB = 0x8ba362b1...`，`11,452,227 cycles`）实弹回归验证（供后续 `apps/wots-vault` 对接）。
-- [x] **M7 — 桌面应用打磨（App Refining）**：完成 `apps/wots-vault` 精修（OneKey 风格暗色/浅色 UI、Pudge Testnet / Devnet 与 v2/v1 双版本切换、已持久化冻结签名的钱包内一键 Partial Sighash **Bump Fee**，以及三层 **WOTS+ vs WOTS+C 哈希链透明透视**）。
-- [x] **CI 与桌面端跨平台 Release 打包**：配置带缓存（`Swatinem/rust-cache@v2` + `pnpm`）的 GitHub Actions CI 与 **x86_64 Linux (`deb`/`AppImage`) + macOS ARM64 (`dmg`/`app`)** 发布流；内置 `deployment/scripts.json` fallback 与 1024px 应用图标。
-- [ ] **M8 — CCC Remote Signing 集成（延后）**：后续迭代实现 `SignerCkbWots*` 适配器并通过 `@ckb-ccc/core` `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 接入远程签名，强制落地禁用 `sign_message`、单签熔断、单 Vault 配对 3 条硬护栏。
+- [x] **M1 — Project Scaffolding & Spec**: Workspace initialized from `ckb-script-templates`, error codes & protocol wire format specified in [`docs/spec.md`](docs/spec.md).
+- [x] **M2 — `wots-plus` Core & Security Tests**: Full RFC 8391 `WOTSP-SHA2_256` with `base_w` + checksum, unit tests, double-sign forgery proof test, and official `XMSS/xmss-reference` KAT byte-for-byte match.
+- [x] **M3 — `wots-plus-lock` On-Chain Verification & Benchmark**: SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446), `ckb-testtool` boundary/tamper/multi-input tests, and independent Python verification (`65.77 KiB` ELF, **15.2M – 18.7M cycles**).
+- [x] **M4 — Devnet Dogfooding & Desktop Wallet v1**: `offckb` Devnet deployment and Tauri v2 + CCC One-Off Vault (`Unused → Funded → Burned` lifecycle, Sweep, 67-chain inspector, real Devnet E2E at **15,981,962 cycles**).
+- [x] **M5 — Blockchain Pruning Upgrade (v2: `WOTS+C` + Partial Sighash)**: **One-Off `WOTS+C` (292 B)** verified against `XuJiandong/shrincs-rs` (100 differential cases), pure lock-level **Partial Sighash** fee bumping (zero CKB L1 changes), and four-tier cycles comparison.
+- [x] **M6 — Pudge Testnet Deployment & Live Regression**: Deployed v2 `wots-c-lock` (Type ID, `47.37 KiB`) to **CKB Pudge Testnet** and verified single-input (`9,793,226 cycles`), multi-input (`9,802,454 cycles`), and keyless Partial Sighash RBF replacement (`txB = 0x8ba362b1...`, `11,452,227 cycles`).
+- [x] **M7 — Desktop App Refining, i18n & Security Hardening**: Dark/Light UI, Testnet/Devnet & v2/v1 switching, persisted keyless Partial Sighash **Bump Fee**, 3-layer hash-chain walkthrough, **EN (default) / 中文** i18n, and removal of bundled shared hot wallet.
+- [x] **CI & Cross-Platform Desktop Releases**: Cached GitHub Actions CI (`Swatinem/rust-cache@v2` + `pnpm`) and `x86_64 Linux` (`.deb`/`.AppImage`) + `macOS ARM64` (`.dmg`/`.app`) release pipeline with embedded `scripts.json` fallback and 1024px icons.
+- [ ] **M8 — CCC Remote Signing Integration (Deferred)**: Future iteration adding `SignerCkbWots*` over `@ckb-ccc/core` `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` with three mandatory one-time signing guardrails (`sign_message` disabled, single-signature fuse, single-vault pairing).
 
-## 文档索引
+## Documentation
 
-- 完整技术规范：[`docs/spec.md`](docs/spec.md)
-- 四层测试与验证方案：[`docs/testing.md`](docs/testing.md)
+- Technical Specification: [`docs/spec.md`](docs/spec.md)
+- Four-Layer Testing & Verification Plan: [`docs/testing.md`](docs/testing.md)

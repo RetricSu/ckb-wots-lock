@@ -14,10 +14,9 @@ export const WITNESS_LOCK_BYTES = 2176;
 export const WOTS_C_WITNESS_LOCK_BYTES = 292;
 const MIN_SECP_CHANGE_SHANNONS = 61n * 100_000_000n;
 
-/** Built-in `offckb` Account #0 (test-only key funded on local Devnet & Pudge Testnet). */
-export const DEFAULT_SPONSOR_PRIVKEY =
+/** Local `offckb` Devnet CLI E2E script faucet key only (never exposed in the desktop UI). */
+export const DEVNET_FAUCET_PRIVKEY =
   "0x6109170b275a09ad54877b82f7d9930f88cab5717d484fb4741ae9d1dd078cd6";
-export const DEVNET_FAUCET_PRIVKEY = DEFAULT_SPONSOR_PRIVKEY;
 export const DEVNET_ACCOUNT_1_ADDRESS =
   "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqt435c3epyrupszm7khk6weq5lrlyt52lg48ucew";
 

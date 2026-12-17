@@ -13,8 +13,8 @@ export function HoldToSignButton({
   onConfirm,
   disabled = false,
   holdMs = 1200,
-  idleLabel = "按住 1.2 秒确认单次签名",
-  holdingLabel = "继续按住，即将签署...",
+  idleLabel = "Hold 1.2s to Sign Once",
+  holdingLabel = "Keep holding to sign...",
 }: HoldToSignButtonProps) {
   const [holding, setHolding] = useState(false);
   const [progress, setProgress] = useState(0);

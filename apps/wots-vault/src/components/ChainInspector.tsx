@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, Cpu, Lock, ShieldCheck } from "lucide-react";
+import { TRANSLATIONS, type Locale } from "../i18n";
 import type { DualChainInspection, SighashMode, VaultVariant } from "../types";
 
 interface ChainInspectorProps {
   dual: DualChainInspection;
   activeVariant: VaultVariant;
+  locale: Locale;
   sighashMode?: SighashMode;
   actualCycles?: number | null;
   lockArgsHex?: string | null;
@@ -21,6 +23,7 @@ function shortHex(hex?: string | null, head = 8, tail = 6): string {
 export function ChainInspector({
   dual,
   activeVariant,
+  locale,
   sighashMode,
   actualCycles,
   lockArgsHex,
@@ -38,11 +41,11 @@ export function ChainInspector({
     setSelectedChain(0);
   };
 
+  const t = TRANSLATIONS[locale].inspector;
   const { v1, v2 } = dual;
   const v2BarPct = Math.max(8, Math.round((v2.witnessLockBytes / v1.witnessLockBytes) * 100));
   const isPartial = sighashMode === "partial";
 
-  // Clamp selectedChain for whichever mode is active
   const v1AllDigits = [...v1.messageDigits, ...v1.checksumDigits];
   const activeV2Idx = Math.min(selectedChain, Math.max(0, v2.digits.length - 1));
   const activeV1Idx = Math.min(selectedChain, Math.max(0, v1AllDigits.length - 1));
@@ -55,9 +58,9 @@ export function ChainInspector({
   const microLabel =
     tab === "v1"
       ? microIsCsum
-        ? `校验链 C${activeV1Idx - v1.messageDigits.length} (#${activeV1Idx})`
-        : `消息链 #${activeV1Idx}`
-      : `字节链 #${activeV2Idx}`;
+        ? t.microLabelV1Csum(activeV1Idx - v1.messageDigits.length, activeV1Idx)
+        : t.microLabelV1Msg(activeV1Idx)
+      : t.microLabelV2(activeV2Idx);
 
   return (
     <div className="inspector-root">
@@ -68,20 +71,17 @@ export function ChainInspector({
             <Cpu size={15} strokeWidth={1.9} />
           </div>
           <div>
-            <h3>WOTS 透明验签面板</h3>
+            <h3>{t.title}</h3>
             <p className="muted">
-              {tab === "v2" &&
-                "不需要背公式：选下面任意一条链，看懂“私钥只走前半段、链上 VM 补完后半段”就知道为什么不能伪造。"}
-              {tab === "v1" &&
-                "RFC 8391 标准教学基线：64 条 4-bit 消息链 + 3 条 Checksum 校验链，与 v2 同摘要可随时切换对照。"}
-              {tab === "compare" &&
-                "对同一笔交易 32B 消息摘要，直接对比 v1 标准基线与 v2 极简剪枝的体积、哈希开销与真实 cycles。"}
+              {tab === "v2" && t.subtitleV2}
+              {tab === "v1" && t.subtitleV1}
+              {tab === "compare" && t.subtitleCompare}
             </p>
           </div>
         </div>
 
         <div className="badge-row">
-          <div className="segmented" role="tablist" aria-label="Inspector View">
+          <div className="segmented" role="tablist" aria-label={t.tablistAria}>
             <button
               type="button"
               role="tab"
@@ -89,7 +89,7 @@ export function ChainInspector({
               className={`seg-btn ${tab === "v2" ? "seg-active" : ""}`}
               onClick={() => handleTabSwitch("v2")}
             >
-              v2 WOTS+C (16 链)
+              {t.tabV2}
             </button>
             <button
               type="button"
@@ -98,7 +98,7 @@ export function ChainInspector({
               className={`seg-btn ${tab === "v1" ? "seg-active" : ""}`}
               onClick={() => handleTabSwitch("v1")}
             >
-              v1 RFC 8391 (67 链)
+              {t.tabV1}
             </button>
             <button
               type="button"
@@ -107,12 +107,12 @@ export function ChainInspector({
               className={`seg-btn ${tab === "compare" ? "seg-active" : ""}`}
               onClick={() => handleTabSwitch("compare")}
             >
-              v1 vs v2 对比
+              {t.tabCompare}
             </button>
           </div>
           {actualCycles != null && (
             <span className="ok-badge ok-badge-funded num-tabular">
-              实测 {actualCycles.toLocaleString()} cycles
+              {t.measuredCycles(actualCycles.toLocaleString())}
             </span>
           )}
         </div>
@@ -122,17 +122,17 @@ export function ChainInspector({
       {tab !== "compare" && (
         <>
           {/* Layer A: 4-Step End-to-End Pipeline */}
-          <div className="wots-steps" aria-label="签名与链上验签全流程">
+          <div className="wots-steps" aria-label={t.stepsAria}>
             <div className="wots-step">
               <div className="wots-step-head">
                 <span className="wots-step-num">1</span>
-                <strong>交易摘要 (32 B)</strong>
+                <strong>{t.step1Title}</strong>
               </div>
               <div className="wots-step-val mono num-tabular">
                 {shortHex(tab === "v2" ? v2.messageDigestHex : v1.messageDigestHex, 10, 6)}
               </div>
               <span className="wots-step-sub">
-                {isPartial ? "Partial 0x01（只锁 Input + Output[0]）" : "RFC 446（锁定整笔交易）"}
+                {isPartial ? t.step1SubPartial : t.step1SubAll}
               </span>
             </div>
 
@@ -141,15 +141,15 @@ export function ChainInspector({
                 <span className="wots-step-num">2</span>
                 <strong>
                   {tab === "v2"
-                    ? `枚举微调 (ctr = ${v2.ctr.toLocaleString()})`
-                    : `拆链 + 校验和 (${v1.checksumValue})`}
+                    ? t.step2TitleV2(v2.ctr.toLocaleString())
+                    : t.step2TitleV1(v1.checksumValue)}
                 </strong>
               </div>
               <div className="wots-step-val num-tabular">
-                {tab === "v2" ? "16 条链步数和锁定 2,040" : `64 消息链 + 3 Checksum 链`}
+                {tab === "v2" ? t.step2ValV2 : t.step2ValV1}
               </div>
               <span className="wots-step-sub">
-                {tab === "v2" ? "总和守恒，无需 Checksum 链" : `校验和 ${v1.checksumValue} / 960 防往前推`}
+                {tab === "v2" ? t.step2SubV2 : t.step2SubV1(v1.checksumValue)}
               </span>
             </div>
 
@@ -157,42 +157,44 @@ export function ChainInspector({
               <div className="wots-step-head">
                 <span className="wots-step-num">3</span>
                 <strong>
-                  封装见证 ({tab === "v2" ? v2.witnessLockBytes : v1.witnessLockBytes} B)
+                  {t.step3Title(tab === "v2" ? v2.witnessLockBytes : v1.witnessLockBytes)}
                 </strong>
               </div>
               <div className="wots-step-val num-tabular">
-                {tab === "v2"
-                  ? `${isPartial ? "1B+" : ""}32B 盐 + 4B ctr + 16 节点`
-                  : `${isPartial ? "1B+" : ""}32B 种子 + 67 节点`}
+                {tab === "v2" ? t.step3ValV2(isPartial) : t.step3ValV1(isPartial)}
               </div>
-              <span className="wots-step-sub">写入交易 Witness 发送给矿工</span>
+              <span className="wots-step-sub">{t.step3Sub}</span>
             </div>
 
             <div className="wots-step">
               <div className="wots-step-head">
                 <span className="wots-step-num">4</span>
-                <strong>CKB-VM 链上核对</strong>
+                <strong>{t.step4Title}</strong>
               </div>
               <div className="wots-step-val mono num-tabular">
-                匹配 {shortHex(lockArgsHex, 6, 6)}
+                {t.step4Val(shortHex(lockArgsHex, 5, 5))}
               </div>
               <span className="wots-step-sub num-tabular">
-                VM 补跑剩余 {tab === "v2" ? v2.recoverySteps.toLocaleString() : v1.recoverySteps.toLocaleString()} 步恢复公钥
+                {t.step4Sub(
+                  (tab === "v2" ? v2.recoverySteps : v1.recoverySteps).toLocaleString(),
+                )}
               </span>
             </div>
           </div>
 
           {/* Layer B: Single-Chain Microscope */}
-          <section className="microscope-card" aria-label="单链放大镜">
+          <section className="microscope-card" aria-label={t.microAria}>
             <div className="microscope-head">
               <div className="micro-title-group">
-                <span className={`ok-badge ${microIsCsum ? "ok-badge-pending" : "ok-badge-funded"} num-tabular`}>
+                <span
+                  className={`ok-badge ${microIsCsum ? "ok-badge-pending" : "ok-badge-funded"} num-tabular`}
+                >
                   {microLabel}
                 </span>
-                <h4>单链放大镜：签名怎么走，链上怎么验？</h4>
+                <h4>{t.microTitle}</h4>
               </div>
               <span className="micro-step-summary num-tabular">
-                签名止步第 <strong>{microDigit}</strong> 步 / 链长 <strong>{microMax}</strong> 步
+                {t.microStepSummary(microDigit, microMax)}
               </span>
             </div>
 
@@ -200,22 +202,20 @@ export function ChainInspector({
               <div className="micro-endpoint">
                 <span className="micro-node-tag">
                   <Lock size={11} />
-                  <span>私钥起点</span>
+                  <span>{t.skOrigin}</span>
                 </span>
                 <strong className="mono num-tabular">
                   sk[{tab === "v1" ? activeV1Idx : activeV2Idx}]
                 </strong>
-                <span className="micro-endpoint-sub">第 0 步 · 仅本地可见</span>
+                <span className="micro-endpoint-sub">{t.skOriginSub}</span>
               </div>
 
               <div className="micro-middle">
                 <div className="micro-labels num-tabular">
                   <span className={microIsCsum ? "micro-lbl-csum" : "micro-lbl-sign"}>
-                    钱包本地哈希 {microDigit} 次 →
+                    {t.walletHashProgress(microDigit)}
                   </span>
-                  <span className="micro-lbl-recover">
-                    链上 CKB-VM 补跑 {microRecover} 次 →
-                  </span>
+                  <span className="micro-lbl-recover">{t.vmRecoverProgress(microRecover)}</span>
                 </div>
 
                 <div className="micro-track-wrap">
@@ -231,35 +231,33 @@ export function ChainInspector({
                   >
                     <span className="micro-sig-pin" />
                     <span className="micro-sig-tag mono num-tabular">
-                      sig[{tab === "v1" ? activeV1Idx : activeV2Idx}] · 第 {microDigit} 步
+                      {t.sigTag(tab === "v1" ? activeV1Idx : activeV2Idx, microDigit)}
                     </span>
                   </div>
                 </div>
 
                 <div className="micro-direction-hint">
-                  <span>哈希单向前进 (→ 极快，← 无法倒推)</span>
+                  <span>{t.directionHint}</span>
                 </div>
               </div>
 
               <div className="micro-endpoint micro-endpoint-right">
                 <span className="micro-node-tag">
                   <ShieldCheck size={11} />
-                  <span>公钥终点</span>
+                  <span>{t.pkTarget}</span>
                 </span>
                 <strong className="mono num-tabular">
                   pk[{tab === "v1" ? activeV1Idx : activeV2Idx}]
                 </strong>
-                <span className="micro-endpoint-sub">第 {microMax} 步 · 汇总核对 lock.args</span>
+                <span className="micro-endpoint-sub">{t.pkTargetSub(microMax)}</span>
               </div>
             </div>
 
             <div className="micro-invariant">
               <ArrowRight size={14} className="micro-inv-icon" />
               <div>
-                <strong>为什么没法伪造？为什么只签一次？</strong>{" "}
-                {tab === "v2"
-                  ? "单向哈希只能从左往右算，拿到 sig 后黑客可以继续往前推，但绝对算不出更靠左的节点。v2 把 16 条链步数之和死死锁在 2,040：任何新消息若把某条链的签名步数改大，必有另一条链步数变小（需要倒推哈希），因此绝对伪造不出来；但如果同一把私钥对两笔不同交易签名，暴露出的两条更早节点会打破这一防线——所以必须用完即焚。"
-                  : `单向哈希只能往前算、不能倒推。RFC 8391 额外附带 3 条校验链记录剩余步数之和（当前为 ${v1.checksumValue}）：任何人把某个消息位往后推，校验和必然减小（需要倒推校验链上的哈希），因此无法伪造；同一把私钥同样绝不能签发第二笔交易。`}
+                <strong>{t.whyNoForgeTitle}</strong>{" "}
+                {tab === "v2" ? t.whyNoForgeV2 : t.whyNoForgeV1(v1.checksumValue)}
               </div>
             </div>
           </section>
@@ -267,19 +265,17 @@ export function ChainInspector({
           {/* Layer C: Interactive Chain Matrix */}
           <div className="chain-matrix-section">
             <div className="chain-matrix-head">
-              <span className="chain-matrix-prompt">
-                点击下方任意一条链，在上方放大镜中透视它的签名步数与补跑计算：
-              </span>
+              <span className="chain-matrix-prompt">{t.matrixPrompt}</span>
               <div className="legend-row">
                 <span className="legend-item">
-                  <span className="dot dot-sign" /> 钱包签名 (0 → d)
+                  <span className="dot dot-sign" /> {t.legendSign}
                 </span>
                 <span className="legend-item">
-                  <span className="dot dot-recover" /> 链上补跑 (d → {microMax})
+                  <span className="dot dot-recover" /> {t.legendRecover(microMax)}
                 </span>
                 {tab === "v1" && (
                   <span className="legend-item">
-                    <span className="dot dot-csum" /> Checksum 校验链
+                    <span className="dot dot-csum" /> {t.legendCsum}
                   </span>
                 )}
               </div>
@@ -297,7 +293,7 @@ export function ChainInspector({
                       aria-pressed={isActive}
                       onClick={() => setSelectedChain(idx)}
                       className={`chain-cell-c ${isActive ? "chain-cell-active" : ""}`}
-                      title={`链 #${idx}: 签名推进 ${digit} 步，链上补跑 ${255 - digit} 步`}
+                      title={t.chainTooltipV2(idx, digit, 255 - digit)}
                     >
                       <div className="chain-top-c">
                         <span className="chain-idx">#{idx}</span>
@@ -311,7 +307,7 @@ export function ChainInspector({
                       <div className="chain-bar">
                         <div className="chain-fill-sign" style={{ width: `${pct}%` }} />
                       </div>
-                      <div className="chain-sub num-tabular">补跑 +{255 - digit} 步</div>
+                      <div className="chain-sub num-tabular">{t.chainRecoverSub(255 - digit)}</div>
                     </button>
                   );
                 })}
@@ -327,7 +323,7 @@ export function ChainInspector({
                       aria-pressed={isActive}
                       onClick={() => setSelectedChain(idx)}
                       className={`chain-cell ${isActive ? "chain-cell-active" : ""}`}
-                      title={`消息链 #${idx}: 签名推进 ${digit} 步，链上补跑 ${15 - digit} 步`}
+                      title={t.chainTooltipV1Msg(idx, digit, 15 - digit)}
                     >
                       <div className="chain-top">
                         <span>#{idx}</span>
@@ -352,7 +348,7 @@ export function ChainInspector({
                       aria-pressed={isActive}
                       onClick={() => setSelectedChain(fullIdx)}
                       className={`chain-cell chain-cell-csum ${isActive ? "chain-cell-active" : ""}`}
-                      title={`Checksum 链 C${idx}: 签名推进 ${digit} 步，链上补跑 ${15 - digit} 步`}
+                      title={t.chainTooltipV1Csum(idx, digit, 15 - digit)}
                     >
                       <div className="chain-top">
                         <span>C{idx}</span>
@@ -378,7 +374,7 @@ export function ChainInspector({
         <>
           <div className="size-visual-box">
             <div className="size-row">
-              <span className="size-label">v1 RFC 8391 Witness</span>
+              <span className="size-label">{t.cmpV1Bar}</span>
               <div className="size-track">
                 <div className="size-bar-v1" style={{ width: "100%" }} />
               </div>
@@ -387,13 +383,13 @@ export function ChainInspector({
               </span>
             </div>
             <div className="size-row">
-              <span className="size-label">v2 WOTS+C Witness</span>
+              <span className="size-label">{t.cmpV2Bar}</span>
               <div className="size-track">
                 <div className="size-bar-v2" style={{ width: `${v2BarPct}%` }} />
               </div>
               <span className="size-val size-val-accent num-tabular">
-                {v2.witnessLockBytes.toLocaleString()} B (缩小{" "}
-                {(v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2)}×)
+                {v2.witnessLockBytes.toLocaleString()} B (
+                {t.cmpSmaller((v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2))})
               </span>
             </div>
           </div>
@@ -402,58 +398,62 @@ export function ChainInspector({
             <table className="compare-table">
               <thead>
                 <tr>
-                  <th>对比维度</th>
-                  <th>v1：RFC 8391 WOTS+</th>
-                  <th>v2：One-Off WOTS+C (推荐)</th>
-                  <th>优化收益</th>
+                  <th>{t.cmpColMetric}</th>
+                  <th>{t.cmpColV1}</th>
+                  <th>{t.cmpColV2}</th>
+                  <th>{t.cmpColGain}</th>
                 </tr>
               </thead>
               <tbody className="num-tabular">
                 <tr>
-                  <td>Witness 锁定载荷大小</td>
-                  <td>{v1.witnessLockBytes.toLocaleString()} B</td>
-                  <td>{v2.witnessLockBytes.toLocaleString()} B</td>
+                  <td>{t.cmpRowSize}</td>
+                  <td>{t.cmpRowSizeV1(v1.witnessLockBytes.toLocaleString())}</td>
+                  <td>{t.cmpRowSizeV2(v2.witnessLockBytes.toLocaleString())}</td>
                   <td className="delta-good">
-                    缩小 {(v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2)}×
+                    {t.cmpSmaller((v1.witnessLockBytes / v2.witnessLockBytes).toFixed(2))}
                   </td>
                 </tr>
                 <tr>
-                  <td>哈希链总数</td>
-                  <td>67 条（64 + 3 Checksum）</td>
-                  <td>16 条（无 Checksum 链）</td>
-                  <td className="delta-good">减少 51 条链</td>
+                  <td>{t.cmpRowChains}</td>
+                  <td>{t.cmpRowChainsV1}</td>
+                  <td>{t.cmpRowChainsV2}</td>
+                  <td className="delta-good">{t.cmpRowChainsGain}</td>
                 </tr>
                 <tr>
-                  <td>防向前推进篡改</td>
-                  <td>3 条 Checksum 链（w = 16）</td>
-                  <td>4B Grinding ctr = {v2.ctr}（SWN = 2040）</td>
-                  <td className="delta-good">零 Checksum 字节</td>
+                  <td>{t.cmpRowGuard}</td>
+                  <td>{t.cmpRowGuardV1}</td>
+                  <td>{t.cmpRowGuardV2(v2.ctr)}</td>
+                  <td className="delta-good">{t.cmpRowGuardGain}</td>
                 </tr>
                 <tr>
-                  <td>单步哈希与根压缩</td>
-                  <td>Robust 3 SHA-256 / 步 + L-tree</td>
-                  <td>Simple 预热 1 SHA-256 / 步 + 扁平压缩</td>
-                  <td className="delta-good">消去 Bitmask 与 L-tree</td>
+                  <td>{t.cmpRowHash}</td>
+                  <td>{t.cmpRowHashV1}</td>
+                  <td>{t.cmpRowHashV2}</td>
+                  <td className="delta-good">{t.cmpRowHashGain}</td>
                 </tr>
                 <tr>
-                  <td>本次摘要预估 SHA-256</td>
-                  <td>{v1.estSha256Calls.toLocaleString()} 次</td>
-                  <td>{v2.estSha256Calls.toLocaleString()} 次</td>
+                  <td>{t.cmpRowSha}</td>
+                  <td>{t.cmpRowShaCount(v1.estSha256Calls.toLocaleString())}</td>
+                  <td>{t.cmpRowShaCount(v2.estSha256Calls.toLocaleString())}</td>
                   <td
                     className={
                       v2.estSha256Calls <= v1.estSha256Calls ? "delta-good" : "delta-neutral"
                     }
                   >
                     {v2.estSha256Calls <= v1.estSha256Calls
-                      ? `减少 ${(((v1.estSha256Calls - v2.estSha256Calls) / v1.estSha256Calls) * 100).toFixed(1)}%`
-                      : `+${v2.estSha256Calls - v1.estSha256Calls} 次 (单步更轻，cycles 仍低)`}
+                      ? t.cmpRowShaLess(
+                          (((v1.estSha256Calls - v2.estSha256Calls) / v1.estSha256Calls) * 100).toFixed(
+                            1,
+                          ),
+                        )
+                      : t.cmpRowShaMore((v2.estSha256Calls - v1.estSha256Calls).toLocaleString())}
                   </td>
                 </tr>
                 <tr>
-                  <td>实测 CKB-VM Cycles（单输入）</td>
+                  <td>{t.cmpRowCycles}</td>
                   <td>14.6M ~ 18.9M</td>
                   <td>9.79M ~ 10.4M</td>
-                  <td className="delta-good">节省约 33% ~ 45% Cycles</td>
+                  <td className="delta-good">{t.cmpRowCyclesGain}</td>
                 </tr>
               </tbody>
             </table>

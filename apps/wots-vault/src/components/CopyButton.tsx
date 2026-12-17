@@ -4,13 +4,15 @@ import { Check, Copy } from "lucide-react";
 interface CopyButtonProps {
   value: string;
   label?: string;
+  copiedLabel?: string;
   onCopied?: () => void;
   compact?: boolean;
 }
 
 export function CopyButton({
   value,
-  label = "复制",
+  label = "Copy",
+  copiedLabel = "Copied",
   onCopied,
   compact = false,
 }: CopyButtonProps) {
@@ -33,10 +35,10 @@ export function CopyButton({
       type="button"
       className={`copy-btn ${copied ? "copy-btn-done" : ""} ${compact ? "copy-btn-compact" : ""}`}
       onClick={handleCopy}
-      title={copied ? "已复制" : label}
+      title={copied ? copiedLabel : label}
     >
       {copied ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
-      <span>{copied ? "已复制" : label}</span>
+      <span>{copied ? copiedLabel : label}</span>
     </button>
   );
 }
