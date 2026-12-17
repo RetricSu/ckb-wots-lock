@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  contracts-and-core:
+    name: Contracts & Core (RISC-V + Workspace)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM / Clang toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64imac-unknown-none-elf
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build contracts, test workspace, and run Clippy
+        run: |
+          make build
+          make test
+          cargo clippy --workspace --all-targets -- -D warnings
+
+  desktop-app-check:
+    name: Desktop App Check (wots-vault)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js (cached pnpm)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/wots-vault/pnpm-lock.yaml
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Tauri Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/wots-vault/src-tauri -> target"
+
+      - name: Install frontend deps & build bundle
+        run: |
+          pnpm --dir apps/wots-vault install --frozen-lockfile
+          pnpm --dir apps/wots-vault build
+
+      - name: Run Tauri Rust tests & Clippy
+        run: |
+          cargo test --manifest-path apps/wots-vault/src-tauri/Cargo.toml
+          cargo clippy --manifest-path apps/wots-vault/src-tauri/Cargo.toml --all-targets -- -D warnings

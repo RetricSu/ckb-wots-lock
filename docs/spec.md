@@ -354,8 +354,8 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
      - 单输入 `All`（292 B）：`0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8`（`9,793,226 cycles`）；
      - 多输入同 Script Group（292 B）：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）；
      - Partial Sighash Bump Fee（293 B）：单次签名后广播 `txA`（`0x36e39815...`，`2,000` shannons，`11,444,597 cycles`），未重签 WOTS+C 直接替换 Sponsor 广播 `txB`（`0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`，`500,000` shannons，`11,452,227 cycles`），成功 RBF 覆盖 `txA` 并上链确认。
-5. **桌面应用打磨（M7，已完成） & CCC Remote Signing（M8）**：
-   - M7 已在 `apps/wots-vault` 落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1 `wots-plus-lock`）、基于冻结 Witness 持久化的一键 Partial Sighash Bump Fee 与 Dual Chain Inspector；接下来在 M8 接入 CCC Remote Signing 与 3 条单签安全护栏。
+5. **桌面应用打磨（M7，已完成） & CI/Release 打包（已完成）；CCC Remote Signing（M8，延后）**：
+   - M7 已在 `apps/wots-vault` 落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1 `wots-plus-lock`）、基于冻结 Witness 持久化的一键 Partial Sighash Bump Fee 与三层原理透视；并已配齐 `deployment/scripts.json` 编译期内嵌 fallback 与 GitHub Actions 跨平台桌面端 Release 打包（x86_64 Linux & macOS ARM64）。**M8（CCC Remote Signing）暂缓延后**。
 6. **远期探索 — 向 XMSS 演进（v3）**：
    - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`；并探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`。
 

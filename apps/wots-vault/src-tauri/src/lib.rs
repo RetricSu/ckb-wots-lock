@@ -97,12 +97,11 @@ fn parse_deployment_entry(
     })
 }
 
-fn read_all_deployments() -> Result<Vec<DeploymentConfig>, String> {
-    let path = find_deployment_scripts_json()?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+const EMBEDDED_SCRIPTS_JSON: &str = include_str!("../../../../deployment/scripts.json");
+
+fn parse_deployments_from_str(raw: &str) -> Result<Vec<DeploymentConfig>, String> {
     let json: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("invalid scripts.json: {e}"))?;
+        serde_json::from_str(raw).map_err(|e| format!("invalid scripts.json: {e}"))?;
 
     let mut out = Vec::new();
     for network in ["testnet", "devnet"] {
@@ -116,6 +115,15 @@ fn read_all_deployments() -> Result<Vec<DeploymentConfig>, String> {
         return Err("no deployed scripts found in deployment/scripts.json".into());
     }
     Ok(out)
+}
+
+fn read_all_deployments() -> Result<Vec<DeploymentConfig>, String> {
+    if let Ok(path) = find_deployment_scripts_json() {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        return parse_deployments_from_str(&raw);
+    }
+    parse_deployments_from_str(EMBEDDED_SCRIPTS_JSON)
 }
 
 fn parse_variant_opt(variant: Option<String>) -> Result<VaultVariant, String> {
@@ -301,4 +309,21 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_scripts_json_parses_testnet_wots_c() {
+        let configs =
+            parse_deployments_from_str(EMBEDDED_SCRIPTS_JSON).expect("embedded scripts.json valid");
+        let testnet = configs
+            .iter()
+            .find(|c| c.network == "testnet" && c.variant == "wots-c")
+            .expect("testnet wots-c entry must exist");
+        assert_eq!(testnet.hash_type, "type");
+        assert!(testnet.code_hash.starts_with("0x"));
+    }
 }
