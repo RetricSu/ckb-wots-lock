@@ -1599,7 +1599,7 @@ export function App() {
               <div>
                 <h1 className="ok-page-title">抗量子哈希链原理透视</h1>
                 <p className="muted">
-                  查看每条链的私钥签名步数与 CKB-VM 恢复步数，并同摘要对比 v2 WOTS+C 与 v1 RFC 8391。
+                  点选下方任意一条链，直观查看私钥签名步数与 CKB-VM 链上恢复验签过程。
                 </p>
               </div>
               <div className="ok-chip-row">
@@ -1631,6 +1631,7 @@ export function App() {
                   selectedVault?.burnRecord?.sighashMode ?? prepared?.sighashMode ?? sighashMode
                 }
                 actualCycles={selectedVault?.burnRecord?.cycles}
+                lockArgsHex={selectedVault?.lockArgsHex}
               />
             ) : (
               <div className="ok-empty-line">正在计算双版本哈希链映射...</div>
