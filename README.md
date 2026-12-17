@@ -109,7 +109,7 @@ CI=true pnpm --dir apps/wots-vault tauri build \
   --bundles app,dmg
 ```
 
-仓库已配置带缓存的 GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）与跨平台桌面端 Release 构建流（[`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml)，初期覆盖 `ubuntu-22.04` `x86_64-unknown-linux-gnu` 与 `macos-14` `aarch64-apple-darwin`）：
+仓库已配置带缓存的 GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）与跨平台桌面端 Release 构建流（[`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml)，初期覆盖 `ubuntu-22.04` `x86_64-unknown-linux-gnu` 与 `macos-latest` `aarch64-apple-darwin`）：
 
 ```bash
 # 打 tag 自动触发跨平台桌面端 Release 并上传 .dmg / .deb / .AppImage
