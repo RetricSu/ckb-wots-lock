@@ -21,7 +21,7 @@ Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ 
 
 ## Download & Install Desktop App
 
-Prebuilt desktop bundles for **x86_64 Linux** (`.deb`, `.AppImage`) and **macOS Apple Silicon** (`aarch64` `.dmg`) are published on [**GitHub Releases (`v0.1.0`)**](https://github.com/RetricSu/ckb-wots-lock/releases/tag/v0.1.0).
+Prebuilt desktop bundles for **x86_64 Linux** (`.deb`, `.AppImage`) and **macOS Apple Silicon** (`aarch64` `.dmg`) are published on [**GitHub Releases**](https://github.com/RetricSu/ckb-wots-lock/releases/latest).
 
 > **macOS First-Launch Note (Gatekeeper)**
 > Open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization. When launching a `.dmg`-installed app downloaded in a browser, macOS Gatekeeper may warn: *`"WOTS One-Off Vault" is damaged and can't be opened. You should move it to the Trash.`*

@@ -1,6 +1,6 @@
 [package]
 name = "wots-vault"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 default-run = "wots-vault"
 description = "Tauri v2 desktop One-Off Vault wallet for ckb-wots-lock"
