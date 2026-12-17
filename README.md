@@ -4,7 +4,7 @@
 
 **WOOV** (*WOTS One-Off Vault*) — Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** and pruned **One-Off `WOTS+C` (292 B)**, paired with a security-hardened Tauri v2 desktop vault.
 
-> **Status**: **M1–M7 + CI & Cross-Platform Desktop Releases complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. **WOOV** ([`apps/wots-vault`](apps/wots-vault)) ships standalone installers with embedded `deployment/scripts.json` fallback, **Argon2id + AES-256-GCM per-vault encrypted keystore with true cryptographic burn**, **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**. **M8 (CCC Remote Signing)** is deferred to a future iteration.
+> **Status**: **M1–M7 + CI & Cross-Platform Desktop Releases (`v0.2.2`) complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. **WOOV** ([`apps/wots-vault`](apps/wots-vault)) ships standalone installers with embedded `deployment/scripts.json` fallback, **Argon2id + AES-256-GCM per-vault encrypted keystore with true cryptographic burn**, **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**. **M8 — WOOV Mobile Guard** (phone single-active arbiter & encrypted shadow backup via one-way QR + 6-digit ACK, see [`docs/mobile-guard.md`](docs/mobile-guard.md)) is now the top-priority next milestone, superseding CCC Remote Signing (deprioritized / likely dropped).
 
 ## Desktop Wallet Preview (WOOV — WOTS One-Off Vault)
 
@@ -63,7 +63,8 @@ ckb-wots-lock/
 ├── tests/                    # ckb-testtool Layer 2/3 integration suite & cycles benchmarks
 ├── docs/
 │   ├── spec.md               # Cryptographic parameters, CKB wire format, security model & roadmap
-│   └── testing.md            # Four-layer testing & differential cross-verification plan
+│   ├── testing.md            # Four-layer testing & differential cross-verification plan
+│   └── mobile-guard.md       # WOOV Mobile Guard: phone single-active arbiter & encrypted shadow backup spec
 ├── Cargo.toml
 └── Makefile
 ```
@@ -148,11 +149,13 @@ git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0
 - [x] **M4 — Devnet Dogfooding & Desktop Wallet v1**: `offckb` Devnet deployment and Tauri v2 + CCC One-Off Vault (`Unused → Funded → Burned` lifecycle, Sweep, 67-chain inspector, real Devnet E2E at **15,981,962 cycles**).
 - [x] **M5 — Blockchain Pruning Upgrade (v2: `WOTS+C` + Partial Sighash)**: **One-Off `WOTS+C` (292 B)** verified against `XuJiandong/shrincs-rs` (100 differential cases), pure lock-level **Partial Sighash** fee bumping (zero CKB L1 changes), and four-tier cycles comparison.
 - [x] **M6 — Pudge Testnet Deployment & Live Regression**: Deployed v2 `wots-c-lock` (Type ID, `47.37 KiB`) to **CKB Pudge Testnet** and verified single-input (`9,793,226 cycles`), multi-input (`9,802,454 cycles`), and keyless Partial Sighash RBF replacement (`txB = 0x8ba362b1...`, `11,452,227 cycles`).
-- [x] **M7 — Desktop App Refining, i18n & Security Hardening**: Dark/Light UI, Testnet/Devnet & v2/v1 switching, persisted keyless Partial Sighash **Bump Fee**, 3-layer hash-chain walkthrough, **EN (default) / 中文** i18n, and removal of bundled shared hot wallet.
+- [x] **M7 — Desktop App Refining, i18n & Security Hardening (`v0.2.2`)**: Rebranded to **WOOV**, Dark/Light UI, Testnet/Devnet & v2/v1 switching, persisted keyless Partial Sighash **Bump Fee**, 3-layer hash-chain walkthrough, **EN (default) / 中文** i18n, removal of bundled shared hot wallet, and **Argon2id + AES-256-GCM** per-vault keystore with true cryptographic burn (`zeroize` + `.woov` encrypted backup).
 - [x] **CI & Cross-Platform Desktop Releases**: Cached GitHub Actions CI (`Swatinem/rust-cache@v2` + `pnpm`) and `x86_64 Linux` (`.deb`/`.AppImage`) + `macOS ARM64` (`.dmg`/`.app`) release pipeline with embedded `scripts.json` fallback and 1024px icons.
-- [ ] **M8 — CCC Remote Signing Integration (Deferred)**: Future iteration adding `SignerCkbWots*` over `@ckb-ccc/core` `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` with three mandatory one-time signing guardrails (`sign_message` disabled, single-signature fuse, single-vault pairing).
+- [ ] **M8 — WOOV Mobile Guard (Next Priority)**: Phone acts as a zero-passphrase **single-active arbiter + automatic encrypted shadow backup** while desktop WOOV holds the primary keystore. Uses **one-way static QR (PC → Phone) + 6-digit HMAC confirmation codes (Phone → PC)** for `PAIR`, per-vault `BACKUP` before address unlock (no batch pre-minting), `APPROVE` anti-double-sign gating, and AirDrop/file-share `.woov` `HANDOVER` on device replacement — resilient against VPN/corporate Wi-Fi isolation, mid-sign crash deadlocks, and browser storage eviction ([`docs/mobile-guard.md`](docs/mobile-guard.md)).
+- [ ] ~~**CCC Remote Signing (Deprioritized / Likely Dropped)**~~: Superseded in priority by **WOOV Mobile Guard**; exposing an external dApp remote-signing surface conflicts with the strict one-off cold vault model and is likely not going to be built.
 
 ## Documentation
 
 - Technical Specification: [`docs/spec.md`](docs/spec.md)
 - Four-Layer Testing & Verification Plan: [`docs/testing.md`](docs/testing.md)
+- Mobile Guard Architecture & Protocol: [`docs/mobile-guard.md`](docs/mobile-guard.md)

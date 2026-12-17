@@ -339,7 +339,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 4. **`L-tree` 开销**：标准 XMSS 的 `L-tree` 需要 66 次 `RAND_HASH`（264 次 SHA-256）；`shrincs-lock` 直接单次哈希压缩全部叶节点。
 5. **定位不同**：`shrincs-lock` 面向生产钱包极致省空间、省 cycles；而 **`ckb-wots-lock` 刻意以最干净的 RFC 8391 为起点**，用零依赖的 Safe Rust 讲透 WOTS+ 原语、Checksum、Tweakable Hash 与防双签机制，作为理解 `SPHINCS+` 与 `SHRINCS` 的桥梁，同时服务极简 One-Off 场景。
 
-### 5.3 演进路线（v1 → Devnet 狗粮 → v2 → Testnet → App 精修 → Remote Signing）
+### 5.3 演进路线（v1 → Devnet 狗粮 → v2 → Testnet → App 精修 → Mobile Guard）
 
 1. **v1 — 标准教学基线（M2 ~ M3，已完成）**：
    - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与官方 `xmss-reference` KAT / 双签伪造演示测试，实测 ELF `65.77 KiB`、CKB-VM `15.2M ~ 18.7M cycles`。
@@ -354,28 +354,31 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
      - 单输入 `All`（292 B）：`0xcfd33ba63017490e24e0690a14e76bf6b5c532650a8b4a8f55ebef32e16e34b8`（`9,793,226 cycles`）；
      - 多输入同 Script Group（292 B）：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）；
      - Partial Sighash Bump Fee（293 B）：单次签名后广播 `txA`（`0x36e39815...`，`2,000` shannons，`11,444,597 cycles`），未重签 WOTS+C 直接替换 Sponsor 广播 `txB`（`0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`，`500,000` shannons，`11,452,227 cycles`），成功 RBF 覆盖 `txA` 并上链确认。
-5. **桌面应用打磨（M7，已完成） & CI/Release 打包（已完成）；CCC Remote Signing（M8，延后）**：
-   - M7 已在 `apps/wots-vault` 落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1 `wots-plus-lock`）、基于冻结 Witness 持久化的一键 Partial Sighash Bump Fee 与三层原理透视；并已配齐 `deployment/scripts.json` 编译期内嵌 fallback 与 GitHub Actions 跨平台桌面端 Release 打包（x86_64 Linux & macOS ARM64）。**M8（CCC Remote Signing）暂缓延后**。
-6. **远期探索 — 向 XMSS 演进（v3）**：
+5. **桌面应用精修、安全加固与 Release 打包（M7 + `v0.2.2`，已完成）**：
+   - 在 `apps/wots-vault`（品牌正式定名为 **WOOV — WOTS One-Off Vault**）落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1）、冻结 Witness 持久化的一键 Partial Sighash Bump Fee、三层原理透视、EN（默认）/ 中文多语言切换、移除内置测试热钱包；并升级为 **Per-Vault `OsRng` 独立密钥 + `Argon2id + AES-256-GCM` 本地密钥库（`~/.woov/keystore.enc` `0600`）+ 签发物理擦除（`zeroize` + `RLIMIT_CORE=0`）+ `.woov` 加密导出/导入与密码修改**，完成 GitHub Actions 跨平台 Release 打包（`x86_64` Linux & `macOS ARM64`）。
+6. **高优先级下一阶段 — WOOV Mobile Guard（M8，设计定稿，待实现）**：
+   - 相比让一次性金库暴露给外部 dApp，解决 **“新建库防忘备份 + 防多台电脑误多开双签”** 优先级远高于远程签名。
+   - 采用 **「电脑持有加密主库 + 手机担任零私钥单活裁判与加密影子备份」** 架构，通过 **单向静态 QR + 6 位 HMAC 确认码** 完成配对（`PAIR`）、建库即自动增量备份（`BACKUP`）、签发单活审批（`APPROVE`）与换机交接（`HANDOVER`），不做批量预备份；完整协议与五大边缘漏洞防御见 [`docs/mobile-guard.md`](mobile-guard.md)。
+   - **关于 CCC Remote Signing（已降级 / 可能取消）**：原设想的 `@ckb-ccc/core` 远程签名扩展已被 Mobile Guard 取代优先级；由于 WOOV 定位于极简低频的抗量子一次性冷储蓄金库，对外暴露 dApp 远程签名交互会显著扩大风险面，后续大概率不再推进该方向。
+7. **远期探索 — 向 XMSS 演进（v3）**：
    - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`；并探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`。
 
-### 5.4 桌面钱包与 CCC 生态集成规划（M4 / M7 / M8：`WOTS+ One-Off Vault`）
+### 5.4 桌面钱包与协同安全规划（M4 / M7 / M8：`WOOV — WOTS One-Off Vault`）
 
 配套构建**真正可用、克制纯粹的桌面端抗量子一次性保险库钱包**（面向一次性冷存储与长期保管，而非日常高频钱包；不在钱包产品中包含攻击演示，双签伪造验证仅保留在 `wots-plus` Rust 单元测试中）：
 
 - **技术栈**：**Tauri v2**（Rust 后端直接复用本仓库 `crates/wots-plus`，零重复密码学实现）+ React/Vite + **CCC（`@ckb-ccc/core`）**。
 - **钱包 v1（M4，已完成）**：严格不可逆生命周期状态机（`Unused → Funded → Burned`）、Devnet 注资与 Sweep 扫空、67 条哈希链原理透视面板（Inspect View）。
-- **钱包 v2 精修（M7，已完成）**：
-  1. **Pudge Testnet / Devnet 与 v2/v1 切换**：自动读取 `deployment/scripts.json` 中的 `testnet` 与 `devnet` 部署记录，支持 Sponsor 余额/地址管理与 Pudge Explorer 直链；
+- **钱包 v2 精修与密钥库加固（M7 + `v0.2.2`，已完成）**：
+  1. **Pudge Testnet / Devnet 与 v2/v1 切换**：自动读取 `deployment/scripts.json`（及编译期内嵌 fallback）中的 `testnet` 与 `devnet` 部署记录，支持自填 Sponsor（BYO Fee Payer）管理与 Pudge Explorer 直链；
   2. **一等公民 Partial Sighash 提费（Bump Fee）**：`WalletState` 在首次签名时持久化冻结的 `witnessLockHex`（293 B / 2,177 B）与 `partialInputs`，支持在 `BURNED` 回执面板中直接更换外部 Sponsor 手续费多次提费重发，**WOTS 密钥全程零二次接触**；
-  3. **v1 / v2 Dual Inspector 对比**：新增 `DualChainInspection` 与 16 链字节视图（`ctr` + `SWN=2040`）、67 链 RFC 8391 视图及同摘要对比表。
-- **CCC Remote Signing 集成（M8）**：
-  - 参考 [`ckb-devrel/ccc#667`](https://github.com/ckb-devrel/ccc/pull/667)（`@ckb-ccc/sphincs-lock`）的适配器模式，实现 `SignerCkbWotsPublicKey` / `SignerCkbWotsPrivateKey`。
-  - 通过 `@ckb-ccc/core` 的 **`SignerJsonRpcProviderSession`** 与 **`@ckb-ccc/libp2p`** 暴露单次远程签名能力，使任何接入 CCC 的 CKB dApp（如 `.cell`、UDT、Spore 应用）都能配对调用，并与 Partial Sighash 配合（dApp 端负责拼装与后续提费，Vault 端只签一次）。
-  - **Remote Signing 强制安全护栏（3 条硬约束）**：
-    1. **彻底禁用 `sign_message`**：仅开放 `sign_transaction`，防止外部 dApp 常见的“签名登录/鉴权”请求意外烧毁一次性私钥；
-    2. **单签熔断**：任一 Vault 完成一次 `sign_transaction` 后立即持久化标为 `Burned`，对后续任何 `sign_transaction`（哪怕 dApp 仅修改手续费）直接返回拒绝；
-    3. **单 Vault 配对语义**：明确针对单个 `Funded` Vault 开启一次性配对，签完自动断开并标为 `Burned`（配合 CCC `get_result` 120 秒结果缓存，防止短时网络抖动重复触发签名）。
+  3. **v1 / v2 Dual Inspector 对比**：新增 `DualChainInspection` 与 16 链字节视图（`ctr` + `SWN=2040`）、67 链 RFC 8391 视图及同摘要对比表；
+  4. **独立加密密钥库与物理销毁**：采用独立随机 `sk_seed`、Rust 后端 `Argon2id + AES-256-GCM` 持久化、签发即时零化擦除与加密 `.woov` 备份导入导出（前端 WebView 零私钥暴露）。
+- **Mobile Guard 协同防多开与自动影子备份（M8，高优先级下一阶段）**：
+  - 核心痛点：每库独立 `OsRng` 随机密钥虽支持物理真擦除，但带来“新建后忘手动备份丢币”与“多台电脑误共用同一 `.woov` 触发双签”两大风险。
+  - 核心方案：**电脑管主库、手机当裁判兼加密影子备份**——手机零密码零明文私钥，仅保存加密增量密文 + `activeDeviceId` / `revision` / `approvedVaults`。交互严格采用 **电脑出单张静态 QR → 手机一扫 → 电脑敲 6 位 HMAC 确认码**（不做批量预备份，穿透一切 VPN/公司内网隔离，也不依赖电脑摄像头），详见 [`docs/mobile-guard.md`](mobile-guard.md)。
+- **已降级 / 可能取消的探索：CCC Remote Signing**：
+  - 原先曾参考 [`ckb-devrel/ccc#667`](https://github.com/ckb-devrel/ccc/pull/667) 规划过基于 `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 的远程 dApp 签名（含禁用 `sign_message`、单签熔断、单 Vault 配对三条护栏）。经评估与 WOOV 的“一次一库、低频冷金库”产品定位存在冲突且优先级远低于 Mobile Guard，目前已降级并大概率取消。
 
 ---
 
