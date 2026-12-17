@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ccc } from "@ckb-ccc/core";
 import {
@@ -7,15 +7,17 @@ import {
   Check,
   Copy,
   Cpu,
+  Download,
   ExternalLink,
-  Eye,
-  EyeOff,
   Globe,
+  Lock,
   Moon,
   Plus,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Sun,
+  Upload,
   Wallet,
   X,
   Zap,
@@ -60,6 +62,7 @@ import type {
   BurnRecord,
   DeploymentConfig,
   DualChainInspection,
+  KeystoreStatus,
   SighashMode,
   SignVaultResult,
   TxOnChainStatus,
@@ -116,9 +119,31 @@ export function App() {
 
   const [client, setClient] = useState<ccc.ClientPublicTestnet | null>(null);
   const [tipBlock, setTipBlock] = useState<string>("-");
+  const [keystoreStatus, setKeystoreStatus] = useState<KeystoreStatus | null>(() =>
+    previewMode
+      ? {
+          initialized: true,
+          unlocked: true,
+          keystorePath: "~/.woov/keystore.enc",
+        }
+      : null,
+  );
   const [wallet, setWallet] = useState<WalletSnapshot | null>(null);
   const [vaultViews, setVaultViews] = useState<VaultView[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
+
+  // Auth / Keystore Lock & Backup state
+  const [authTab, setAuthTab] = useState<"main" | "import">("main");
+  const [authPassphrase, setAuthPassphrase] = useState<string>("");
+  const [authConfirmPass, setAuthConfirmPass] = useState<string>("");
+  const [authBackupJson, setAuthBackupJson] = useState<string>("");
+
+  const [currPassInput, setCurrPassInput] = useState<string>("");
+  const [newPassInput, setNewPassInput] = useState<string>("");
+  const [confirmNewPassInput, setConfirmNewPassInput] = useState<string>("");
+  const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
+  const [importBackupJson, setImportBackupJson] = useState<string>("");
+  const [importBackupPass, setImportBackupPass] = useState<string>("");
 
   // Dev-only browser preview store (inactive inside real Tauri desktop runtime)
   const [previewStore, setPreviewStore] = useState<Record<VaultVariant, PreviewVaultState[]>>(
@@ -141,8 +166,6 @@ export function App() {
   const [prepared, setPrepared] = useState<PreparedSweepTx | null>(null);
   const [dualInspection, setDualInspection] = useState<DualChainInspection | null>(null);
   const [burnedTxStatus, setBurnedTxStatus] = useState<TxOnChainStatus>("unknown");
-  const [revealSeed, setRevealSeed] = useState<boolean>(false);
-  const [seedInput, setSeedInput] = useState<string>("");
   const [copiedHeroAddr, setCopiedHeroAddr] = useState<boolean>(false);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -169,16 +192,17 @@ export function App() {
   }, [locale]);
 
   useEffect(() => {
-    if (activeSheet === "none") return;
+    if (activeSheet === "none" && !importModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setActiveSheet("none");
         setSendStep("form");
+        setImportModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeSheet]);
+  }, [activeSheet, importModalOpen]);
 
   const activeDeployment = useMemo(() => {
     const exact = deployments.find(
@@ -254,8 +278,12 @@ export function App() {
 
     void (async () => {
       try {
-        const list = await invoke<DeploymentConfig[]>("get_deployments");
+        const [list, ks] = await Promise.all([
+          invoke<DeploymentConfig[]>("get_deployments"),
+          invoke<KeystoreStatus>("get_keystore_status"),
+        ]);
         setDeployments(list);
+        setKeystoreStatus(ks);
         if (list.length > 0) {
           setSelectedNetwork(list[0].network);
           setSelectedVariant((list[0].variant ?? "wots-c") as VaultVariant);
@@ -283,7 +311,7 @@ export function App() {
   }, [previewMode, activeDeployment, selectedVariant, selectedNetwork, previewStore]);
 
   useEffect(() => {
-    if (previewMode || !activeDeployment) return;
+    if (previewMode || !activeDeployment || !keystoreStatus?.unlocked) return;
     let cancelled = false;
 
     void (async () => {
@@ -315,7 +343,15 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [previewMode, activeDeployment, selectedVariant, feePayerPrivKey, syncChain, t]);
+  }, [
+    previewMode,
+    activeDeployment,
+    selectedVariant,
+    keystoreStatus?.unlocked,
+    feePayerPrivKey,
+    syncChain,
+    t,
+  ]);
 
   const selectedVault = useMemo(
     () => vaultViews.find((v) => v.index === selectedIndex) ?? vaultViews[0] ?? null,
@@ -336,6 +372,7 @@ export function App() {
           setDualInspection(buildPreviewDualInspection(sampleDigest, sighashMode === "partial", 1389));
         } else {
           void invoke<DualChainInspection>("inspect_dual_chains", {
+            variant: selectedVariant,
             index: selectedVault.index,
             messageDigestHex: sampleDigest,
             partial: sighashMode === "partial",
@@ -367,6 +404,7 @@ export function App() {
     }
 
     void invoke<DualChainInspection>("inspect_dual_chains", {
+      variant: selectedVariant,
       index: selectedVault.index,
       messageDigestHex: burn.messageDigestHex,
       partial: burn.sighashMode === "partial",
@@ -471,6 +509,7 @@ export function App() {
           ),
           pkRootHex: "0xa7e5c0139b4f218c6e0d33a18f2b9c71",
           pubSeedHex: "0x3c91a47d2f0e8815b4c2619e08d37f12",
+          hasSecretKey: true,
           burnRecord: null,
         },
         address: `ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287qpreview${nextIdx}k3j3s7ke3xuypyyss29zymv0`,
@@ -564,6 +603,7 @@ export function App() {
         sighashMode,
       );
       const dual = await invoke<DualChainInspection>("inspect_dual_chains", {
+        variant: selectedVariant,
         index: selectedVault.index,
         messageDigestHex: prep.messageDigestHex,
         partial: sighashMode === "partial",
@@ -616,7 +656,7 @@ export function App() {
           item.info.index === selectedVault.index
             ? {
                 ...item,
-                info: { ...item.info, burnRecord },
+                info: { ...item.info, hasSecretKey: false, burnRecord },
                 chainStatus: {
                   lifecycle: "BURNED",
                   balanceShannons: 0n,
@@ -860,19 +900,22 @@ export function App() {
     }
   };
 
-  const handleImportSeed = async () => {
-    if (previewMode || !activeDeployment || !client) return;
+  const handleCreateKeystore = async () => {
+    if (authPassphrase.length < 8) {
+      setNotice({ kind: "err", text: t.auth.passphraseTooShort });
+      return;
+    }
+    if (authPassphrase !== authConfirmPass) {
+      setNotice({ kind: "err", text: t.auth.passphraseMismatch });
+      return;
+    }
     try {
-      setBusyAction(t.messages.importingSeed);
-      const snap = await invoke<WalletSnapshot>("import_master_seed", {
-        seedHex: seedInput,
-        variant: selectedVariant,
-      });
-      setWallet(snap);
-      setSelectedIndex(0);
-      setSeedInput("");
-      await syncChain(snap, activeDeployment, client, feePayerPrivKey);
-      setNotice({ kind: "ok", text: t.messages.importSeedOk });
+      setBusyAction(t.auth.creatingBusy);
+      const st = await invoke<KeystoreStatus>("create_keystore", { passphrase: authPassphrase });
+      setKeystoreStatus(st);
+      setAuthPassphrase("");
+      setAuthConfirmPass("");
+      setNotice({ kind: "ok", text: t.auth.createdOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -880,17 +923,142 @@ export function App() {
     }
   };
 
-  const handleResetWallet = async () => {
-    if (previewMode || !activeDeployment || !client) return;
+  const handleUnlockKeystore = async () => {
+    if (!authPassphrase) return;
     try {
-      setBusyAction(t.messages.resettingSeed);
-      const snap = await invoke<WalletSnapshot>("reset_new_wallet", {
-        variant: selectedVariant,
+      setBusyAction(t.auth.unlockingBusy);
+      const st = await invoke<KeystoreStatus>("unlock_keystore", { passphrase: authPassphrase });
+      setKeystoreStatus(st);
+      setAuthPassphrase("");
+      setNotice({ kind: "ok", text: t.auth.unlockedOk });
+    } catch (err) {
+      setNotice({ kind: "err", text: String(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLockKeystore = async () => {
+    if (previewMode) return;
+    try {
+      const st = await invoke<KeystoreStatus>("lock_keystore");
+      setKeystoreStatus(st);
+      setWallet(null);
+      setVaultViews([]);
+      setPrepared(null);
+      setDualInspection(null);
+      setActiveSheet("none");
+      setImportModalOpen(false);
+      setNotice({ kind: "ok", text: t.auth.lockedOk });
+    } catch (err) {
+      setNotice({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleExportBackup = async () => {
+    const filename = `woov-backup-${new Date().toISOString().slice(0, 10)}.woov`;
+    const payload = previewMode
+      ? JSON.stringify(
+          {
+            format: "woov-keystore",
+            version: 1,
+            kdf: { algorithm: "argon2id", mCost: 65536, tCost: 3, pCost: 1, saltB64: "preview" },
+            cipher: "aes-256-gcm",
+            nonceB64: "preview",
+            ciphertextB64: "PREVIEW_ENCRYPTED_KEYSTORE_BLOB",
+          },
+          null,
+          2,
+        )
+      : await invoke<string>("export_encrypted_backup").catch((err) => {
+          setNotice({ kind: "err", text: String(err) });
+          return null;
+        });
+    if (!payload) return;
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setNotice({ kind: "ok", text: t.messages.backupExportedOk(filename) });
+  };
+
+  const handleBackupFileSelected = (
+    e: ChangeEvent<HTMLInputElement>,
+    target: "auth" | "modal",
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    void file.text().then((text) => {
+      if (target === "auth") setAuthBackupJson(text);
+      else setImportBackupJson(text);
+    });
+    e.target.value = "";
+  };
+
+  const handleImportBackup = async (rawJson: string, pass: string, fromModal: boolean) => {
+    if (!rawJson.trim()) {
+      setNotice({ kind: "err", text: t.auth.missingBackupErr });
+      return;
+    }
+    if (!pass) {
+      setNotice({ kind: "err", text: t.auth.passphraseTooShort });
+      return;
+    }
+    if (previewMode) return;
+    try {
+      setBusyAction(t.auth.importingBusy);
+      const st = await invoke<KeystoreStatus>("import_encrypted_backup", {
+        backupJson: rawJson,
+        passphrase: pass,
       });
-      setWallet(snap);
-      setSelectedIndex(0);
-      await syncChain(snap, activeDeployment, client, feePayerPrivKey);
-      setNotice({ kind: "ok", text: t.messages.resetSeedOk });
+      setKeystoreStatus(st);
+      setAuthBackupJson("");
+      setAuthPassphrase("");
+      setImportBackupJson("");
+      setImportBackupPass("");
+      setAuthTab("main");
+      if (fromModal) {
+        setImportModalOpen(false);
+        if (activeDeployment && client) {
+          const snap = await invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant });
+          setWallet(snap);
+          setSelectedIndex(0);
+          await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+        }
+      }
+      setNotice({ kind: "ok", text: t.auth.importedOk });
+    } catch (err) {
+      setNotice({ kind: "err", text: String(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleChangePassphrase = async () => {
+    if (previewMode) return;
+    if (newPassInput.length < 8) {
+      setNotice({ kind: "err", text: t.auth.passphraseTooShort });
+      return;
+    }
+    if (newPassInput !== confirmNewPassInput) {
+      setNotice({ kind: "err", text: t.auth.passphraseMismatch });
+      return;
+    }
+    try {
+      setBusyAction(t.messages.changingPassBusy);
+      await invoke("change_passphrase", {
+        currentPassphrase: currPassInput,
+        newPassphrase: newPassInput,
+      });
+      setCurrPassInput("");
+      setNewPassInput("");
+      setConfirmNewPassInput("");
+      setNotice({ kind: "ok", text: t.messages.passChangedOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -907,6 +1075,7 @@ export function App() {
       return;
     }
     void invoke<DualChainInspection>("inspect_dual_chains", {
+      variant: selectedVariant,
       index,
       messageDigestHex: targetDigest,
       partial,
@@ -977,6 +1146,228 @@ export function App() {
   const missingFeePayerForSend = !previewMode && sighashMode === "partial" && !hasValidFeePayer;
   const missingFeePayerForSpeedup = !previewMode && !hasValidFeePayer;
 
+  // ==================== Passphrase Lock / First-Run Onboarding Gate ====================
+  if (!previewMode && (!keystoreStatus || !keystoreStatus.unlocked)) {
+    const initialized = Boolean(keystoreStatus?.initialized);
+    return (
+      <div className="woov-auth-wrap">
+        <div className="woov-auth-card">
+          {notice && (
+            <div className={`ok-toast ${notice.kind === "err" ? "ok-toast-err" : "ok-toast-ok"}`}>
+              <span>{notice.text}</span>
+              <button
+                type="button"
+                className="ok-icon-btn"
+                onClick={() => setNotice(null)}
+                aria-label={t.common.close}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {busyAction && <div className="ok-busy">{busyAction}</div>}
+
+          <div className="woov-auth-top">
+            <div className="ok-brand-left">
+              <div className="ok-logo" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                  <path
+                    d="M12 2.5L20 7V17L12 21.5L4 17V7L12 2.5Z"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                  />
+                  <circle cx="12" cy="12" r="2.8" fill="currentColor" />
+                </svg>
+              </div>
+              <div>
+                <div className="ok-brand-name">WOOV</div>
+                <div className="ok-row-sub">{t.auth.brandSubtitle}</div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="ok-lang-pill"
+              onClick={() => setLocale((l) => (l === "en" ? "zh" : "en"))}
+              title={t.nav.languageSwitchTitle}
+            >
+              {locale === "en" ? "中文" : "EN"}
+            </button>
+          </div>
+
+          <div className="woov-sec-pill">
+            <ShieldCheck size={14} />
+            <span>{t.auth.securityBadge}</span>
+          </div>
+
+          {!keystoreStatus ? (
+            <div className="ok-empty-line">{t.home.loadingVaults}</div>
+          ) : (
+            <>
+              <div className="segmented" style={{ alignSelf: "flex-start" }}>
+                <button
+                  type="button"
+                  className={`seg-btn ${authTab === "main" ? "seg-active" : ""}`}
+                  onClick={() => setAuthTab("main")}
+                >
+                  {initialized ? t.auth.tabUnlock : t.auth.tabCreate}
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${authTab === "import" ? "seg-active" : ""}`}
+                  onClick={() => setAuthTab("import")}
+                >
+                  {t.auth.tabImport}
+                </button>
+              </div>
+
+              {authTab === "main" && !initialized && (
+                <form
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleCreateKeystore();
+                  }}
+                >
+                  <div>
+                    <h2 className="ok-sheet-title">{t.auth.createTitle}</h2>
+                    <p className="woov-auth-sub">{t.auth.createSub}</p>
+                  </div>
+                  <div className="ok-field">
+                    <div className="ok-label-row">
+                      <span>{t.auth.passphraseLabel}</span>
+                    </div>
+                    <input
+                      className="ok-input"
+                      type="password"
+                      placeholder={t.auth.passphrasePlaceholder}
+                      value={authPassphrase}
+                      onChange={(e) => setAuthPassphrase(e.target.value)}
+                      autoFocus
+                    />
+                  </div>
+                  <div className="ok-field">
+                    <div className="ok-label-row">
+                      <span>{t.auth.confirmLabel}</span>
+                    </div>
+                    <input
+                      className="ok-input"
+                      type="password"
+                      placeholder={t.auth.confirmPlaceholder}
+                      value={authConfirmPass}
+                      onChange={(e) => setAuthConfirmPass(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                    disabled={!!busyAction || !authPassphrase || !authConfirmPass}
+                  >
+                    {t.auth.createBtn}
+                  </button>
+                </form>
+              )}
+
+              {authTab === "main" && initialized && (
+                <form
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleUnlockKeystore();
+                  }}
+                >
+                  <div>
+                    <h2 className="ok-sheet-title">{t.auth.unlockTitle}</h2>
+                    <p className="woov-auth-sub">{t.auth.unlockSub}</p>
+                  </div>
+                  <div className="ok-addr-box" style={{ textAlign: "left", fontSize: 11 }}>
+                    {keystoreStatus.keystorePath}
+                  </div>
+                  <div className="ok-field">
+                    <div className="ok-label-row">
+                      <span>{t.auth.passphraseLabel}</span>
+                    </div>
+                    <input
+                      className="ok-input"
+                      type="password"
+                      placeholder={t.auth.passphrasePlaceholder}
+                      value={authPassphrase}
+                      onChange={(e) => setAuthPassphrase(e.target.value)}
+                      autoFocus
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                    disabled={!!busyAction || !authPassphrase}
+                  >
+                    {t.auth.unlockBtn}
+                  </button>
+                </form>
+              )}
+
+              {authTab === "import" && (
+                <form
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleImportBackup(authBackupJson, authPassphrase, false);
+                  }}
+                >
+                  <div>
+                    <h2 className="ok-sheet-title">{t.auth.importTitle}</h2>
+                    <p className="woov-auth-sub">{t.auth.importSub}</p>
+                  </div>
+                  <div className="ok-field">
+                    <div className="ok-label-row">
+                      <span>{t.auth.backupFileLabel}</span>
+                      <label className="ok-chip" style={{ cursor: "pointer" }}>
+                        <Upload size={11} style={{ marginRight: 4 }} />
+                        {t.auth.chooseFileBtn}
+                        <input
+                          type="file"
+                          accept=".woov,.json,application/json"
+                          style={{ display: "none" }}
+                          onChange={(e) => handleBackupFileSelected(e, "auth")}
+                        />
+                      </label>
+                    </div>
+                    <textarea
+                      className="ok-textarea"
+                      placeholder={t.auth.backupPastePlaceholder}
+                      value={authBackupJson}
+                      onChange={(e) => setAuthBackupJson(e.target.value)}
+                    />
+                  </div>
+                  <div className="ok-field">
+                    <div className="ok-label-row">
+                      <span>{t.auth.passphraseLabel}</span>
+                    </div>
+                    <input
+                      className="ok-input"
+                      type="password"
+                      placeholder={t.auth.passphrasePlaceholder}
+                      value={authPassphrase}
+                      onChange={(e) => setAuthPassphrase(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                    disabled={!!busyAction || !authBackupJson.trim() || !authPassphrase}
+                  >
+                    {t.auth.importBtn}
+                  </button>
+                </form>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="ok-shell">
       {/* ---------------- Left Rail ---------------- */}
@@ -993,7 +1384,7 @@ export function App() {
                 <circle cx="12" cy="12" r="2.8" fill="currentColor" />
               </svg>
             </div>
-            <span className="ok-brand-name">WOTS Vault</span>
+            <span className="ok-brand-name">WOOV</span>
           </div>
 
           <button
@@ -1129,6 +1520,17 @@ export function App() {
               {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
               <span>{theme === "dark" ? t.nav.switchToLight : t.nav.switchToDark}</span>
             </button>
+            {!previewMode && keystoreStatus?.unlocked && (
+              <button
+                type="button"
+                className="ok-icon-btn"
+                onClick={() => void handleLockKeystore()}
+                title={t.nav.lockVaultTitle}
+                aria-label={t.nav.lockVaultTitle}
+              >
+                <Lock size={14} strokeWidth={2} />
+              </button>
+            )}
             <button
               type="button"
               className="ok-lang-pill"
@@ -1188,6 +1590,9 @@ export function App() {
                       <span className="ok-badge ok-badge-muted">
                         {selectedVault.variant === "wots-c" ? "v2 WOTS+C" : "v1 RFC 8391"}
                       </span>
+                      {!selectedVault.hasSecretKey && (
+                        <span className="ok-badge ok-badge-burned">{t.badge.keyErased}</span>
+                      )}
                     </div>
                   </div>
 
@@ -1844,61 +2249,88 @@ export function App() {
               <section className="ok-settings-group">
                 <div className="ok-setting-row">
                   <div className="ok-setting-label">
-                    <strong>{t.settings.masterSeedTitle}</strong>
-                    <span className="mono">
-                      {revealSeed
-                        ? wallet.masterSeedHex
-                        : "0x••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••"}
+                    <strong>{t.settings.keystoreTitle}</strong>
+                    <span>
+                      {t.settings.keystoreSub(wallet.activeSecretCount, wallet.burnedKeyCount)}
                     </span>
+                    <span className="mono">{keystoreStatus?.keystorePath ?? "~/.woov/keystore.enc"}</span>
                   </div>
                   <div className="ok-row-right">
                     <button
                       type="button"
-                      className="ok-btn ok-btn-sm ok-btn-ghost"
-                      onClick={() => setRevealSeed((s) => !s)}
+                      className="ok-btn ok-btn-sm ok-btn-secondary"
+                      onClick={() => void handleExportBackup()}
+                      disabled={!!busyAction}
                     >
-                      {revealSeed ? <EyeOff size={13} /> : <Eye size={13} />}
-                      <span>{revealSeed ? t.settings.hide : t.settings.reveal}</span>
+                      <Download size={13} />
+                      <span>{t.settings.exportBackupBtn}</span>
                     </button>
-                    <CopyButton
-                      value={wallet.masterSeedHex}
-                      label={t.common.copy}
-                      copiedLabel={t.common.copied}
-                      compact
-                    />
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-sm ok-btn-ghost"
+                      onClick={() => setImportModalOpen(true)}
+                      disabled={previewMode || !!busyAction}
+                    >
+                      <Upload size={13} />
+                      <span>{t.settings.importBackupBtn}</span>
+                    </button>
+                    {!previewMode && (
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-danger"
+                        onClick={() => void handleLockKeystore()}
+                        disabled={!!busyAction}
+                      >
+                        <Lock size={13} />
+                        <span>{t.settings.lockNowBtn}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="ok-setting-row">
+                <div className="ok-setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
                   <div className="ok-setting-label">
-                    <strong>{t.settings.importResetTitle}</strong>
-                    <span>{t.settings.importResetSub}</span>
+                    <strong>{t.settings.changePassTitle}</strong>
+                    <span>{t.settings.changePassSub}</span>
                   </div>
-                  <div className="ok-row-right">
+                  <div className="ok-pass-grid">
                     <input
-                      className="ok-input ok-input-sm mono"
-                      style={{ width: 220 }}
-                      type="text"
-                      placeholder="0x..."
-                      value={seedInput}
-                      onChange={(e) => setSeedInput(e.target.value)}
+                      className="ok-input ok-input-sm"
+                      type="password"
+                      placeholder={t.settings.currPassPlaceholder}
+                      value={currPassInput}
+                      onChange={(e) => setCurrPassInput(e.target.value)}
+                      disabled={previewMode}
+                    />
+                    <input
+                      className="ok-input ok-input-sm"
+                      type="password"
+                      placeholder={t.settings.newPassPlaceholder}
+                      value={newPassInput}
+                      onChange={(e) => setNewPassInput(e.target.value)}
+                      disabled={previewMode}
+                    />
+                    <input
+                      className="ok-input ok-input-sm"
+                      type="password"
+                      placeholder={t.settings.confirmPassPlaceholder}
+                      value={confirmNewPassInput}
+                      onChange={(e) => setConfirmNewPassInput(e.target.value)}
                       disabled={previewMode}
                     />
                     <button
                       type="button"
                       className="ok-btn ok-btn-sm ok-btn-secondary"
-                      onClick={handleImportSeed}
-                      disabled={previewMode || !seedInput.trim() || !!busyAction}
+                      onClick={() => void handleChangePassphrase()}
+                      disabled={
+                        previewMode ||
+                        !!busyAction ||
+                        !currPassInput ||
+                        !newPassInput ||
+                        !confirmNewPassInput
+                      }
                     >
-                      {t.settings.importBtn}
-                    </button>
-                    <button
-                      type="button"
-                      className="ok-btn ok-btn-sm ok-btn-danger"
-                      onClick={handleResetWallet}
-                      disabled={previewMode || !!busyAction}
-                    >
-                      {t.settings.resetBtn}
+                      {t.settings.changePassBtn}
                     </button>
                   </div>
                 </div>
@@ -2279,6 +2711,79 @@ export function App() {
             >
               <Zap size={15} strokeWidth={2.1} />
               <span>{t.speedup.confirmBtn}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== Focused Sheet 4: Import Encrypted Backup ==================== */}
+      {importModalOpen && (
+        <div
+          className="ok-backdrop"
+          onClick={() => setImportModalOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.settings.importModalTitle}
+        >
+          <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="ok-sheet-head">
+              <h2 className="ok-sheet-title">{t.settings.importModalTitle}</h2>
+              <button
+                type="button"
+                className="ok-icon-btn"
+                onClick={() => setImportModalOpen(false)}
+                aria-label={t.common.close}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className="muted" style={{ margin: 0 }}>
+              {t.settings.importModalSub}
+            </p>
+
+            <div className="ok-field">
+              <div className="ok-label-row">
+                <span>{t.auth.backupFileLabel}</span>
+                <label className="ok-chip" style={{ cursor: "pointer" }}>
+                  <Upload size={11} style={{ marginRight: 4 }} />
+                  {t.auth.chooseFileBtn}
+                  <input
+                    type="file"
+                    accept=".woov,.json,application/json"
+                    style={{ display: "none" }}
+                    onChange={(e) => handleBackupFileSelected(e, "modal")}
+                  />
+                </label>
+              </div>
+              <textarea
+                className="ok-textarea"
+                placeholder={t.auth.backupPastePlaceholder}
+                value={importBackupJson}
+                onChange={(e) => setImportBackupJson(e.target.value)}
+              />
+            </div>
+
+            <div className="ok-field">
+              <div className="ok-label-row">
+                <span>{t.auth.passphraseLabel}</span>
+              </div>
+              <input
+                className="ok-input"
+                type="password"
+                placeholder={t.auth.passphrasePlaceholder}
+                value={importBackupPass}
+                onChange={(e) => setImportBackupPass(e.target.value)}
+              />
+            </div>
+
+            <button
+              type="button"
+              className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+              disabled={!!busyAction || !importBackupJson.trim() || !importBackupPass}
+              onClick={() => void handleImportBackup(importBackupJson, importBackupPass, true)}
+            >
+              {t.auth.importBtn}
             </button>
           </div>
         </div>

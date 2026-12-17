@@ -273,7 +273,8 @@ pub fn compute_lock_args(pk_root: &[u8; N], pub_seed: &[u8; N]) -> [u8; LOCK_ARG
 
 /// Generates `(pk_root, lock_args)` for a WOTS+ keypair from `(sk_seed, pub_seed)`.
 pub fn keygen(sk_seed: &[u8; N], pub_seed: &[u8; N]) -> ([u8; N], [u8; LOCK_ARGS_BYTES]) {
-    let sk = derive_sk(sk_seed, pub_seed);
+    #[allow(unused_mut)]
+    let mut sk = derive_sk(sk_seed, pub_seed);
     let mut pk = [[0u8; N]; LEN];
 
     let mut adrs = Adrs::new();
@@ -283,6 +284,10 @@ pub fn keygen(sk_seed: &[u8; N], pub_seed: &[u8; N]) -> ([u8; N], [u8; LOCK_ARGS
     for i in 0..LEN {
         adrs.set_chain_address(i as u32);
         pk[i] = chain(&sk[i], 0, (W - 1) as u8, pub_seed, &mut adrs);
+    }
+    #[cfg(feature = "zeroize")]
+    for slot in &mut sk {
+        zeroize::Zeroize::zeroize(slot);
     }
 
     let pk_root = ltree(&mut pk, pub_seed);
@@ -295,7 +300,8 @@ pub fn keygen(sk_seed: &[u8; N], pub_seed: &[u8; N]) -> ([u8; N], [u8; LOCK_ARGS
 /// WARNING: A WOTS+ key MUST NEVER sign two distinct messages. Reusing a key leaks
 /// intermediate hash chain values and enables signature forgery.
 pub fn sign(sk_seed: &[u8; N], pub_seed: &[u8; N], msg: &[u8; N]) -> [u8; SIG_BYTES] {
-    let sk = derive_sk(sk_seed, pub_seed);
+    #[allow(unused_mut)]
+    let mut sk = derive_sk(sk_seed, pub_seed);
     let digits = base_w_with_checksum(msg);
     let mut sig = [0u8; SIG_BYTES];
 
@@ -307,6 +313,10 @@ pub fn sign(sk_seed: &[u8; N], pub_seed: &[u8; N], msg: &[u8; N]) -> [u8; SIG_BY
         adrs.set_chain_address(i as u32);
         let node = chain(&sk[i], 0, digits[i], pub_seed, &mut adrs);
         sig[i * N..(i + 1) * N].copy_from_slice(&node);
+    }
+    #[cfg(feature = "zeroize")]
+    for slot in &mut sk {
+        zeroize::Zeroize::zeroize(slot);
     }
     sig
 }

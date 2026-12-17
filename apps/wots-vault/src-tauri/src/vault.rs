@@ -1,13 +1,6 @@
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use wots_plus::{
-    LEN, LEN1, N, SIG_BYTES, W, WITNESS_LOCK_BYTES, base_w_with_checksum, encode_witness_lock,
-    keygen, sign, verify, wots_c,
-};
+use wots_plus::{LEN, LEN1, N, SIG_BYTES, W, WITNESS_LOCK_BYTES, base_w_with_checksum, wots_c};
 
 const SK_DERIVE_DOMAIN: &[u8] = b"ckb-wots-vault-sk-v1";
 const PK_DERIVE_DOMAIN: &[u8] = b"ckb-wots-vault-pk-v1";
@@ -96,30 +89,22 @@ pub struct BurnRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WalletState {
-    pub master_seed_hex: String,
-    pub next_index: u32,
-    pub burned: BTreeMap<u32, BurnRecord>,
-    #[serde(default)]
-    pub burned_c: BTreeMap<u32, BurnRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct VaultInfo {
     pub index: u32,
     pub variant: VaultVariant,
     pub lock_args_hex: String,
     pub pk_root_hex: String,
     pub pub_seed_hex: String,
+    pub has_secret_key: bool,
     pub burn_record: Option<BurnRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletSnapshot {
-    pub master_seed_hex: String,
     pub vaults: Vec<VaultInfo>,
+    pub active_secret_count: usize,
+    pub burned_key_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,13 +184,7 @@ pub fn encode_0x(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
-pub fn generate_random_seed() -> [u8; N] {
-    let mut seed = [0u8; N];
-    rand::thread_rng().fill_bytes(&mut seed);
-    seed
-}
-
-/// Deterministically derives `(sk_seed, pub_seed)` for RFC 8391 vault `index`.
+/// Deterministically derives `(sk_seed, pub_seed)` for CLI/test utilities.
 pub fn derive_vault_seeds(master_seed: &[u8; N], index: u32) -> ([u8; N], [u8; N]) {
     let idx_be = index.to_be_bytes();
 
@@ -224,7 +203,7 @@ pub fn derive_vault_seeds(master_seed: &[u8; N], index: u32) -> ([u8; N], [u8; N
     (sk_seed, pub_seed)
 }
 
-/// Deterministically derives `(sk_seed, pk_seed, r)` for v2 One-Off `WOTS+C` vault `index`.
+/// Deterministically derives `(sk_seed, pk_seed, r)` for v2 `wots_cli` utilities.
 pub fn derive_wots_c_seeds(
     master_seed: &[u8; 32],
     index: u32,
@@ -303,244 +282,9 @@ pub fn inspect_wots_c_message(
     })
 }
 
-pub fn inspect_dual(
-    master_seed: &[u8; 32],
-    index: u32,
-    msg: &[u8; 32],
-    partial: bool,
-) -> Result<DualChainInspection, String> {
-    let (sk_c, pk_c, r) = derive_wots_c_seeds(master_seed, index);
-    let (pk_root_c, _) = wots_c::keygen(&sk_c, &pk_c);
-    let v1 = inspect_message_with_mode(msg, partial);
-    let v2 = inspect_wots_c_message(&pk_c, &pk_root_c, &r, msg, partial)?;
-    Ok(DualChainInspection { v1, v2 })
-}
-
-impl WalletState {
-    pub fn new_random() -> Self {
-        let seed = generate_random_seed();
-        Self {
-            master_seed_hex: encode_0x(&seed),
-            next_index: 1,
-            burned: BTreeMap::new(),
-            burned_c: BTreeMap::new(),
-        }
-    }
-
-    pub fn from_master_seed(seed_hex: &str) -> Result<Self, String> {
-        let seed = decode_hex_32(seed_hex)?;
-        Ok(Self {
-            master_seed_hex: encode_0x(&seed),
-            next_index: 1,
-            burned: BTreeMap::new(),
-            burned_c: BTreeMap::new(),
-        })
-    }
-
-    pub fn load_or_create(path: &Path) -> Result<Self, String> {
-        if path.exists() {
-            let content =
-                fs::read_to_string(path).map_err(|e| format!("failed reading state: {e}"))?;
-            serde_json::from_str(&content).map_err(|e| format!("corrupt state json: {e}"))
-        } else {
-            let state = Self::new_random();
-            state.save(path)?;
-            Ok(state)
-        }
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("failed creating dir: {e}"))?;
-        }
-        let json =
-            serde_json::to_string_pretty(self).map_err(|e| format!("serialize error: {e}"))?;
-        let tmp_path: PathBuf = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json).map_err(|e| format!("write temp state failed: {e}"))?;
-        fs::rename(&tmp_path, path).map_err(|e| format!("rename state failed: {e}"))?;
-        Ok(())
-    }
-
-    pub fn snapshot(&self, variant: VaultVariant) -> Result<WalletSnapshot, String> {
-        let master_seed = decode_hex_32(&self.master_seed_hex)?;
-        let mut vaults = Vec::with_capacity(self.next_index as usize);
-        for idx in 0..self.next_index {
-            match variant {
-                VaultVariant::WotsC => {
-                    let (sk_c, pk_c, _) = derive_wots_c_seeds(&master_seed, idx);
-                    let (pk_root, lock_args) = wots_c::keygen(&sk_c, &pk_c);
-                    vaults.push(VaultInfo {
-                        index: idx,
-                        variant,
-                        lock_args_hex: encode_0x(&lock_args),
-                        pk_root_hex: encode_0x(&pk_root),
-                        pub_seed_hex: encode_0x(&pk_c),
-                        burn_record: self.burned_c.get(&idx).cloned(),
-                    });
-                }
-                VaultVariant::WotsPlus => {
-                    let (sk_seed, pub_seed) = derive_vault_seeds(&master_seed, idx);
-                    let (pk_root, lock_args) = keygen(&sk_seed, &pub_seed);
-                    vaults.push(VaultInfo {
-                        index: idx,
-                        variant,
-                        lock_args_hex: encode_0x(&lock_args),
-                        pk_root_hex: encode_0x(&pk_root),
-                        pub_seed_hex: encode_0x(&pub_seed),
-                        burn_record: self.burned.get(&idx).cloned(),
-                    });
-                }
-            }
-        }
-        Ok(WalletSnapshot {
-            master_seed_hex: self.master_seed_hex.clone(),
-            vaults,
-        })
-    }
-
-    /// Signs a 32-byte transaction digest for `(variant, index)` AT MOST ONCE.
-    ///
-    /// Persists the `BurnRecord` (including frozen `witness_lock_hex` for Partial Sighash
-    /// Bump Fee) before returning so no double-sign can ever occur.
-    pub fn sign_once_and_burn(
-        &mut self,
-        state_path: &Path,
-        req: SignRequest,
-        now_unix: u64,
-    ) -> Result<SignVaultResult, String> {
-        if req.index >= self.next_index {
-            return Err(format!("vault #{} does not exist", req.index));
-        }
-        let already_burned = match req.variant {
-            VaultVariant::WotsC => self.burned_c.contains_key(&req.index),
-            VaultVariant::WotsPlus => self.burned.contains_key(&req.index),
-        };
-        if already_burned {
-            return Err(format!(
-                "Vault #{} ({:?}) is already BURNED — WOTS keys must never sign twice!",
-                req.index, req.variant
-            ));
-        }
-
-        let master_seed = decode_hex_32(&self.master_seed_hex)?;
-        let msg = decode_hex_32(&req.msg_hex)?;
-        let partial = req.sighash_mode.is_partial();
-
-        let (witness_lock_bytes, ctr_opt) = match req.variant {
-            VaultVariant::WotsC => {
-                let (sk_c, pk_c, r) = derive_wots_c_seeds(&master_seed, req.index);
-                let (_, lock_args) = wots_c::keygen(&sk_c, &pk_c);
-                let (sig, ctr) = wots_c::sign_with_randomizer(&sk_c, &pk_c, &r, &msg)
-                    .ok_or_else(|| "WOTS+C grinding failed".to_string())?;
-                if !wots_c::verify(&lock_args, &sig, &msg) {
-                    return Err("internal WOTS+C self-verification failed".to_string());
-                }
-                let mut payload = Vec::with_capacity(sig.len() + usize::from(partial));
-                if partial {
-                    payload.push(0x01);
-                }
-                payload.extend_from_slice(&sig);
-                (payload, Some(ctr))
-            }
-            VaultVariant::WotsPlus => {
-                let (sk_seed, pub_seed) = derive_vault_seeds(&master_seed, req.index);
-                let (_, lock_args) = keygen(&sk_seed, &pub_seed);
-                let sig = sign(&sk_seed, &pub_seed, &msg);
-                if !verify(&lock_args, &pub_seed, &sig, &msg) {
-                    return Err("internal WOTS+ self-verification failed".to_string());
-                }
-                let raw = encode_witness_lock(&pub_seed, &sig);
-                let mut payload = Vec::with_capacity(raw.len() + usize::from(partial));
-                if partial {
-                    payload.push(0x01);
-                }
-                payload.extend_from_slice(&raw);
-                (payload, None)
-            }
-        };
-
-        let witness_lock_hex = encode_0x(&witness_lock_bytes);
-        let dual_inspection = inspect_dual(&master_seed, req.index, &msg, partial)?;
-        let inspection = dual_inspection.v1.clone();
-
-        let burn_record = BurnRecord {
-            index: req.index,
-            message_digest_hex: encode_0x(&msg),
-            tx_hash: req.tx_hash,
-            destination: req.destination,
-            cycles: None,
-            witness_bytes: witness_lock_bytes.len(),
-            signed_at_unix: now_unix,
-            variant: req.variant,
-            sighash_mode: req.sighash_mode,
-            witness_lock_hex: Some(witness_lock_hex.clone()),
-            ctr: ctr_opt,
-            bump_count: 0,
-            last_fee_shannons: req.fee_shannons,
-            partial_inputs: req.partial_inputs,
-            partial_output_shannons: req.partial_output_shannons,
-        };
-
-        match req.variant {
-            VaultVariant::WotsC => {
-                self.burned_c.insert(req.index, burn_record.clone());
-            }
-            VaultVariant::WotsPlus => {
-                self.burned.insert(req.index, burn_record.clone());
-            }
-        }
-        self.save(state_path)?;
-
-        Ok(SignVaultResult {
-            witness_lock_hex,
-            inspection,
-            dual_inspection,
-            burn_record,
-        })
-    }
-
-    pub fn update_burn_receipt(
-        &mut self,
-        state_path: &Path,
-        variant: VaultVariant,
-        index: u32,
-        update: BurnReceiptUpdate,
-    ) -> Result<BurnRecord, String> {
-        let map = match variant {
-            VaultVariant::WotsC => &mut self.burned_c,
-            VaultVariant::WotsPlus => &mut self.burned,
-        };
-        let record = map
-            .get_mut(&index)
-            .ok_or_else(|| format!("vault #{index} ({variant:?}) has no burn record"))?;
-        record.tx_hash = update.tx_hash;
-        if update.cycles.is_some() {
-            record.cycles = update.cycles;
-        }
-        if update.fee_shannons.is_some() {
-            record.last_fee_shannons = update.fee_shannons;
-        }
-        if update.increment_bump {
-            record.bump_count = record.bump_count.saturating_add(1);
-        }
-        let updated = record.clone();
-        self.save(state_path)?;
-        Ok(updated)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_state_path(name: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("wots_vault_test_{name}_{nonce}.json"))
-    }
 
     #[test]
     fn test_deterministic_vault_derivation() {
@@ -570,167 +314,33 @@ mod tests {
     fn test_inspect_wots_c_constant_sum_2040() {
         let master = [0x24u8; 32];
         let msg = [0x7bu8; 32];
-        let dual = inspect_dual(&master, 0, &msg, true).expect("dual inspect");
-        assert_eq!(dual.v2.digits.len(), 16);
-        let sum: u32 = dual.v2.digits.iter().map(|&b| b as u32).sum();
+        let (sk_c, pk_c, r) = derive_wots_c_seeds(&master, 0);
+        let (pk_root_c, _) = wots_c::keygen(&sk_c, &pk_c);
+        let v1 = inspect_message_with_mode(&msg, true);
+        let v2 = inspect_wots_c_message(&pk_c, &pk_root_c, &r, &msg, true).expect("v2 inspect");
+        assert_eq!(v2.digits.len(), 16);
+        let sum: u32 = v2.digits.iter().map(|&b| b as u32).sum();
         assert_eq!(sum, 2040);
-        assert_eq!(dual.v2.constant_sum, 2040);
-        assert_eq!(dual.v2.sign_steps, 2040);
-        assert_eq!(dual.v2.recovery_steps, 2040);
-        assert_eq!(dual.v2.sig_bytes, 292);
-        assert_eq!(dual.v2.witness_lock_bytes, 293);
-        assert_eq!(dual.v1.witness_lock_bytes, 2177);
+        assert_eq!(v2.constant_sum, 2040);
+        assert_eq!(v2.sign_steps, 2040);
+        assert_eq!(v2.recovery_steps, 2040);
+        assert_eq!(v2.sig_bytes, 292);
+        assert_eq!(v2.witness_lock_bytes, 293);
+        assert_eq!(v1.witness_lock_bytes, 2177);
     }
 
     #[test]
-    fn test_single_use_burn_guard_blocks_double_sign_v1_and_v2() {
-        let path = temp_state_path("double_sign_v1_v2");
-        let mut wallet = WalletState::from_master_seed(&encode_0x(&[0x11u8; 32])).unwrap();
-        wallet.next_index = 2;
-
-        let msg1 = encode_0x(&[0xaa; 32]);
-        let msg2 = encode_0x(&[0xbb; 32]);
-
-        // v1 WOTS+ (2176 B)
-        let first_v1 = wallet
-            .sign_once_and_burn(
-                &path,
-                SignRequest {
-                    variant: VaultVariant::WotsPlus,
-                    sighash_mode: SighashModeArg::All,
-                    index: 0,
-                    msg_hex: msg1.clone(),
-                    tx_hash: "0xdead".into(),
-                    destination: "ckt1dest".into(),
-                    partial_inputs: vec![],
-                    partial_output_shannons: None,
-                    fee_shannons: Some(5000),
-                },
-                1700000000,
-            )
-            .expect("first v1 sign succeeds");
-        assert_eq!(first_v1.witness_lock_hex.len(), 2 + WITNESS_LOCK_BYTES * 2);
-
-        // Second v1 sign on same vault MUST fail
-        assert!(
-            wallet
-                .sign_once_and_burn(
-                    &path,
-                    SignRequest {
-                        variant: VaultVariant::WotsPlus,
-                        sighash_mode: SighashModeArg::All,
-                        index: 0,
-                        msg_hex: msg2.clone(),
-                        tx_hash: "0xbeef".into(),
-                        destination: "ckt1dest".into(),
-                        partial_inputs: vec![],
-                        partial_output_shannons: None,
-                        fee_shannons: None,
-                    },
-                    1700000001,
-                )
-                .is_err()
-        );
-
-        // v2 WOTS+C Partial Sighash (293 B) on index 0 has separate burn namespace & persists frozen witness
-        let first_v2 = wallet
-            .sign_once_and_burn(
-                &path,
-                SignRequest {
-                    variant: VaultVariant::WotsC,
-                    sighash_mode: SighashModeArg::Partial,
-                    index: 0,
-                    msg_hex: msg1,
-                    tx_hash: "0x1111".into(),
-                    destination: "ckt1dest".into(),
-                    partial_inputs: vec![FrozenInputRef {
-                        tx_hash: "0x2222".into(),
-                        index: 0,
-                        capacity_shannons: "15000000000".into(),
-                        output_data_hex: "0x".into(),
-                    }],
-                    partial_output_shannons: Some("15000000000".into()),
-                    fee_shannons: Some(2000),
-                },
-                1700000002,
-            )
-            .expect("first v2 sign succeeds");
-        assert_eq!(first_v2.witness_lock_hex.len(), 2 + 293 * 2);
-        assert!(first_v2.witness_lock_hex.starts_with("0x01"));
-        assert!(first_v2.burn_record.ctr.is_some());
-        assert_eq!(
-            first_v2.burn_record.witness_lock_hex.as_deref(),
-            Some(first_v2.witness_lock_hex.as_str())
-        );
-
-        // Second v2 sign on index 0 MUST fail
-        assert!(
-            wallet
-                .sign_once_and_burn(
-                    &path,
-                    SignRequest {
-                        variant: VaultVariant::WotsC,
-                        sighash_mode: SighashModeArg::Partial,
-                        index: 0,
-                        msg_hex: msg2,
-                        tx_hash: "0x3333".into(),
-                        destination: "ckt1dest".into(),
-                        partial_inputs: vec![],
-                        partial_output_shannons: None,
-                        fee_shannons: None,
-                    },
-                    1700000003,
-                )
-                .is_err()
-        );
-
-        // Bump receipt updates tx_hash & bump_count without touching private key
-        let bumped = wallet
-            .update_burn_receipt(
-                &path,
-                VaultVariant::WotsC,
-                0,
-                BurnReceiptUpdate {
-                    tx_hash: "0x4444".into(),
-                    cycles: Some(11452227),
-                    fee_shannons: Some(500000),
-                    increment_bump: true,
-                },
-            )
-            .expect("bump receipt update");
-        assert_eq!(bumped.tx_hash, "0x4444");
-        assert_eq!(bumped.bump_count, 1);
-        assert_eq!(bumped.last_fee_shannons, Some(500000));
-
-        let reloaded = WalletState::load_or_create(&path).unwrap();
-        assert!(reloaded.burned.contains_key(&0));
-        assert!(reloaded.burned_c.contains_key(&0));
-        assert!(!reloaded.burned_c.contains_key(&1));
-        assert_eq!(reloaded.burned_c.get(&0).unwrap().bump_count, 1);
-
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn test_legacy_v1_state_json_deserializes_cleanly() {
+    fn test_legacy_burn_record_deserializes_cleanly() {
         let legacy_json = r#"{
-          "masterSeedHex": "0x1111111111111111111111111111111111111111111111111111111111111111",
-          "nextIndex": 1,
-          "burned": {
-            "0": {
-              "index": 0,
-              "messageDigestHex": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              "txHash": "0xdead",
-              "destination": "ckt1dest",
-              "cycles": 15981962,
-              "witnessBytes": 2176,
-              "signedAtUnix": 1700000000
-            }
-          }
+          "index": 0,
+          "messageDigestHex": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "txHash": "0xdead",
+          "destination": "ckt1dest",
+          "cycles": 15981962,
+          "witnessBytes": 2176,
+          "signedAtUnix": 1700000000
         }"#;
-        let parsed: WalletState = serde_json::from_str(legacy_json).expect("legacy json parses");
-        assert!(parsed.burned_c.is_empty());
-        let rec = parsed.burned.get(&0).unwrap();
+        let rec: BurnRecord = serde_json::from_str(legacy_json).expect("legacy record parses");
         assert_eq!(rec.variant, VaultVariant::WotsPlus);
         assert_eq!(rec.sighash_mode, SighashModeArg::All);
         assert_eq!(rec.bump_count, 0);

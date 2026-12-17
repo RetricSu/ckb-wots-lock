@@ -1,5 +1,7 @@
+pub mod keystore;
 pub mod vault;
 
+use keystore::{KeystoreStatus, UnlockedKeystore, disable_core_dumps};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -7,13 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 use vault::{
     BurnReceiptUpdate, BurnRecord, ChainInspection, DualChainInspection, FrozenInputRef,
-    SighashModeArg, SignRequest, SignVaultResult, VaultVariant, WalletSnapshot, WalletState,
-    decode_hex_32, inspect_dual, inspect_message,
+    SighashModeArg, SignRequest, SignVaultResult, VaultVariant, WalletSnapshot, decode_hex_32,
+    inspect_message,
 };
 
 struct AppState {
-    wallet: Mutex<WalletState>,
-    state_path: PathBuf,
+    keystore: Mutex<Option<UnlockedKeystore>>,
+    keystore_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +38,8 @@ fn now_unix() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+const EMBEDDED_SCRIPTS_JSON: &str = include_str!("../../../../deployment/scripts.json");
 
 fn find_deployment_scripts_json() -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
@@ -68,36 +72,32 @@ fn parse_deployment_entry(
     script_key: &str,
     variant: &str,
 ) -> Option<DeploymentConfig> {
-    let script = json.get(network)?.get(script_key)?;
-    let cell_dep = script.get("cellDeps")?.get(0)?.get("cellDep")?;
+    let entry = json.get(network)?.get(script_key)?;
+    let cell_dep = entry.get("cellDeps")?.get(0)?.get("cellDep")?;
     let out_point = cell_dep.get("outPoint")?;
 
-    let (rpc_url, explorer_tx_base_url) = match network {
-        "testnet" => (
-            std::env::var("CKB_TESTNET_RPC_URL")
-                .unwrap_or_else(|_| "https://testnet.ckb.dev/rpc".into()),
-            Some("https://pudge.explorer.nervos.org/transaction/".into()),
-        ),
-        _ => (
-            std::env::var("CKB_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8114".into()),
-            None,
-        ),
+    let rpc_url = match network {
+        "testnet" => "https://testnet.ckb.dev/rpc",
+        "devnet" => "http://127.0.0.1:8114",
+        _ => "http://127.0.0.1:8114",
+    };
+    let explorer_tx_base_url = match network {
+        "testnet" => Some("https://pudge.explorer.nervos.org/transaction/".to_string()),
+        _ => None,
     };
 
     Some(DeploymentConfig {
         network: network.to_string(),
         variant: variant.to_string(),
-        rpc_url,
+        rpc_url: rpc_url.to_string(),
         explorer_tx_base_url,
-        code_hash: script.get("codeHash")?.as_str()?.to_string(),
-        hash_type: script.get("hashType")?.as_str()?.to_string(),
+        code_hash: entry.get("codeHash")?.as_str()?.to_string(),
+        hash_type: entry.get("hashType")?.as_str()?.to_string(),
         dep_tx_hash: out_point.get("txHash")?.as_str()?.to_string(),
         dep_index: out_point.get("index")?.as_u64()? as u32,
         dep_type: cell_dep.get("depType")?.as_str()?.to_string(),
     })
 }
-
-const EMBEDDED_SCRIPTS_JSON: &str = include_str!("../../../../deployment/scripts.json");
 
 fn parse_deployments_from_str(raw: &str) -> Result<Vec<DeploymentConfig>, String> {
     let json: serde_json::Value =
@@ -147,13 +147,103 @@ fn get_deployment_config() -> Result<DeploymentConfig, String> {
 }
 
 #[tauri::command]
+fn get_keystore_status(state: State<'_, AppState>) -> Result<KeystoreStatus, String> {
+    let guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    Ok(KeystoreStatus {
+        initialized: state.keystore_path.exists(),
+        unlocked: guard.is_some(),
+        keystore_path: state.keystore_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn create_keystore(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> Result<KeystoreStatus, String> {
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let store = UnlockedKeystore::create_new(&state.keystore_path, &passphrase, now_unix())?;
+    *guard = Some(store);
+    Ok(KeystoreStatus {
+        initialized: true,
+        unlocked: true,
+        keystore_path: state.keystore_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn unlock_keystore(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> Result<KeystoreStatus, String> {
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let store = UnlockedKeystore::unlock(&state.keystore_path, &passphrase)?;
+    *guard = Some(store);
+    Ok(KeystoreStatus {
+        initialized: true,
+        unlocked: true,
+        keystore_path: state.keystore_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn lock_keystore(state: State<'_, AppState>) -> Result<KeystoreStatus, String> {
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    *guard = None;
+    Ok(KeystoreStatus {
+        initialized: state.keystore_path.exists(),
+        unlocked: false,
+        keystore_path: state.keystore_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn change_passphrase(
+    state: State<'_, AppState>,
+    current_passphrase: String,
+    new_passphrase: String,
+) -> Result<(), String> {
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_mut().ok_or("keystore is locked")?;
+    ks.change_passphrase(&state.keystore_path, &current_passphrase, &new_passphrase)
+}
+
+#[tauri::command]
+fn export_encrypted_backup(state: State<'_, AppState>) -> Result<String, String> {
+    let guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_ref().ok_or("keystore is locked")?;
+    ks.export_encrypted_backup(&state.keystore_path)
+}
+
+#[tauri::command]
+fn import_encrypted_backup(
+    state: State<'_, AppState>,
+    backup_json: String,
+    passphrase: String,
+) -> Result<KeystoreStatus, String> {
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let store = UnlockedKeystore::import_encrypted_backup(
+        &state.keystore_path,
+        &backup_json,
+        &passphrase,
+    )?;
+    *guard = Some(store);
+    Ok(KeystoreStatus {
+        initialized: true,
+        unlocked: true,
+        keystore_path: state.keystore_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
 fn load_wallet(
     state: State<'_, AppState>,
     variant: Option<String>,
 ) -> Result<WalletSnapshot, String> {
     let v = parse_variant_opt(variant)?;
-    let wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    wallet.snapshot(v)
+    let guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_ref().ok_or("keystore is locked")?;
+    Ok(ks.snapshot(v))
 }
 
 #[tauri::command]
@@ -162,35 +252,9 @@ fn create_next_vault(
     variant: Option<String>,
 ) -> Result<WalletSnapshot, String> {
     let v = parse_variant_opt(variant)?;
-    let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    wallet.next_index += 1;
-    wallet.save(&state.state_path)?;
-    wallet.snapshot(v)
-}
-
-#[tauri::command]
-fn import_master_seed(
-    state: State<'_, AppState>,
-    seed_hex: String,
-    variant: Option<String>,
-) -> Result<WalletSnapshot, String> {
-    let v = parse_variant_opt(variant)?;
-    let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    *wallet = WalletState::from_master_seed(&seed_hex)?;
-    wallet.save(&state.state_path)?;
-    wallet.snapshot(v)
-}
-
-#[tauri::command]
-fn reset_new_wallet(
-    state: State<'_, AppState>,
-    variant: Option<String>,
-) -> Result<WalletSnapshot, String> {
-    let v = parse_variant_opt(variant)?;
-    let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    *wallet = WalletState::new_random();
-    wallet.save(&state.state_path)?;
-    wallet.snapshot(v)
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_mut().ok_or("keystore is locked")?;
+    ks.create_next_vault(&state.keystore_path, v, now_unix())
 }
 
 #[tauri::command]
@@ -202,14 +266,16 @@ fn preview_message_chains(message_digest_hex: String) -> Result<ChainInspection,
 #[tauri::command]
 fn inspect_dual_chains(
     state: State<'_, AppState>,
+    variant: Option<String>,
     index: u32,
     message_digest_hex: String,
     partial: Option<bool>,
 ) -> Result<DualChainInspection, String> {
-    let wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    let master_seed = decode_hex_32(&wallet.master_seed_hex)?;
+    let v = parse_variant_opt(variant)?;
     let msg = decode_hex_32(&message_digest_hex)?;
-    inspect_dual(&master_seed, index, &msg, partial.unwrap_or(false))
+    let guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_ref().ok_or("keystore is locked")?;
+    ks.inspect_entry_dual(v, index, &msg, partial.unwrap_or(false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,9 +297,10 @@ fn sign_vault_tx(
         Some(raw) => SighashModeArg::parse(&raw)?,
         None => SighashModeArg::All,
     };
-    let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    wallet.sign_once_and_burn(
-        &state.state_path,
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_mut().ok_or("keystore is locked")?;
+    ks.sign_once_and_burn(
+        &state.keystore_path,
         SignRequest {
             variant: parsed_variant,
             sighash_mode: parsed_mode,
@@ -260,9 +327,10 @@ fn update_burn_receipt(
     increment_bump: Option<bool>,
 ) -> Result<BurnRecord, String> {
     let parsed_variant = parse_variant_opt(variant)?;
-    let mut wallet = state.wallet.lock().map_err(|_| "lock poisoned")?;
-    wallet.update_burn_receipt(
-        &state.state_path,
+    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let ks = guard.as_mut().ok_or("keystore is locked")?;
+    ks.update_burn_receipt(
+        &state.keystore_path,
         parsed_variant,
         index,
         BurnReceiptUpdate {
@@ -274,14 +342,12 @@ fn update_burn_receipt(
     )
 }
 
-fn resolve_state_path() -> PathBuf {
-    if let Ok(custom) = std::env::var("WOTS_VAULT_STATE") {
+fn resolve_keystore_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("WOOV_KEYSTORE_PATH") {
         return PathBuf::from(custom);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home)
-        .join(".ckb-wots-vault")
-        .join("wallet-state.json")
+    PathBuf::from(home).join(".woov").join("keystore.enc")
 }
 
 fn validate_external_url(url: &str) -> Result<&str, String> {
@@ -323,22 +389,26 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let state_path = resolve_state_path();
-    let initial_wallet =
-        WalletState::load_or_create(&state_path).expect("failed initializing wallet state");
+    disable_core_dumps();
+    let keystore_path = resolve_keystore_path();
 
     tauri::Builder::default()
         .manage(AppState {
-            wallet: Mutex::new(initial_wallet),
-            state_path,
+            keystore: Mutex::new(None),
+            keystore_path,
         })
         .invoke_handler(tauri::generate_handler![
             get_deployments,
             get_deployment_config,
+            get_keystore_status,
+            create_keystore,
+            unlock_keystore,
+            lock_keystore,
+            change_passphrase,
+            export_encrypted_backup,
+            import_encrypted_backup,
             load_wallet,
             create_next_vault,
-            import_master_seed,
-            reset_new_wallet,
             preview_message_chains,
             inspect_dual_chains,
             sign_vault_tx,

@@ -1,16 +1,16 @@
-# ckb-wots-lock
+# WOOV (`ckb-wots-lock`)
 
 [![CI](https://github.com/RetricSu/ckb-wots-lock/actions/workflows/ci.yml/badge.svg)](https://github.com/RetricSu/ckb-wots-lock/actions/workflows/ci.yml)
 
-Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** and pruned **One-Off `WOTS+C` (292 B)**, paired with a standalone Tauri v2 desktop vault (**WOTS One-Off Vault**).
+**WOOV** (*WOTS One-Off Vault*) — Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** and pruned **One-Off `WOTS+C` (292 B)**, paired with a security-hardened Tauri v2 desktop vault.
 
-> **Status**: **M1–M7 + CI & Cross-Platform Desktop Releases complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. [`apps/wots-vault`](apps/wots-vault) ships standalone installers with embedded `deployment/scripts.json` fallback, **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**. **M8 (CCC Remote Signing)** is deferred to a future iteration.
+> **Status**: **M1–M7 + CI & Cross-Platform Desktop Releases complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. **WOOV** ([`apps/wots-vault`](apps/wots-vault)) ships standalone installers with embedded `deployment/scripts.json` fallback, **Argon2id + AES-256-GCM per-vault encrypted keystore with true cryptographic burn**, **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**. **M8 (CCC Remote Signing)** is deferred to a future iteration.
 
-## Desktop Wallet Preview (WOTS One-Off Vault)
+## Desktop Wallet Preview (WOOV — WOTS One-Off Vault)
 
 | Vault Assets View (Dark Mode) | Partial Sighash Keyless RBF Bump |
 | :---: | :---: |
-| ![WOTS One-Off Vault Home](docs/images/app-home-dark.png) | ![Partial Sighash Keyless RBF Speed Up](docs/images/app-speedup-rbf.png) |
+| ![WOOV Home](docs/images/app-home-dark.png) | ![Partial Sighash Keyless RBF Speed Up](docs/images/app-speedup-rbf.png) |
 
 | 3-Layer Post-Quantum Hash Chain Inspector (Pipeline · Chain Microscope · 4x4 Matrix) |
 | :---: |
@@ -19,16 +19,25 @@ Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ 
 - **Multi-language UI**: Defaults to **English**, with one-click switching to **中文** in the sidebar footer or Settings.
 - **Standalone & Safe by Default**: Uses **Vault Self-Paid (`All 0x00`)** sweeps out of the box with no bundled shared hot wallet or exposed test private keys. Choosing **Partial Sighash (`0x01`)** lets you supply your own in-memory Secp256k1 fee-payer key in Settings for keyless RBF fee bumps.
 
+## Desktop Keystore Security Architecture
+
+WOOV leverages the native Rust Tauri backend so secret keys never rely on plaintext JSON or WebView memory:
+
+1. **Per-Vault Independent Random Keys**: Each one-off vault generates an independent `OsRng` secret seed (`sk_seed`), public seed (`pk_seed`), and randomizer `r` (no static HD root seed that could re-derive spent keys).
+2. **True Cryptographic Burn**: Immediately upon signing, `sk_seed` is zeroized in RAM and physically removed from `~/.woov/keystore.enc` (`fsync` write-ahead + fresh AES-GCM nonce) **before** the witness leaves Rust—spent vault keys cease to exist mathematically.
+3. **Argon2id + AES-256-GCM (`0600`)**: Keys are encrypted at rest with a user passphrase (`~/.woov/keystore.enc`, directory `0700`, file `0600`), with full encrypted `.woov` backup export/import and passphrase rotation.
+4. **Rust-Only Key Isolation & Memory Hardening**: Secret seeds are never returned over Tauri IPC to the React frontend; `crates/wots-plus` and `src-tauri` wipe stack key buffers with `zeroize`, and Unix builds disable process core dumps (`RLIMIT_CORE = 0`).
+
 ## Download & Install Desktop App
 
 Prebuilt desktop bundles for **x86_64 Linux** (`.deb`, `.AppImage`) and **macOS Apple Silicon** (`aarch64` `.dmg`) are published on [**GitHub Releases**](https://github.com/RetricSu/ckb-wots-lock/releases/latest).
 
 > **macOS First-Launch Note (Gatekeeper)**
-> Open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization. When launching a `.dmg`-installed app downloaded in a browser, macOS Gatekeeper may warn: *`"WOTS One-Off Vault" is damaged and can't be opened. You should move it to the Trash.`*
+> Open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization. When launching a `.dmg`-installed app downloaded in a browser, macOS Gatekeeper may warn: *`"WOOV" is damaged and can't be opened. You should move it to the Trash.`*
 >
-> Drag **`WOTS One-Off Vault.app`** into **`/Applications`**, click **Cancel**, and clear the browser quarantine attribute once:
+> Drag **`WOOV.app`** into **`/Applications`**, click **Cancel**, and clear the browser quarantine attribute once:
 > ```bash
-> xattr -cr "/Applications/WOTS One-Off Vault.app"
+> xattr -cr "/Applications/WOOV.app"
 > ```
 
 ## Why This Project

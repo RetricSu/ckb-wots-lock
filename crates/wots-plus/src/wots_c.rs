@@ -156,10 +156,13 @@ pub fn keygen(sk_seed: &[u8; N], pk_seed: &[u8; N]) -> ([u8; N], [u8; LOCK_ARGS_
     let mut pk_nodes = [[0u8; N]; L];
 
     for (i, slot) in pk_nodes.iter_mut().enumerate() {
-        let sk_i = derive_sk_node(sk_seed, &base, &mut adrs, i as u32);
+        #[allow(unused_mut)]
+        let mut sk_i = derive_sk_node(sk_seed, &base, &mut adrs, i as u32);
         adrs.set_type_and_clear(SF_WOTS_HASH);
         adrs.set_chain_address(i as u32);
         *slot = chain(&sk_i, 0, (W - 1) as u8, &base, &mut adrs);
+        #[cfg(feature = "zeroize")]
+        zeroize::Zeroize::zeroize(&mut sk_i);
     }
 
     let pk_root = compress_pk(&pk_nodes, &base, &mut adrs);
@@ -220,10 +223,13 @@ pub fn sign_with_randomizer(
 
     let mut offset = R_LEN + 4;
     for (i, &digit) in digits.iter().enumerate() {
-        let sk_i = derive_sk_node(sk_seed, &base, &mut adrs, i as u32);
+        #[allow(unused_mut)]
+        let mut sk_i = derive_sk_node(sk_seed, &base, &mut adrs, i as u32);
         adrs.set_type_and_clear(SF_WOTS_HASH);
         adrs.set_chain_address(i as u32);
         let node = chain(&sk_i, 0, digit, &base, &mut adrs);
+        #[cfg(feature = "zeroize")]
+        zeroize::Zeroize::zeroize(&mut sk_i);
         sig[offset..offset + N].copy_from_slice(&node);
         offset += N;
     }

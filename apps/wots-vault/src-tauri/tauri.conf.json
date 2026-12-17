@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "WOTS One-Off Vault",
-  "version": "0.2.1",
-  "identifier": "org.nervos.wotsvault",
+  "productName": "WOOV",
+  "version": "0.2.2",
+  "identifier": "org.nervos.woov",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "WOTS One-Off Vault",
+        "title": "WOOV — WOTS One-Off Vault",
         "width": 1280,
         "height": 860,
         "minWidth": 960,

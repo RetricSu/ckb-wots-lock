@@ -81,6 +81,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             "0x9e348a10c4f82e71b30562d917440bc1f02a63d8e71a99c3810644a9c2817f04",
           pkRootHex: "0xf02a63d8e71a99c3810644a9c2817f04",
           pubSeedHex: "0x9e348a10c4f82e71b30562d917440bc1",
+          hasSecretKey: true,
           burnRecord: null,
         },
         address:
@@ -103,6 +104,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             "0x3c91a47d2f0e8815b4c2619e08d37f12a7e5c0139b4f218c6e0d33a18f2b9c71",
           pkRootHex: "0xa7e5c0139b4f218c6e0d33a18f2b9c71",
           pubSeedHex: "0x3c91a47d2f0e8815b4c2619e08d37f12",
+          hasSecretKey: true,
           burnRecord: null,
         },
         address:
@@ -123,6 +125,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             "0x58b0e2194f1c73a8d6029e4f11c8a530d9e471b23a08fc551e92a077b3d6e19a",
           pkRootHex: "0xd9e471b23a08fc551e92a077b3d6e19a",
           pubSeedHex: "0x58b0e2194f1c73a8d6029e4f11c8a530",
+          hasSecretKey: false,
           burnRecord: {
             index: 2,
             messageDigestHex: PREVIEW_DIGEST_A,
@@ -170,6 +173,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             "0x8177fa20c3b905e4192a4c8d30e1b57249a203e8c6712d9504b8fa12c70e33d8",
           pkRootHex: "0x49a203e8c6712d9504b8fa12c70e33d8",
           pubSeedHex: "0x8177fa20c3b905e4192a4c8d30e1b572",
+          hasSecretKey: false,
           burnRecord: {
             index: 3,
             messageDigestHex: PREVIEW_DIGEST_B,
@@ -213,6 +217,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             "0x11c48f20e7395a0bc621d8e4790f12a54b608e33d92a7c185e40f91b2c683d04",
           pubSeedHex:
             "0x90a1c7b2f834e61509c3d418e7b2a560f13d8274c90e6a1583b72f40d619c8e2",
+          hasSecretKey: true,
           burnRecord: null,
         },
         address:
@@ -232,10 +237,12 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
 export function previewToSnapshot(
   items: PreviewVaultState[],
 ): WalletSnapshot {
+  const vaults = items.map((v) => v.info);
+  const activeSecretCount = vaults.filter((v) => v.hasSecretKey).length;
   return {
-    masterSeedHex:
-      "0x6b2f94c018d3e7a455b02c891f7a3e649d108c2b7e5f4a901c83e6d520b4f819",
-    vaults: items.map((v) => v.info),
+    vaults,
+    activeSecretCount,
+    burnedKeyCount: vaults.length - activeSecretCount,
   };
 }
 

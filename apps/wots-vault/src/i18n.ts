@@ -37,12 +37,47 @@ export interface Translations {
     switchToLight: string;
     switchToDark: string;
     languageSwitchTitle: string;
+    lockVaultTitle: string;
+  };
+  auth: {
+    brandSubtitle: string;
+    securityBadge: string;
+    tabCreate: string;
+    tabUnlock: string;
+    tabImport: string;
+    createTitle: string;
+    createSub: string;
+    unlockTitle: string;
+    unlockSub: string;
+    importTitle: string;
+    importSub: string;
+    passphraseLabel: string;
+    passphrasePlaceholder: string;
+    confirmLabel: string;
+    confirmPlaceholder: string;
+    createBtn: string;
+    unlockBtn: string;
+    backupFileLabel: string;
+    chooseFileBtn: string;
+    backupPastePlaceholder: string;
+    importBtn: string;
+    passphraseTooShort: string;
+    passphraseMismatch: string;
+    missingBackupErr: string;
+    creatingBusy: string;
+    unlockingBusy: string;
+    importingBusy: string;
+    createdOk: string;
+    unlockedOk: string;
+    importedOk: string;
+    lockedOk: string;
   };
   badge: {
     funded: string;
     unused: string;
     pending: string;
     burned: string;
+    keyErased: string;
   };
   hero: {
     vaultName: (index: number) => string;
@@ -102,13 +137,20 @@ export interface Translations {
     feePayerPlaceholder: string;
     feePayerConfigured: (addr: string) => string;
     feePayerNotConfigured: string;
-    masterSeedTitle: string;
-    reveal: string;
-    hide: string;
-    importResetTitle: string;
-    importResetSub: string;
-    importBtn: string;
-    resetBtn: string;
+    keystoreTitle: string;
+    keystoreSub: (active: number, burned: number) => string;
+    keystoreCipher: string;
+    exportBackupBtn: string;
+    importBackupBtn: string;
+    lockNowBtn: string;
+    changePassTitle: string;
+    changePassSub: string;
+    currPassPlaceholder: string;
+    newPassPlaceholder: string;
+    confirmPassPlaceholder: string;
+    changePassBtn: string;
+    importModalTitle: string;
+    importModalSub: string;
   };
   receive: {
     dialogAria: string;
@@ -183,10 +225,9 @@ export interface Translations {
     previewBumpOk: (status: string, bytes: number, fee: string) => string;
     bumpingFeeBusy: (fee: string) => string;
     bumpSuccessOk: (status: string, hash: string, cycles: string) => string;
-    importingSeed: string;
-    importSeedOk: string;
-    resettingSeed: string;
-    resetSeedOk: string;
+    backupExportedOk: (filename: string) => string;
+    changingPassBusy: string;
+    passChangedOk: string;
   };
   inspector: {
     title: string;
@@ -297,19 +338,56 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       switchToLight: "Light theme",
       switchToDark: "Dark theme",
       languageSwitchTitle: "Switch language (EN / 中文)",
+      lockVaultTitle: "Lock WOOV keystore",
+    },
+    auth: {
+      brandSubtitle: "WOTS One-Off Vault · Post-Quantum CKB Custody",
+      securityBadge: "Argon2id + AES-256-GCM · Rust-Only Keys · True Cryptographic Burn",
+      tabCreate: "New Keystore",
+      tabUnlock: "Unlock",
+      tabImport: "Import .woov",
+      createTitle: "Protect Your One-Off Vaults",
+      createSub:
+        "Set a passphrase to encrypt vault secret keys locally (~/.woov/keystore.enc, 0600). Secret keys never enter the WebView, and spent vault keys are permanently erased on disk.",
+      unlockTitle: "Unlock WOOV Keystore",
+      unlockSub:
+        "Enter your passphrase to decrypt active WOTS signing keys into Rust memory (`RLIMIT_CORE=0`, `zeroize`).",
+      importTitle: "Restore Encrypted .woov Backup",
+      importSub: "Select or paste an encrypted `.woov` backup file and enter its passphrase.",
+      passphraseLabel: "Keystore Passphrase (min 8 chars)",
+      passphrasePlaceholder: "Enter strong passphrase...",
+      confirmLabel: "Confirm Passphrase",
+      confirmPlaceholder: "Re-enter passphrase...",
+      createBtn: "Create Encrypted Keystore",
+      unlockBtn: "Unlock WOOV",
+      backupFileLabel: "Encrypted .woov Backup",
+      chooseFileBtn: "Choose .woov File",
+      backupPastePlaceholder: 'Paste encrypted `.woov` JSON backup (`"format": "woov-keystore"`)...',
+      importBtn: "Decrypt & Restore Backup",
+      passphraseTooShort: "Passphrase must be at least 8 characters",
+      passphraseMismatch: "Passphrases do not match",
+      missingBackupErr: "Select or paste an encrypted .woov backup first",
+      creatingBusy: "Deriving Argon2id key & creating encrypted keystore...",
+      unlockingBusy: "Deriving Argon2id key & decrypting keystore...",
+      importingBusy: "Verifying & restoring encrypted .woov backup...",
+      createdOk: "Created encrypted WOOV keystore",
+      unlockedOk: "WOOV keystore unlocked",
+      importedOk: "Restored encrypted .woov backup",
+      lockedOk: "WOOV keystore locked & memory zeroized",
     },
     badge: {
       funded: "Ready",
       unused: "Unused",
       pending: "Pending",
       burned: "Burned",
+      keyErased: "Key Erased",
     },
     hero: {
       vaultName: (i) => `Vault #${i}`,
       unusedSub: "Fresh one-off post-quantum address · Not funded yet",
       fundedSub: (cells) => `${cells} Live Cell${cells === 1 ? "" : "s"} · Single-spend sweep only`,
-      burnedPendingSub: "Signed & broadcast · Confirming (RBF fee bump supported)",
-      burnedConfirmedSub: "Signed & private key burned · Funds swept",
+      burnedPendingSub: "Signed & key cryptographically erased · Confirming (RBF supported)",
+      burnedConfirmedSub: "Signed & secret key cryptographically erased · Funds swept",
       send: "Send",
       receive: "Receive",
       speedUp: "Speed Up",
@@ -364,14 +442,22 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       feePayerPlaceholder: "0x... (optional Secp256k1 private key)",
       feePayerConfigured: (addr) => `Active: ${addr}`,
       feePayerNotConfigured: "Not configured (standalone Vault Self-Paid active)",
-      masterSeedTitle: "Master Seed (32 B)",
-      reveal: "Reveal",
-      hide: "Hide",
-      importResetTitle: "Import or Reset Master Seed",
-      importResetSub:
-        "Replacing the local seed does not sync burn records from another device; use carefully",
-      importBtn: "Import",
-      resetBtn: "Regenerate",
+      keystoreTitle: "Encrypted Per-Vault Keystore",
+      keystoreSub: (active, burned) =>
+        `Argon2id + AES-256-GCM (0600) · ${active} active key${active === 1 ? "" : "s"}, ${burned} cryptographically erased`,
+      keystoreCipher: "AES-256-GCM + zeroize",
+      exportBackupBtn: "Export .woov Backup",
+      importBackupBtn: "Import .woov",
+      lockNowBtn: "Lock WOOV",
+      changePassTitle: "Change Keystore Passphrase",
+      changePassSub: "Re-encrypts ~/.woov/keystore.enc with a new Argon2id salt & AES-GCM nonce",
+      currPassPlaceholder: "Current passphrase",
+      newPassPlaceholder: "New passphrase (min 8 chars)",
+      confirmPassPlaceholder: "Confirm new passphrase",
+      changePassBtn: "Update Passphrase",
+      importModalTitle: "Import Encrypted .woov Backup",
+      importModalSub:
+        "Replaces the local keystore after verifying decryption with the backup's passphrase.",
     },
     receive: {
       dialogAria: "Receive Address",
@@ -432,8 +518,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       connecting: (net) => `Connecting to ${net}...`,
       syncPreviewOk: (tip) => `Synced preview chain state (Tip #${tip})`,
       syncingChain: "Syncing on-chain state...",
-      creatingVault: "Deriving new one-off vault...",
-      createdVaultOk: (i) => `Created one-off Vault #${i}`,
+      creatingVault: "Generating independent one-off vault...",
+      createdVaultOk: (i) => `Created isolated one-off Vault #${i}`,
       enterDestErr: "Please enter a recipient address",
       preparingTx: "Building transaction and signing digest...",
       vaultBurnedErr: "Vault is already burned; double-signing is blocked.",
@@ -454,10 +540,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       bumpingFeeBusy: (fee) =>
         `Reusing frozen signature to bump miner fee to ${fee} shannons...`,
       bumpSuccessOk: (st, hash, cycles) => `RBF bump succeeded (${st}): ${hash} (${cycles} cycles)`,
-      importingSeed: "Importing Master Seed...",
-      importSeedOk: "Imported Master Seed and rebuilt derived vault views",
-      resettingSeed: "Generating new random Master Seed...",
-      resetSeedOk: "Generated new wallet Master Seed",
+      backupExportedOk: (filename) => `Exported encrypted backup: ${filename}`,
+      changingPassBusy: "Re-encrypting keystore with new Argon2id passphrase...",
+      passChangedOk: "Keystore passphrase updated",
     },
     inspector: {
       title: "WOTS Verification Walkthrough",
@@ -571,19 +656,56 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       switchToLight: "浅色外观",
       switchToDark: "深色外观",
       languageSwitchTitle: "切换界面语言（EN / 中文）",
+      lockVaultTitle: "锁定 WOOV 密钥库",
+    },
+    auth: {
+      brandSubtitle: "WOOV · WOTS One-Off Vault 抗量子一次性金库",
+      securityBadge: "Argon2id + AES-256-GCM · Rust 纯后端隔离 · 真·密码学销毁",
+      tabCreate: "创建密钥库",
+      tabUnlock: "解锁金库",
+      tabImport: "导入 .woov 备份",
+      createTitle: "为 WOOV 设置加密保护密码",
+      createSub:
+        "所有一次性私钥以独立随机数生成并用 Argon2id + AES-256-GCM 加密存盘（~/.woov/keystore.enc，权限 0600），绝不进入前端 WebView；签发即从加密库物理擦除。",
+      unlockTitle: "解锁 WOOV 加密密钥库",
+      unlockSub:
+        "输入密码，仅在 Rust 后端内存中解密可用签名密钥（已禁用 core dump，签完即 zeroize 清零）。",
+      importTitle: "恢复加密 .woov 密钥库备份",
+      importSub: "选择或粘贴加密的 `.woov` 备份文件，并输入对应的解密密码。",
+      passphraseLabel: "金库密码（至少 8 位）",
+      passphrasePlaceholder: "请输入高强度密码...",
+      confirmLabel: "确认密码",
+      confirmPlaceholder: "再次输入密码...",
+      createBtn: "创建加密密钥库",
+      unlockBtn: "解锁进入 WOOV",
+      backupFileLabel: "加密 .woov 备份",
+      chooseFileBtn: "选择 .woov 文件",
+      backupPastePlaceholder: '粘贴加密 `.woov` JSON 备份（`"format": "woov-keystore"`）...',
+      importBtn: "验证解密并恢复",
+      passphraseTooShort: "密码长度至少需要 8 位字符",
+      passphraseMismatch: "两次输入的密码不一致",
+      missingBackupErr: "请先选择或粘贴加密的 .woov 备份内容",
+      creatingBusy: "正在派生 Argon2id 密钥并创建加密库...",
+      unlockingBusy: "正在校验密码并解密密钥库...",
+      importingBusy: "正在验证并恢复加密 .woov 备份...",
+      createdOk: "已创建加密 WOOV 密钥库",
+      unlockedOk: "WOOV 密钥库已解锁",
+      importedOk: "已解密并恢复 .woov 备份",
+      lockedOk: "WOOV 已锁定，内存密钥已 zeroize 清零",
     },
     badge: {
       funded: "可用",
       unused: "待注资",
       pending: "确认中",
       burned: "已归档",
+      keyErased: "私钥已擦除",
     },
     hero: {
       vaultName: (i) => `保险库 #${i}`,
       unusedSub: "全新一次性量子地址 · 尚未接收资金",
       fundedSub: (cells) => `${cells} 个 Live Cell · 一次性私钥仅允许扫空 1 次`,
-      burnedPendingSub: "已签名广播 · 等待打包确认（支持免重签加速）",
-      burnedConfirmedSub: "已签发并销毁私钥 · 资金已转出",
+      burnedPendingSub: "已签发且私钥已从加密库物理擦除 · 确认中（支持 RBF 提费）",
+      burnedConfirmedSub: "已签发且私钥已从加密库物理擦除 · 资金已转出",
       send: "发送",
       receive: "收款",
       speedUp: "加速交易",
@@ -637,13 +759,21 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       feePayerPlaceholder: "0x...（可选，留空即可独立运行）",
       feePayerConfigured: (addr) => `当前地址：${addr}`,
       feePayerNotConfigured: "未配置（默认使用独立自付模式 All 0x00）",
-      masterSeedTitle: "Master Seed (32 B)",
-      reveal: "显示",
-      hide: "隐藏",
-      importResetTitle: "导入或重置 Master Seed",
-      importResetSub: "覆盖本地种子不会同步异机已销毁的 WOTS 记录，请谨慎操作",
-      importBtn: "导入",
-      resetBtn: "重新生成",
+      keystoreTitle: "Per-Vault 加密密钥库与物理销毁",
+      keystoreSub: (active, burned) =>
+        `Argon2id + AES-256-GCM (0600) · ${active} 把可用密钥，${burned} 把已物理擦除`,
+      keystoreCipher: "AES-256-GCM + zeroize",
+      exportBackupBtn: "导出 .woov 备份",
+      importBackupBtn: "导入 .woov",
+      lockNowBtn: "立即锁定",
+      changePassTitle: "修改密钥库密码",
+      changePassSub: "生成全新 Argon2id 盐值与 AES-GCM 随机数重新加密 ~/.woov/keystore.enc",
+      currPassPlaceholder: "当前密码",
+      newPassPlaceholder: "新密码（至少 8 位）",
+      confirmPassPlaceholder: "确认新密码",
+      changePassBtn: "更新密码",
+      importModalTitle: "导入加密 .woov 备份",
+      importModalSub: "将先使用备份密码验证解密完整性，通过后原子覆盖本地密钥库。",
     },
     receive: {
       dialogAria: "收款地址",
@@ -703,8 +833,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       connecting: (net) => `正在连接 ${net}...`,
       syncPreviewOk: (tip) => `已同步最新链上视图 (Tip #${tip})`,
       syncingChain: "正在同步链上状态...",
-      creatingVault: "正在派生新的 One-Off 保险库...",
-      createdVaultOk: (i) => `已新建一次性保险库 #${i}`,
+      creatingVault: "正在生成独立随机 One-Off 保险库...",
+      createdVaultOk: (i) => `已新建独立随机保险库 #${i}`,
       enterDestErr: "请先输入收款地址",
       preparingTx: "正在构造交易与签名摘要...",
       vaultBurnedErr: "保险库已归档，拒绝二次签名。",
@@ -724,10 +854,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `交易加速成功 (${st})！复用同一份 ${bytes} B 冻结签名，矿工费提升至 ${fee} shannons。`,
       bumpingFeeBusy: (fee) => `正在复用冻结签名将矿工费提升至 ${fee} shannons...`,
       bumpSuccessOk: (st, hash, cycles) => `交易加速成功 (${st})：${hash}（${cycles} cycles）`,
-      importingSeed: "正在导入 Master Seed...",
-      importSeedOk: "已导入 Master Seed 并重建保险库派生视图",
-      resettingSeed: "正在生成新随机 Master Seed...",
-      resetSeedOk: "已生成全新钱包种子",
+      backupExportedOk: (filename) => `已导出加密备份：${filename}`,
+      changingPassBusy: "正在使用新 Argon2id 密码重新加密密钥库...",
+      passChangedOk: "密钥库密码已更新",
     },
     inspector: {
       title: "WOTS 透明验签面板",

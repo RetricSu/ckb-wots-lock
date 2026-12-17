@@ -27,18 +27,26 @@ export interface BurnRecord {
   partialOutputShannons: string | null;
 }
 
+export interface KeystoreStatus {
+  initialized: boolean;
+  unlocked: boolean;
+  keystorePath: string;
+}
+
 export interface VaultInfo {
   index: number;
   variant: VaultVariant;
   lockArgsHex: string;
   pkRootHex: string;
   pubSeedHex: string;
+  hasSecretKey: boolean;
   burnRecord: BurnRecord | null;
 }
 
 export interface WalletSnapshot {
-  masterSeedHex: string;
   vaults: VaultInfo[];
+  activeSecretCount: number;
+  burnedKeyCount: number;
 }
 
 export interface DeploymentConfig {

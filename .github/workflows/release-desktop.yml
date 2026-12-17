@@ -1,4 +1,4 @@
-name: Release Desktop (WOTS One-Off Vault)
+name: Release Desktop (WOOV)
 
 on:
   push:
@@ -23,11 +23,11 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundles: deb,appimage
-            artifact: wots-vault-linux-x86_64
+            artifact: woov-linux-x86_64
           - os: macos-latest
             target: aarch64-apple-darwin
             bundles: dmg,app
-            artifact: wots-vault-macos-arm64
+            artifact: woov-macos-arm64
 
     steps:
       - name: Checkout repository
@@ -120,12 +120,12 @@ jobs:
           body: |
             ### macOS First-Launch Note (Gatekeeper)
 
-            These open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization, so macOS Gatekeeper may show `"WOTS One-Off Vault" is damaged and can't be opened` when downloaded via browser.
+            These open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization, so macOS Gatekeeper may show `"WOOV" is damaged and can't be opened` when downloaded via browser.
 
-            Drag `WOTS One-Off Vault.app` into `/Applications` and run once in Terminal:
+            Drag `WOOV.app` into `/Applications` and run once in Terminal:
 
             ```bash
-            xattr -cr "/Applications/WOTS One-Off Vault.app"
+            xattr -cr "/Applications/WOOV.app"
             ```
 
             ---
