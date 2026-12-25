@@ -3407,19 +3407,6 @@ export function App() {
                       </button>
                     ) : null}
 
-                    {!guardStatus.paired &&
-                      !guardStatus.needsHandover &&
-                      !guardStatus.recoveryPending && (
-                        <button
-                          type="button"
-                          className="ok-btn ok-btn-sm ok-btn-ghost"
-                          onClick={() => void handleStartHandover()}
-                          disabled={!!busyAction}
-                        >
-                          {t.guard.handoverBtn}
-                        </button>
-                      )}
-
                     <button
                       type="button"
                       className="ok-btn ok-btn-sm ok-btn-ghost"
@@ -3457,11 +3444,22 @@ export function App() {
                   <div className="ok-setting-label">
                     <strong>{t.guard.deviceNameLabel}</strong>
                     <span className="mono">
-                      {t.guard.deviceIdLabel}: {truncateMiddle(guardStatus.deviceId, 12, 8)} ·{" "}
-                      {t.guard.revisionLabel}: v{guardStatus.revision} ·{" "}
-                      {t.guard.pendingBackupsLabel}: {guardStatus.pendingBackupCount} ·{" "}
-                      {t.guard.unsyncedBurnsLabel}: {guardStatus.unsyncedBurnCount}
+                      {t.guard.deviceIdLabel}: {truncateMiddle(guardStatus.deviceId, 12, 8)} · v{guardStatus.revision}
                     </span>
+                    {(guardStatus.pendingBackupCount > 0 || guardStatus.unsyncedBurnCount > 0) && (
+                      <div className="guard-pending-chips">
+                        {guardStatus.pendingBackupCount > 0 && (
+                          <span className="ok-badge ok-badge-pending">
+                            {t.guard.pendingBackupsLabel}: {guardStatus.pendingBackupCount}
+                          </span>
+                        )}
+                        {guardStatus.unsyncedBurnCount > 0 && (
+                          <span className="ok-badge ok-badge-pending">
+                            {t.guard.unsyncedBurnsLabel}: {guardStatus.unsyncedBurnCount}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="ok-row-right">
                     <input
@@ -3537,31 +3535,51 @@ export function App() {
                   </div>
                 </details>
 
-                {(guardStatus.paired ||
-                  guardStatus.needsHandover ||
-                  guardStatus.needsResync ||
-                  guardStatus.recoveryPending) && (
-                  <div className="ok-setting-row">
-                    <div className="ok-setting-label">
-                      <strong>{t.guard.lostPhoneBtn}</strong>
-                      <span>{t.guard.lostPhoneWarn}</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="ok-btn ok-btn-sm ok-btn-danger"
-                      onClick={() => {
-                        setLostPhonePass("");
-                        setLostPhoneConfirmed(false);
-                        setLostPhoneChainSynced(false);
-                        setLostPhoneSyncedTip(null);
-                        setLostPhoneModalOpen(true);
-                      }}
-                    >
-                      <ShieldAlert size={13} />
-                      <span>{t.guard.lostPhoneBtn}</span>
-                    </button>
+                <details className="guard-advanced-details">
+                  <summary>{t.guard.advancedSettingsToggle}</summary>
+                  <div className="guard-advanced-body">
+                    {!guardStatus.needsHandover && (
+                      <div className="ok-setting-row guard-inline-setting-row">
+                        <div className="ok-setting-label">
+                          <strong>{t.guard.handoverBtn}</strong>
+                        </div>
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn-sm ok-btn-secondary"
+                          onClick={() => void handleStartHandover()}
+                          disabled={!!busyAction}
+                        >
+                          {t.guard.handoverBtn}
+                        </button>
+                      </div>
+                    )}
+                    {(guardStatus.paired ||
+                      guardStatus.needsHandover ||
+                      guardStatus.needsResync ||
+                      guardStatus.recoveryPending) && (
+                      <div className="ok-setting-row guard-inline-setting-row">
+                        <div className="ok-setting-label">
+                          <strong>{t.guard.lostPhoneBtn}</strong>
+                          <span>{t.guard.lostPhoneWarn}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn-sm ok-btn-danger"
+                          onClick={() => {
+                            setLostPhonePass("");
+                            setLostPhoneConfirmed(false);
+                            setLostPhoneChainSynced(false);
+                            setLostPhoneSyncedTip(null);
+                            setLostPhoneModalOpen(true);
+                          }}
+                        >
+                          <ShieldAlert size={13} />
+                          <span>{t.guard.lostPhoneBtn}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
+                </details>
               </section>
             )}
 
@@ -4364,7 +4382,24 @@ export function App() {
               </button>
             </div>
 
-            <p className="muted" style={{ margin: 0 }}>
+            <div className="guard-stepper">
+              <div className="guard-step-item">
+                <span className="guard-step-num">1</span>
+                <span>{t.guard.step1Scan}</span>
+              </div>
+              <span className="guard-step-arrow">→</span>
+              <div className="guard-step-item">
+                <span className="guard-step-num">2</span>
+                <span>{t.guard.step2Confirm}</span>
+              </div>
+              <span className="guard-step-arrow">→</span>
+              <div className="guard-step-item guard-step-item-primary">
+                <span className="guard-step-num">3</span>
+                <span>{t.guard.step3Code}</span>
+              </div>
+            </div>
+
+            <p className="muted guard-modal-sub">
               {guardModal.kind === "pair" &&
                 (guardModal.session.inlineEnvelopeIncluded
                   ? t.guard.modalPairSubInline
@@ -4374,31 +4409,18 @@ export function App() {
               {guardModal.kind === "handover" && t.guard.modalHandoverSub}
             </p>
 
-            {guardModal.kind === "pair" && !guardModal.session.inlineEnvelopeIncluded && (
-              <div className="ok-inline-info">
-                <button
-                  type="button"
-                  className="ok-btn ok-btn-sm ok-btn-secondary"
-                  onClick={() => void handleExportBackup()}
-                >
-                  <Download size={13} />
-                  <span>{t.guard.exportBaseFirstBtn}</span>
-                </button>
-              </div>
-            )}
-
             <div className="ok-qr-center">
               <QrCodeBox
                 value={guardModal.session.uri}
-                size={356}
+                size={324}
                 label={`Mobile Guard ${guardModal.kind.toUpperCase()} QR`}
                 copyLabel={t.guard.copyUriBtn}
                 copiedLabel={t.common.copied}
                 errorTitle={t.guard.qrTooBigTitle}
                 errorHint={t.guard.qrTooBigHint}
               />
-              <div className="ok-row-right">
-                <span className="ok-badge ok-badge-muted num-tabular">
+              <div className="ok-row-right guard-qr-meta-row">
+                <span className="guard-rev-hint mono num-tabular">
                   Rev v{guardModal.session.revision}
                 </span>
                 <CopyButton
@@ -4407,6 +4429,16 @@ export function App() {
                   copiedLabel={t.common.copied}
                   compact
                 />
+                {guardModal.kind === "pair" && !guardModal.session.inlineEnvelopeIncluded && (
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn-sm ok-btn-secondary"
+                    onClick={() => void handleExportBackup()}
+                  >
+                    <Download size={13} />
+                    <span>{t.guard.exportBaseFirstBtn}</span>
+                  </button>
+                )}
               </div>
             </div>
 

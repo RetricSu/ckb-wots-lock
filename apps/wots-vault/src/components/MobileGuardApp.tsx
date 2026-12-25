@@ -94,7 +94,22 @@ export function MobileGuardApp() {
   const [issuedCode, setIssuedCode] = useState<IssuedCodeState | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [howToOpen, setHowToOpen] = useState<boolean>(() => !guardState.paired);
+  const [howToOpen, setHowToOpen] = useState<boolean>(false);
+  const [codeForScanSeq, setCodeForScanSeq] = useState<number | null>(null);
+  const codeCardRef = useRef<HTMLElement | null>(null);
+  const scannerCardRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!issuedCode) {
+      setCodeForScanSeq(null);
+      return;
+    }
+    setCodeForScanSeq(scanSeq);
+    const raf = requestAnimationFrame(() => {
+      codeCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [issuedCode, scanSeq]);
 
   const storageUsedBytes = useMemo(() => {
     try {
@@ -130,6 +145,15 @@ export function MobileGuardApp() {
     scanIdRef.current += 1;
     setPendingScan(null);
   }, []);
+
+  const handleScanNext = useCallback(() => {
+    setIssuedCode(null);
+    dismissScan();
+    setUriInput("");
+    requestAnimationFrame(() => {
+      scannerCardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, [dismissScan]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -355,6 +379,7 @@ export function MobileGuardApp() {
 
         setPendingScan(parsed);
         pendingScanRef.current = parsed;
+        setUriInput("");
 
         // Idempotent auto-display of already-persisted codes ALSO runs inside the cross-tab
         // exclusive Web Lock and re-reads localStorage inside the lock. Without Web Locks this
@@ -1186,7 +1211,7 @@ export function MobileGuardApp() {
             </div>
             <p>{storageError}</p>
             <p className="ok-row-sub">{t.mobile.storageSelfRescueHint}</p>
-            <div className="mg-util-row">
+            <div className="mg-inline-actions">
               <button type="button" className="ok-btn ok-btn-sm ok-btn-amber" onClick={handleExportGuardState}>
                 <Download size={12} />
                 <span>{t.mobile.exportStateBtn}</span>
@@ -1218,121 +1243,9 @@ export function MobileGuardApp() {
           </div>
         )}
 
-        {/* How-to-use guide (explains why system Camera app cannot be used directly) */}
-        <details
-          className="mg-card mg-howto-card"
-          open={howToOpen}
-          onToggle={(e) => setHowToOpen(e.currentTarget.open)}
-        >
-          <summary className="mg-howto-summary">{t.mobile.howToUseTitle}</summary>
-          <ol className="mg-howto-list">
-            <li>{t.mobile.howToUseStep1}</li>
-            <li>{t.mobile.howToUseStep2}</li>
-            <li>{t.mobile.howToUseStep3}</li>
-            <li>{t.mobile.howToUseStep4}</li>
-          </ol>
-        </details>
-
-        {/* Persistent Status & Shadow Backup Card */}
-        <section className="mg-card">
-          <div className="mg-status-top">
-            <div className="ok-account-line">
-              <span className={`ok-badge ${guardState.paired ? "ok-badge-funded" : "ok-badge-unused"}`}>
-                <ShieldCheck size={12} />
-                {guardState.paired ? t.mobile.statusPaired : t.mobile.statusUnpaired}
-              </span>
-              <span className="ok-badge ok-badge-muted num-tabular">
-                Rev v{guardState.revision}
-              </span>
-            </div>
-            <div className="ok-row-sub mono">
-              {guardState.paired && guardState.activeDeviceId
-                ? `${guardState.activeDeviceName} (${truncateMiddle(guardState.activeDeviceId, 8, 6)})`
-                : t.mobile.noActivePc}
-            </div>
-          </div>
-
-          <div className="mg-stats-grid num-tabular">
-            <div className="mg-stat-box">
-              <span className="metric-label">{t.mobile.statPatches}</span>
-              <strong className="metric-value">{patchCount}</strong>
-            </div>
-            <div className="mg-stat-box">
-              <span className="metric-label">{t.mobile.statApproved}</span>
-              <strong className="metric-value">{approvedCount}</strong>
-            </div>
-            <div className="mg-stat-box">
-              <span className="metric-label">{t.mobile.statBurned}</span>
-              <strong className="metric-value">{burnedCount}</strong>
-            </div>
-          </div>
-
-          <div className="ok-row-sub num-tabular" style={{ fontSize: 11 }}>
-            {t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
-          </div>
-
-          <button
-            type="button"
-            className={`ok-btn ok-btn-rect ok-btn-full ${
-              guardState.unsavedChanges > 0 ? "ok-btn-amber" : "ok-btn-secondary"
-            }`}
-            disabled={!guardState.baseEnvelope}
-            onClick={() => void handleSaveShadowBackup()}
-          >
-            <Download size={15} />
-            <span>{t.mobile.saveShadowBtn}</span>
-            {guardState.unsavedChanges > 0 && (
-              <span className="ok-badge ok-badge-pending num-tabular">
-                {t.mobile.saveShadowUnsaved(guardState.unsavedChanges)}
-              </span>
-            )}
-          </button>
-
-          <div className="ok-inline-info">
-            <span>{t.mobile.itpWarning}</span>
-          </div>
-
-          <div className="mg-util-row">
-            <label className="ok-chip" style={{ cursor: "pointer" }}>
-              <FileUp size={11} style={{ marginRight: 4 }} />
-              {t.mobile.attachBaseBtn}
-              <input
-                type="file"
-                accept=".woov,.json,application/json"
-                style={{ display: "none" }}
-                onChange={(e) => void handleAttachBaseEnvelopeStandalone(e)}
-              />
-            </label>
-            <button type="button" className="ok-chip" onClick={handleExportGuardState}>
-              <Download size={11} style={{ marginRight: 4 }} />
-              {t.mobile.exportStateBtn}
-            </button>
-            <label className="ok-chip" style={{ cursor: "pointer" }}>
-              <Upload size={11} style={{ marginRight: 4 }} />
-              {t.mobile.importStateBtn}
-              <input
-                type="file"
-                accept=".json,application/json"
-                style={{ display: "none" }}
-                onChange={(e) => void handleImportGuardState(e)}
-              />
-            </label>
-            {guardState.previousBinding && (
-              <button type="button" className="ok-chip" onClick={() => void handleUndoHandover()}>
-                <RotateCcw size={11} style={{ marginRight: 4 }} />
-                {t.mobile.undoHandoverBtn}
-              </button>
-            )}
-            <button type="button" className="ok-chip" onClick={() => void handleResetGuard()}>
-              <RotateCcw size={11} style={{ marginRight: 4 }} />
-              {t.mobile.resetGuardBtn}
-            </button>
-          </div>
-        </section>
-
-        {/* Issued 6-Digit Code Card */}
+        {/* Issued 6-Digit Code Card — pinned near the top so it is always easy to find */}
         {issuedCode && (
-          <section className="mg-card mg-code-card" aria-live="polite">
+          <section ref={codeCardRef} className="mg-card mg-code-card" aria-live="polite">
             <div className="mg-code-head">
               <span className="ok-badge ok-badge-funded">{t.mobile.codeCardTitle(issuedCode.domain)}</span>
               <span className="ok-row-sub">{issuedCode.subtitle}</span>
@@ -1351,20 +1264,89 @@ export function MobileGuardApp() {
               />
               <button
                 type="button"
-                className="ok-btn ok-btn-sm ok-btn-ghost"
-                onClick={() => {
-                  setIssuedCode(null);
-                  dismissScan();
-                }}
+                className="ok-btn ok-btn-sm ok-btn-secondary"
+                onClick={handleScanNext}
               >
-                {t.mobile.dismissBtn}
+                {t.mobile.scanNextBtn}
               </button>
             </div>
           </section>
         )}
 
+        {/* Scanner Card — primary entry point, visible on first screen */}
+        <section ref={scannerCardRef} className="mg-card mg-scanner-card">
+          <div className="ok-sheet-head">
+            <h2 className="ok-sheet-title">{t.mobile.scannerTitle}</h2>
+          </div>
+
+          <div className="mg-scan-btns">
+            {!cameraActive ? (
+              <button
+                type="button"
+                className="ok-btn ok-btn-rect ok-btn-primary"
+                onClick={() => void startCamera()}
+              >
+                <Camera size={15} />
+                <span>{t.mobile.startCameraBtn}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ok-btn ok-btn-rect ok-btn-danger"
+                onClick={stopCamera}
+              >
+                <CameraOff size={15} />
+                <span>{t.mobile.stopCameraBtn}</span>
+              </button>
+            )}
+
+            <label className="ok-btn ok-btn-rect ok-btn-secondary" style={{ cursor: "pointer" }}>
+              <ImageIcon size={15} />
+              <span>{t.mobile.scanPhotoBtn}</span>
+              <input
+                type="file"
+                accept="image/*"
+                capture="environment"
+                style={{ display: "none" }}
+                onChange={handlePhotoSelected}
+              />
+            </label>
+          </div>
+
+          {cameraActive && (
+            <div className="mg-camera-box">
+              <video ref={videoRef} playsInline muted className="mg-video" />
+              <canvas ref={canvasRef} style={{ display: "none" }} />
+            </div>
+          )}
+
+          <div className="ok-field mg-paste-field">
+            <textarea
+              className="ok-textarea"
+              rows={2}
+              placeholder={t.mobile.pastePlaceholder}
+              value={uriInput}
+              onChange={(e) => setUriInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="ok-btn ok-btn-sm ok-btn-secondary"
+              disabled={!uriInput.trim()}
+              onClick={() => void handleDecodedUri(uriInput)}
+            >
+              {t.mobile.processUriBtn}
+            </button>
+          </div>
+        </section>
+
         {/* Active Scan Handler Card */}
-        {pendingScan && (
+        {pendingScan &&
+          (issuedCode && codeForScanSeq === scanSeq ? (
+            <section className="mg-card mg-completed-card" aria-live="polite">
+              <CheckCircle2 size={20} className="mg-completed-icon" />
+              <div className="mg-completed-text">{t.mobile.codeReadyHint}</div>
+            </section>
+          ) : (
           <section className="mg-card">
             <ErrorBoundary
               resetKey={scanSeq}
@@ -1431,34 +1413,20 @@ export function MobileGuardApp() {
                       </span>
                     </div>
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.guard.deviceIdLabel}</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.deviceId, 12, 8)}
-                      </span>
-                    </div>
-                    <div className="ok-receipt-row">
                       <span className="ok-receipt-k">{t.guard.revisionLabel}</span>
                       <span className="ok-receipt-v num-tabular">v{p.rev}</span>
                     </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Keystore Digest</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.keystoreDigestHex, 12, 8)}
-                      </span>
-                    </div>
                   </div>
 
-                  {p.inlineEnvelope ? (
-                    <div className="woov-sec-pill">
-                      <CheckCircle2 size={14} />
-                      <span>{t.mobile.pairInlineOk}</span>
+                  {p.inlineEnvelope || pairDigestOk ? (
+                    <div className="mg-ok-strip">
+                      <CheckCircle2 size={16} />
+                      <span>{p.inlineEnvelope ? t.mobile.pairInlineOk : t.mobile.pairBaseMatched}</span>
                     </div>
                   ) : (
-                    <div className="ok-inline-info" style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
-                      <span>
-                        {pairDigestOk ? t.mobile.pairBaseMatched : t.mobile.pairNeedBase}
-                      </span>
-                      <div className="mg-util-row">
+                    <div className="mg-base-needed-box">
+                      <span>{t.mobile.pairNeedBase}</span>
+                      <div className="mg-inline-actions">
                         <button
                           type="button"
                           className="ok-btn ok-btn-sm ok-btn-secondary"
@@ -1482,6 +1450,22 @@ export function MobileGuardApp() {
                       </div>
                     </div>
                   )}
+
+                  <details className="mg-tech-details">
+                    <summary>{t.mobile.showTechDetails}</summary>
+                    <div className="ok-receipt" style={{ marginTop: 6 }}>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">{t.guard.deviceIdLabel}</span>
+                        <span className="ok-receipt-v mono">{truncateMiddle(p.deviceId, 12, 8)}</span>
+                      </div>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">Keystore Digest</span>
+                        <span className="ok-receipt-v mono">
+                          {truncateMiddle(p.keystoreDigestHex, 12, 8)}
+                        </span>
+                      </div>
+                    </div>
+                  </details>
 
                   <button
                     type="button"
@@ -1587,34 +1571,47 @@ export function MobileGuardApp() {
                     </button>
                   </div>
 
-                  {isIdempotent && (
-                    <div className="ok-inline-info">
-                      <span>{t.mobile.backupIdempotentNote}</span>
-                    </div>
-                  )}
+                  <div className="mg-ok-strip">
+                    <CheckCircle2 size={16} />
+                    <span>{t.mobile.backupAuthOk}</span>
+                  </div>
 
                   <div className="ok-receipt">
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Vault</span>
+                      <span className="ok-receipt-k">{t.mobile.vaultLabel}</span>
                       <span className="ok-receipt-v">
-                        #{p.index} ({p.variant})
+                        <strong>#{p.index}</strong> · {p.variant === "wots-c" ? "WOTS+C" : "WOTS+"}
                       </span>
                     </div>
                     <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">lock_args</span>
-                      <span className="ok-receipt-v mono">{truncateMiddle(p.lockArgsHex, 12, 8)}</span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Content Hash</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.contentHashHex, 12, 8)}
+                      <span className="ok-receipt-k">{t.mobile.activePc}</span>
+                      <span className="ok-receipt-v">
+                        {guardState.activeDeviceName || t.mobile.statusPaired}
                       </span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Revision</span>
-                      <span className="ok-receipt-v num-tabular">v{p.rev}</span>
                     </div>
                   </div>
+
+                  {isIdempotent && <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.backupIdempotentNote}</p>}
+
+                  <details className="mg-tech-details">
+                    <summary>{t.mobile.showTechDetails}</summary>
+                    <div className="ok-receipt" style={{ marginTop: 6 }}>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">lock_args</span>
+                        <span className="ok-receipt-v mono">{truncateMiddle(p.lockArgsHex, 12, 8)}</span>
+                      </div>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">Content Hash</span>
+                        <span className="ok-receipt-v mono">
+                          {truncateMiddle(p.contentHashHex, 12, 8)}
+                        </span>
+                      </div>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">Revision</span>
+                        <span className="ok-receipt-v num-tabular">v{p.rev}</span>
+                      </div>
+                    </div>
+                  </details>
 
                   <button
                     type="button"
@@ -1734,19 +1731,25 @@ export function MobileGuardApp() {
                         {Number(p.feeShannons).toLocaleString()} shannons
                       </span>
                     </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.send.receiptScheme}</span>
-                      <span className="ok-receipt-v">
-                        {p.variant} · {p.sighashMode === "partial" ? "Partial 0x01" : "All 0x00"}
-                      </span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.send.receiptDigest}</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.sighashDigestHex, 12, 10)}
-                      </span>
-                    </div>
                   </div>
+
+                  <details className="mg-tech-details">
+                    <summary>{t.mobile.showTechDetails}</summary>
+                    <div className="ok-receipt" style={{ marginTop: 6 }}>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">{t.send.receiptScheme}</span>
+                        <span className="ok-receipt-v">
+                          {p.variant} · {p.sighashMode === "partial" ? "Partial 0x01" : "All 0x00"}
+                        </span>
+                      </div>
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">{t.send.receiptDigest}</span>
+                        <span className="ok-receipt-v mono">
+                          {truncateMiddle(p.sighashDigestHex, 12, 10)}
+                        </span>
+                      </div>
+                    </div>
+                  </details>
 
                   {!isIdempotent && (
                     <>
@@ -1991,73 +1994,131 @@ export function MobileGuardApp() {
             })()}
             </ErrorBoundary>
           </section>
-        )}
+          ))}
 
-        {/* Scanner Card */}
-        <section className="mg-card">
-          <div className="ok-sheet-head">
-            <h2 className="ok-sheet-title">{t.mobile.scannerTitle}</h2>
+        {/* Compact Status & Shadow Backup Card */}
+        <section className="mg-card mg-status-card">
+          <div className="mg-status-row">
+            <div className="ok-account-line">
+              <span className={`ok-badge ${guardState.paired ? "ok-badge-funded" : "ok-badge-unused"}`}>
+                <ShieldCheck size={12} />
+                {guardState.paired ? t.mobile.statusPaired : t.mobile.statusUnpaired}
+              </span>
+              <span className="ok-badge ok-badge-muted num-tabular">
+                v{guardState.revision}
+              </span>
+            </div>
+            <span className="ok-row-sub">
+              {guardState.paired && guardState.activeDeviceId
+                ? guardState.activeDeviceName
+                : t.mobile.noActivePc}
+            </span>
           </div>
 
-          <div className="mg-scan-btns">
-            {!cameraActive ? (
-              <button
-                type="button"
-                className="ok-btn ok-btn-rect ok-btn-primary"
-                onClick={() => void startCamera()}
-              >
-                <Camera size={15} />
-                <span>{t.mobile.startCameraBtn}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="ok-btn ok-btn-rect ok-btn-danger"
-                onClick={stopCamera}
-              >
-                <CameraOff size={15} />
-                <span>{t.mobile.stopCameraBtn}</span>
-              </button>
-            )}
-
-            <label className="ok-btn ok-btn-rect ok-btn-secondary" style={{ cursor: "pointer" }}>
-              <ImageIcon size={15} />
-              <span>{t.mobile.scanPhotoBtn}</span>
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                style={{ display: "none" }}
-                onChange={handlePhotoSelected}
-              />
-            </label>
-          </div>
-
-          {cameraActive && (
-            <div className="mg-camera-box">
-              <video ref={videoRef} playsInline muted className="mg-video" />
-              <canvas ref={canvasRef} style={{ display: "none" }} />
+          {guardState.paired && (
+            <div className="mg-stats-grid num-tabular">
+              <div className="mg-stat-box">
+                <span className="metric-label">{t.mobile.statPatches}</span>
+                <strong className="metric-value">{patchCount}</strong>
+              </div>
+              <div className="mg-stat-box">
+                <span className="metric-label">{t.mobile.statApproved}</span>
+                <strong className="metric-value">{approvedCount}</strong>
+              </div>
+              <div className="mg-stat-box">
+                <span className="metric-label">{t.mobile.statBurned}</span>
+                <strong className="metric-value">{burnedCount}</strong>
+              </div>
             </div>
           )}
 
-          <div className="ok-field">
-            <textarea
-              className="ok-textarea"
-              style={{ minHeight: 74 }}
-              placeholder={t.mobile.pastePlaceholder}
-              value={uriInput}
-              onChange={(e) => setUriInput(e.target.value)}
-            />
-            <button
-              type="button"
-              className="ok-btn ok-btn-rect ok-btn-secondary ok-btn-full"
-              disabled={!uriInput.trim()}
-              onClick={() => void handleDecodedUri(uriInput)}
-            >
-              {t.mobile.processUriBtn}
-            </button>
-          </div>
+          {!guardState.paired && (
+            <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.unpairedHint}</p>
+          )}
+
+          {guardState.baseEnvelope && (
+            <div className="mg-shadow-save-row">
+              <button
+                type="button"
+                className={`ok-btn ok-btn-rect ${
+                  guardState.unsavedChanges > 0 ? "ok-btn-amber" : "ok-btn-secondary"
+                }`}
+                disabled={!guardState.baseEnvelope}
+                onClick={() => void handleSaveShadowBackup()}
+              >
+                <Download size={14} />
+                <span>{t.mobile.saveShadowBtn}</span>
+                {guardState.unsavedChanges > 0 && (
+                  <span className="ok-badge ok-badge-pending num-tabular">
+                    {t.mobile.saveShadowUnsaved(guardState.unsavedChanges)}
+                  </span>
+                )}
+              </button>
+              <span className="ok-row-sub num-tabular" style={{ fontSize: 11 }}>
+                {t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
+              </span>
+            </div>
+          )}
         </section>
+
+        {/* Backup Files & State Management — tucked away by default */}
+        <details className="mg-card mg-manage-card">
+          <summary className="mg-howto-summary">{t.mobile.manageToolsTitle}</summary>
+          <div className="mg-manage-body">
+            <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.itpWarning}</p>
+            <div className="mg-util-row">
+              <label className="ok-chip" style={{ cursor: "pointer" }}>
+                <FileUp size={11} style={{ marginRight: 4 }} />
+                {t.mobile.attachBaseBtn}
+                <input
+                  type="file"
+                  accept=".woov,.json,application/json"
+                  style={{ display: "none" }}
+                  onChange={(e) => void handleAttachBaseEnvelopeStandalone(e)}
+                />
+              </label>
+              <button type="button" className="ok-chip" onClick={handleExportGuardState}>
+                <Download size={11} style={{ marginRight: 4 }} />
+                {t.mobile.exportStateBtn}
+              </button>
+              <label className="ok-chip" style={{ cursor: "pointer" }}>
+                <Upload size={11} style={{ marginRight: 4 }} />
+                {t.mobile.importStateBtn}
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: "none" }}
+                  onChange={(e) => void handleImportGuardState(e)}
+                />
+              </label>
+              {guardState.previousBinding && (
+                <button type="button" className="ok-chip" onClick={() => void handleUndoHandover()}>
+                  <RotateCcw size={11} style={{ marginRight: 4 }} />
+                  {t.mobile.undoHandoverBtn}
+                </button>
+              )}
+              <button type="button" className="ok-chip" onClick={() => void handleResetGuard()}>
+                <RotateCcw size={11} style={{ marginRight: 4 }} />
+                {t.mobile.resetGuardBtn}
+              </button>
+            </div>
+          </div>
+        </details>
+
+        {/* How-to-use guide — collapsed by default */}
+        <details
+          className="mg-card mg-howto-card"
+          open={howToOpen}
+          onToggle={(e) => setHowToOpen(e.currentTarget.open)}
+        >
+          <summary className="mg-howto-summary">{t.mobile.howToUseTitle}</summary>
+          <ol className="mg-howto-list">
+            <li>{t.mobile.howToUseStep1}</li>
+            <li>{t.mobile.howToUseStep2}</li>
+            <li>{t.mobile.howToUseStep3}</li>
+            <li>{t.mobile.howToUseStep4}</li>
+          </ol>
+        </details>
       </div>
     </div>
   );
