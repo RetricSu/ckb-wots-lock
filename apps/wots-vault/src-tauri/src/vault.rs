@@ -28,6 +28,10 @@ fn default_legacy_variant() -> VaultVariant {
     VaultVariant::WotsPlus
 }
 
+pub(crate) fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SighashModeArg {
@@ -85,6 +89,12 @@ pub struct BurnRecord {
     pub partial_inputs: Vec<FrozenInputRef>,
     #[serde(default)]
     pub partial_output_shannons: Option<String>,
+    #[serde(default)]
+    pub burn_synced_to_guard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_tx_json: Option<String>,
+    #[serde(default = "default_true")]
+    pub broadcast_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +106,8 @@ pub struct VaultInfo {
     pub pk_root_hex: String,
     pub pub_seed_hex: String,
     pub has_secret_key: bool,
+    #[serde(default = "default_true")]
+    pub backup_confirmed: bool,
     pub burn_record: Option<BurnRecord>,
 }
 
@@ -157,6 +169,7 @@ pub struct BurnReceiptUpdate {
     pub cycles: Option<u64>,
     pub fee_shannons: Option<u64>,
     pub increment_bump: bool,
+    pub mark_broadcast_completed: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +183,7 @@ pub struct SignRequest {
     pub partial_inputs: Vec<FrozenInputRef>,
     pub partial_output_shannons: Option<String>,
     pub fee_shannons: Option<u64>,
+    pub prepared_tx_json: Option<String>,
 }
 
 pub fn decode_hex_32(hex_str: &str) -> Result<[u8; N], String> {
@@ -345,5 +359,8 @@ mod tests {
         assert_eq!(rec.sighash_mode, SighashModeArg::All);
         assert_eq!(rec.bump_count, 0);
         assert!(rec.witness_lock_hex.is_none());
+        assert!(!rec.burn_synced_to_guard);
+        assert!(rec.prepared_tx_json.is_none());
+        assert!(rec.broadcast_completed);
     }
 }

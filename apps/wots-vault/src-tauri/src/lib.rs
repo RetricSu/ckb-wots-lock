@@ -1,6 +1,8 @@
+pub mod guard;
 pub mod keystore;
 pub mod vault;
 
+use guard::{DeviceGuardState, GuardQrSession, GuardStatus};
 use keystore::{KeystoreStatus, UnlockedKeystore, disable_core_dumps};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -10,12 +12,14 @@ use tauri::State;
 use vault::{
     BurnReceiptUpdate, BurnRecord, ChainInspection, DualChainInspection, FrozenInputRef,
     SighashModeArg, SignRequest, SignVaultResult, VaultVariant, WalletSnapshot, decode_hex_32,
-    inspect_message,
+    encode_0x, inspect_message,
 };
 
 struct AppState {
     keystore: Mutex<Option<UnlockedKeystore>>,
+    guard: Mutex<DeviceGuardState>,
     keystore_path: PathBuf,
+    device_state_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,9 +165,22 @@ fn create_keystore(
     state: State<'_, AppState>,
     passphrase: String,
 ) -> Result<KeystoreStatus, String> {
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let store = UnlockedKeystore::create_new(&state.keystore_path, &passphrase, now_unix())?;
-    *guard = Some(store);
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let now = now_unix();
+    let store = UnlockedKeystore::create_new(&state.keystore_path, &passphrase, now)?;
+    guard_st.clear_active_secret();
+    guard_st.clear_pending_sessions();
+    guard_st.paired = false;
+    guard_st.needs_handover = false;
+    guard_st.needs_resync = false;
+    guard_st.revision = guard_st.revision.max(1);
+    guard_st.updated_at_unix = now;
+    guard_st.paired_kdf_salt_b64 = None;
+    let meta = guard_st.build_envelope_meta(store.total_vault_count(), now);
+    store.save_durable_with_meta(&state.keystore_path, Some(meta))?;
+    guard_st.save(&state.device_state_path)?;
+    *ks_guard = Some(store);
     Ok(KeystoreStatus {
         initialized: true,
         unlocked: true,
@@ -203,9 +220,30 @@ fn change_passphrase(
     current_passphrase: String,
     new_passphrase: String,
 ) -> Result<(), String> {
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let ks = guard.as_mut().ok_or("keystore is locked")?;
-    ks.change_passphrase(&state.keystore_path, &current_passphrase, &new_passphrase)
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let now = now_unix();
+    let was_paired = guard_st.paired;
+    let next_rev = guard_st.revision.saturating_add(1);
+    let mut next_meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    next_meta.revision = next_rev;
+    if was_paired {
+        next_meta.guard_enabled = true;
+    }
+    ks.change_passphrase_with_meta(
+        &state.keystore_path,
+        &current_passphrase,
+        &new_passphrase,
+        Some(next_meta),
+    )?;
+    guard_st.revision = next_rev;
+    guard_st.updated_at_unix = now;
+    if was_paired {
+        guard_st.needs_resync = true;
+    }
+    guard_st.save(&state.device_state_path)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -221,13 +259,19 @@ fn import_encrypted_backup(
     backup_json: String,
     passphrase: String,
 ) -> Result<KeystoreStatus, String> {
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let store = UnlockedKeystore::import_encrypted_backup(
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let now = now_unix();
+    let (store, imported_meta) = UnlockedKeystore::import_encrypted_backup_with_meta(
         &state.keystore_path,
         &backup_json,
         &passphrase,
     )?;
-    *guard = Some(store);
+    guard_st.apply_imported_backup_meta(imported_meta.as_ref(), now);
+    guard_st.save(&state.device_state_path)?;
+    let meta = guard_st.build_envelope_meta(store.total_vault_count(), now);
+    store.save_durable_with_meta(&state.keystore_path, Some(meta))?;
+    *ks_guard = Some(store);
     Ok(KeystoreStatus {
         initialized: true,
         unlocked: true,
@@ -252,9 +296,26 @@ fn create_next_vault(
     variant: Option<String>,
 ) -> Result<WalletSnapshot, String> {
     let v = parse_variant_opt(variant)?;
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let ks = guard.as_mut().ok_or("keystore is locked")?;
-    ks.create_next_vault(&state.keystore_path, v, now_unix())
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    guard_st.ensure_operational()?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let now = now_unix();
+    let backup_confirmed = !guard_st.paired;
+    let next_rev = guard_st.revision.saturating_add(1);
+    let mut meta = guard_st.build_envelope_meta(ks.total_vault_count() + 1, now);
+    meta.revision = next_rev;
+    let snap = ks.create_next_vault_with_options(
+        &state.keystore_path,
+        v,
+        now,
+        backup_confirmed,
+        Some(meta),
+    )?;
+    guard_st.revision = next_rev;
+    guard_st.updated_at_unix = now;
+    guard_st.save(&state.device_state_path)?;
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -291,31 +352,67 @@ fn sign_vault_tx(
     partial_inputs: Option<Vec<FrozenInputRef>>,
     partial_output_shannons: Option<String>,
     fee_shannons: Option<u64>,
+    guard_approval_code: Option<String>,
+    prepared_tx_json: Option<String>,
 ) -> Result<SignVaultResult, String> {
     let parsed_variant = parse_variant_opt(variant)?;
     let parsed_mode = match sighash_mode {
         Some(raw) => SighashModeArg::parse(&raw)?,
         None => SighashModeArg::All,
     };
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let ks = guard.as_mut().ok_or("keystore is locked")?;
-    ks.sign_once_and_burn(
+    let normalized_msg = encode_0x(&decode_hex_32(&message_digest_hex)?);
+
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    guard_st.ensure_operational()?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+
+    // Check per-vault shadow backup confirmation and Mobile Guard approval BEFORE touching sk_seed.
+    let entry_summary = ks.get_entry_summary(parsed_variant, index)?;
+    if !entry_summary.backup_confirmed {
+        return Err(format!(
+            "Vault #{index} shadow backup is not confirmed by Mobile Guard yet — complete Backup QR first."
+        ));
+    }
+    if guard_st.paired {
+        let code = guard_approval_code
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                "Mobile Guard 6-digit APPROVE code is required before signing.".to_string()
+            })?;
+        guard_st.verify_approve_code(&entry_summary.lock_args_hex, &normalized_msg, code)?;
+    }
+
+    let now = now_unix();
+    let next_rev = guard_st.revision.saturating_add(1);
+    let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    meta.revision = next_rev;
+
+    let res = ks.sign_once_and_burn_with_meta(
         &state.keystore_path,
         SignRequest {
             variant: parsed_variant,
             sighash_mode: parsed_mode,
             index,
-            msg_hex: message_digest_hex,
+            msg_hex: normalized_msg,
             tx_hash,
             destination,
             partial_inputs: partial_inputs.unwrap_or_default(),
             partial_output_shannons,
             fee_shannons,
+            prepared_tx_json,
         },
-        now_unix(),
-    )
+        now,
+        Some(meta),
+    )?;
+    guard_st.revision = next_rev;
+    guard_st.updated_at_unix = now;
+    guard_st.save(&state.device_state_path)?;
+    Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn update_burn_receipt(
     state: State<'_, AppState>,
@@ -325,11 +422,14 @@ fn update_burn_receipt(
     cycles: Option<u64>,
     fee_shannons: Option<u64>,
     increment_bump: Option<bool>,
+    mark_broadcast_completed: Option<bool>,
 ) -> Result<BurnRecord, String> {
     let parsed_variant = parse_variant_opt(variant)?;
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let ks = guard.as_mut().ok_or("keystore is locked")?;
-    ks.update_burn_receipt(
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
+    ks.update_burn_receipt_with_meta(
         &state.keystore_path,
         parsed_variant,
         index,
@@ -338,8 +438,278 @@ fn update_burn_receipt(
             cycles,
             fee_shannons,
             increment_bump: increment_bump.unwrap_or(false),
+            mark_broadcast_completed,
         },
+        Some(meta),
     )
+}
+
+#[tauri::command]
+fn get_guard_status(state: State<'_, AppState>) -> Result<GuardStatus, String> {
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let (pending_backups, unsynced_burns, total_vaults, latest_created) = match ks_guard.as_ref() {
+        Some(ks) => (
+            ks.pending_backup_count(),
+            ks.unsynced_burn_count(),
+            ks.total_vault_count(),
+            ks.latest_vault_created_at_unix(),
+        ),
+        None => (0, 0, 0, 0),
+    };
+    Ok(guard_st.to_status(pending_backups, unsynced_burns, total_vaults, latest_created))
+}
+
+#[tauri::command]
+fn set_guard_device_name(
+    state: State<'_, AppState>,
+    device_name: String,
+) -> Result<GuardStatus, String> {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return Err("device name must be between 1 and 64 characters".into());
+    }
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let now = now_unix();
+    guard_st.device_name = trimmed.to_string();
+    guard_st.updated_at_unix = now;
+    guard_st.save(&state.device_state_path)?;
+    if let Some(ks) = ks_guard.as_ref() {
+        let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+        ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
+    }
+    let (pending_backups, unsynced_burns, total_vaults, latest_created) = match ks_guard.as_ref() {
+        Some(ks) => (
+            ks.pending_backup_count(),
+            ks.unsynced_burn_count(),
+            ks.total_vault_count(),
+            ks.latest_vault_created_at_unix(),
+        ),
+        None => (0, 0, 0, 0),
+    };
+    Ok(guard_st.to_status(pending_backups, unsynced_burns, total_vaults, latest_created))
+}
+
+#[tauri::command]
+fn begin_guard_pairing(state: State<'_, AppState>) -> Result<GuardQrSession, String> {
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    let now = now_unix();
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    let env = ks.read_or_seal_envelope(&state.keystore_path, Some(meta))?;
+    guard_st.begin_pairing(&state.device_state_path, &env, now)
+}
+
+#[tauri::command]
+fn confirm_guard_pairing(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<GuardStatus, String> {
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let now = now_unix();
+    guard_st.confirm_pairing(&state.device_state_path, &code, ks.kdf_salt_b64(), now)?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    ks.mark_all_backups_confirmed(&state.keystore_path, Some(meta))?;
+    Ok(guard_st.to_status(
+        ks.pending_backup_count(),
+        ks.unsynced_burn_count(),
+        ks.total_vault_count(),
+        ks.latest_vault_created_at_unix(),
+    ))
+}
+
+#[tauri::command]
+fn get_vault_backup_qr(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+) -> Result<GuardQrSession, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
+    let patch = ks.get_or_create_backup_patch(
+        &state.keystore_path,
+        parsed_variant,
+        index,
+        Some(meta),
+    )?;
+    guard_st.build_backup_qr_session(ks.kdf_salt_b64(), &patch)
+}
+
+#[tauri::command]
+fn confirm_vault_backup(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    code: String,
+) -> Result<WalletSnapshot, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let entry = ks.get_entry_summary(parsed_variant, index)?;
+    if entry.backup_confirmed {
+        return Ok(ks.snapshot(parsed_variant));
+    }
+    let patch = entry
+        .pending_backup_patch
+        .as_ref()
+        .ok_or_else(|| "no pending shadow backup QR found for this vault; open Backup QR first".to_string())?;
+    guard_st.verify_backup_code(&entry.lock_args_hex, &patch.content_hash_hex, &code)?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
+    ks.confirm_vault_backup_entry(&state.keystore_path, parsed_variant, index, Some(meta))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn get_sign_approval_qr(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    sighash_digest_hex: String,
+    sighash_mode: Option<String>,
+    destination: String,
+    amount_shannons: String,
+    fee_shannons: String,
+) -> Result<GuardQrSession, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let parsed_mode = match sighash_mode {
+        Some(raw) => SighashModeArg::parse(&raw)?,
+        None => SighashModeArg::All,
+    };
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    let entry = ks.get_entry_summary(parsed_variant, index)?;
+    if !entry.backup_confirmed {
+        return Err(format!(
+            "Vault #{index} shadow backup must be confirmed before requesting sign approval."
+        ));
+    }
+    if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+        return Err(format!("Vault #{index} is already burned."));
+    }
+    guard_st.build_approve_qr_session(
+        parsed_variant,
+        index,
+        &entry.lock_args_hex,
+        &sighash_digest_hex,
+        parsed_mode,
+        destination,
+        amount_shannons,
+        fee_shannons,
+    )
+}
+
+#[tauri::command]
+fn get_burn_receipt_qr(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+) -> Result<GuardQrSession, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    let entry = ks.get_entry_summary(parsed_variant, index)?;
+    let record = entry
+        .burn_record
+        .as_ref()
+        .ok_or_else(|| format!("Vault #{index} has no burn record to sync"))?;
+    guard_st.build_burn_qr_session(entry, record)
+}
+
+#[tauri::command]
+fn confirm_burn_receipt_sync(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    code: String,
+) -> Result<BurnRecord, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let entry = ks.get_entry_summary(parsed_variant, index)?;
+    let record = entry
+        .burn_record
+        .as_ref()
+        .ok_or_else(|| format!("Vault #{index} has no burn record"))?;
+    guard_st.verify_burn_code(&entry.lock_args_hex, &record.tx_hash, &code)?;
+
+    let now = now_unix();
+    let next_rev = guard_st.revision.saturating_add(1);
+    let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    meta.revision = next_rev;
+    let updated =
+        ks.mark_burn_synced_to_guard(&state.keystore_path, parsed_variant, index, Some(meta))?;
+    guard_st.revision = next_rev;
+    guard_st.updated_at_unix = now;
+    guard_st.save(&state.device_state_path)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn begin_guard_handover(state: State<'_, AppState>) -> Result<GuardQrSession, String> {
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    let now = now_unix();
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    let env = ks.read_or_seal_envelope(&state.keystore_path, Some(meta))?;
+    guard_st.begin_handover(&state.device_state_path, &env, now)
+}
+
+#[tauri::command]
+fn confirm_guard_handover(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<GuardStatus, String> {
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let now = now_unix();
+    guard_st.confirm_handover(&state.device_state_path, &code, ks.kdf_salt_b64(), now)?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
+    Ok(guard_st.to_status(
+        ks.pending_backup_count(),
+        ks.unsynced_burn_count(),
+        ks.total_vault_count(),
+        ks.latest_vault_created_at_unix(),
+    ))
+}
+
+#[tauri::command]
+fn reset_guard_for_lost_phone(
+    state: State<'_, AppState>,
+    passphrase: String,
+    confirmed_primary: bool,
+) -> Result<GuardQrSession, String> {
+    if !confirmed_primary {
+        return Err(
+            "You must explicitly confirm that this PC is your latest primary keystore before resetting Mobile Guard."
+                .into(),
+        );
+    }
+    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    ks.verify_passphrase(&passphrase)?;
+    let now = now_unix();
+    let next_rev = guard_st.revision.saturating_add(1);
+    let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    meta.revision = next_rev;
+    meta.guard_enabled = false;
+    ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
+    let env = ks.read_or_seal_envelope(&state.keystore_path, None)?;
+    guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)
 }
 
 fn resolve_keystore_path() -> PathBuf {
@@ -391,11 +761,16 @@ fn open_external_url(url: String) -> Result<(), String> {
 pub fn run() {
     disable_core_dumps();
     let keystore_path = resolve_keystore_path();
+    let device_state_path = keystore_path.with_file_name("device.json");
+    let guard_state = DeviceGuardState::load_or_init(&device_state_path, now_unix())
+        .expect("failed initializing WOOV device guard state");
 
     tauri::Builder::default()
         .manage(AppState {
             keystore: Mutex::new(None),
+            guard: Mutex::new(guard_state),
             keystore_path,
+            device_state_path,
         })
         .invoke_handler(tauri::generate_handler![
             get_deployments,
@@ -414,6 +789,18 @@ pub fn run() {
             sign_vault_tx,
             update_burn_receipt,
             open_external_url,
+            get_guard_status,
+            set_guard_device_name,
+            begin_guard_pairing,
+            confirm_guard_pairing,
+            get_vault_backup_qr,
+            confirm_vault_backup,
+            get_sign_approval_qr,
+            get_burn_receipt_qr,
+            confirm_burn_receipt_sync,
+            begin_guard_handover,
+            confirm_guard_handover,
+            reset_guard_for_lost_phone,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
