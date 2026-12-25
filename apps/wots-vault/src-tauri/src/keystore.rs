@@ -1,8 +1,8 @@
 use crate::guard::{compute_patch_content_hash_hex, variant_wire_str};
 use crate::vault::{
-    BurnReceiptUpdate, BurnRecord, DualChainInspection, SignRequest, SignVaultResult, VaultInfo,
-    VaultVariant, WalletSnapshot, decode_hex_32, default_true, encode_0x, inspect_message_with_mode,
-    inspect_wots_c_message,
+    BurnReceiptUpdate, BurnRecord, DualChainInspection, SighashModeArg, SignRequest,
+    SignVaultResult, VaultInfo, VaultVariant, WalletSnapshot, decode_hex_32, default_true,
+    encode_0x, inspect_message_with_mode, inspect_wots_c_message,
 };
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -128,7 +128,161 @@ pub struct PublicBurnReceipt {
     pub randomizer_hex: Option<String>,
     #[serde(default)]
     pub created_at_unix: u64,
+    #[serde(default)]
+    pub tombstone_nonce_b64: String,
+    #[serde(default)]
+    pub tombstone_cipher_b64: String,
     pub burn_record: BurnRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnTombstonePayload {
+    pub variant: VaultVariant,
+    pub index: u32,
+    pub lock_args_hex: String,
+    pub pk_root_hex: String,
+    pub pub_seed_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub randomizer_hex: Option<String>,
+    pub created_at_unix: u64,
+    pub burn_record: BurnRecord,
+}
+
+pub fn compact_burn_record_for_sync(record: &BurnRecord) -> BurnRecord {
+    let mut compact = record.clone();
+    compact.prepared_tx_json = None;
+    compact.burn_synced_to_guard = true;
+    if compact.sighash_mode == SighashModeArg::All
+        || compact
+            .witness_lock_hex
+            .as_ref()
+            .is_some_and(|w| w.len() > 700)
+    {
+        compact.witness_lock_hex = None;
+    }
+    compact
+}
+
+fn burn_tombstone_aad_bytes(
+    kdf_salt_b64: &str,
+    variant: VaultVariant,
+    index: u32,
+    lock_args_hex: &str,
+) -> Vec<u8> {
+    format!(
+        "woov-burn-v1|{}|{}|{}|{}",
+        kdf_salt_b64.trim(),
+        variant_wire_str(variant),
+        index,
+        lock_args_hex.trim().to_lowercase()
+    )
+    .into_bytes()
+}
+
+pub fn seal_burn_tombstone(
+    entry: &VaultEntry,
+    record: &BurnRecord,
+    key: &[u8; 32],
+    kdf_salt_b64: &str,
+) -> Result<(String, String), String> {
+    if !record.broadcast_completed {
+        return Err(
+            "cannot seal burn tombstone before transaction broadcast completes".into(),
+        );
+    }
+    let compact = compact_burn_record_for_sync(record);
+    let payload = BurnTombstonePayload {
+        variant: entry.variant,
+        index: entry.index,
+        lock_args_hex: entry.lock_args_hex.trim().to_lowercase(),
+        pk_root_hex: entry.pk_root_hex.clone(),
+        pub_seed_hex: entry.pub_seed_hex.clone(),
+        randomizer_hex: entry.randomizer_hex.clone(),
+        created_at_unix: entry.created_at_unix,
+        burn_record: compact,
+    };
+    let json_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed serializing burn tombstone: {e}"))?;
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce_b64 = B64.encode(nonce_bytes);
+    let aad = burn_tombstone_aad_bytes(kdf_salt_b64, entry.variant, entry.index, &entry.lock_args_hex);
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| format!("burn tombstone cipher init failed: {e}"))?;
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &json_bytes,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "failed encrypting burn tombstone".to_string())?;
+    Ok((nonce_b64, B64.encode(ct)))
+}
+
+pub fn open_burn_tombstone(
+    receipt: &PublicBurnReceipt,
+    key: &[u8; 32],
+    kdf_salt_b64: &str,
+) -> Result<BurnTombstonePayload, String> {
+    if receipt.tombstone_nonce_b64.trim().is_empty()
+        || receipt.tombstone_cipher_b64.trim().is_empty()
+    {
+        return Err(format!(
+            "tampered or unauthenticated burn receipt for vault #{}: missing AEAD tombstone",
+            receipt.index
+        ));
+    }
+    let nonce_raw = B64
+        .decode(receipt.tombstone_nonce_b64.trim())
+        .map_err(|e| format!("invalid burn tombstone nonce: {e}"))?;
+    if nonce_raw.len() != 12 {
+        return Err("invalid burn tombstone AES-GCM nonce length".into());
+    }
+    let ct = B64
+        .decode(receipt.tombstone_cipher_b64.trim())
+        .map_err(|e| format!("invalid burn tombstone ciphertext: {e}"))?;
+    let aad = burn_tombstone_aad_bytes(
+        kdf_salt_b64,
+        receipt.variant,
+        receipt.index,
+        &receipt.lock_args_hex,
+    );
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| format!("burn tombstone cipher init failed: {e}"))?;
+    let pt_bytes = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_raw),
+            Payload { msg: &ct, aad: &aad },
+        )
+        .map_err(|_| {
+            format!(
+                "tampered or unauthenticated burn receipt for vault #{} (AEAD tag failed)",
+                receipt.index
+            )
+        })?;
+    let payload: BurnTombstonePayload = serde_json::from_slice(&pt_bytes)
+        .map_err(|e| format!("corrupt burn tombstone payload: {e}"))?;
+    if payload.variant != receipt.variant
+        || payload.index != receipt.index
+        || !payload
+            .lock_args_hex
+            .eq_ignore_ascii_case(&receipt.lock_args_hex)
+    {
+        return Err(format!(
+            "tampered or unauthenticated burn receipt for vault #{}: header mismatch",
+            receipt.index
+        ));
+    }
+    if !payload.burn_record.broadcast_completed {
+        return Err(format!(
+            "burn tombstone for vault #{} is not marked broadcast_completed",
+            receipt.index
+        ));
+    }
+    Ok(payload)
 }
 
 fn patch_aad_bytes(
@@ -379,24 +533,24 @@ impl EncryptedEnvelope {
             }
         }
 
-        // Apply any Mobile Guard public burn receipts strictly matching lock_args_hex.
-        // If an incremental vault was burned (and its secret patch removed from incremental_patches),
-        // reconstruct a secret-less burned entry from the receipt's public metadata so index order
-        // and public chain inspection remain intact.
+        // Apply any Mobile Guard public burn receipts ONLY after AEAD-authenticating their
+        // encrypted burn tombstone under `enc_key` + `kdf.salt_b64`.
+        // Never wipe a vault secret or reconstruct a burned entry from an unauthenticated receipt!
         for receipt in &self.public_burn_receipts {
-            let list = match receipt.variant {
+            let tombstone = open_burn_tombstone(receipt, &key, &self.kdf.salt_b64)?;
+            let list = match tombstone.variant {
                 VaultVariant::WotsC => &mut plaintext.entries_c,
                 VaultVariant::WotsPlus => &mut plaintext.entries_plus,
             };
             let target_idx = list
                 .iter()
-                .position(|e| e.lock_args_hex.eq_ignore_ascii_case(&receipt.lock_args_hex));
+                .position(|e| e.lock_args_hex.eq_ignore_ascii_case(&tombstone.lock_args_hex));
             if let Some(pos) = target_idx {
                 let entry = &mut list[pos];
                 entry.wipe_secret();
                 entry.backup_confirmed = true;
                 entry.pending_backup_patch = None;
-                let mut rec = receipt.burn_record.clone();
+                let mut rec = tombstone.burn_record;
                 rec.burn_synced_to_guard = true;
                 rec.broadcast_completed = true;
                 if let Some(existing) = entry.burn_record.as_ref()
@@ -406,22 +560,22 @@ impl EncryptedEnvelope {
                     rec.witness_lock_hex = existing.witness_lock_hex.clone();
                 }
                 entry.burn_record = Some(rec);
-            } else if !receipt.pk_root_hex.trim().is_empty()
-                && !receipt.pub_seed_hex.trim().is_empty()
+            } else if !tombstone.pk_root_hex.trim().is_empty()
+                && !tombstone.pub_seed_hex.trim().is_empty()
             {
-                let mut rec = receipt.burn_record.clone();
+                let mut rec = tombstone.burn_record;
                 rec.burn_synced_to_guard = true;
                 rec.broadcast_completed = true;
                 list.push(VaultEntry {
-                    index: receipt.index,
-                    variant: receipt.variant,
-                    lock_args_hex: receipt.lock_args_hex.trim().to_lowercase(),
-                    pk_root_hex: receipt.pk_root_hex.clone(),
-                    pub_seed_hex: receipt.pub_seed_hex.clone(),
-                    randomizer_hex: receipt.randomizer_hex.clone(),
+                    index: tombstone.index,
+                    variant: tombstone.variant,
+                    lock_args_hex: tombstone.lock_args_hex.trim().to_lowercase(),
+                    pk_root_hex: tombstone.pk_root_hex,
+                    pub_seed_hex: tombstone.pub_seed_hex,
+                    randomizer_hex: tombstone.randomizer_hex,
                     sk_seed_hex: None,
                     burn_record: Some(rec),
-                    created_at_unix: receipt.created_at_unix,
+                    created_at_unix: tombstone.created_at_unix,
                     backup_confirmed: true,
                     pending_backup_patch: None,
                 });
@@ -482,6 +636,12 @@ impl VaultEntry {
 pub struct KeystorePlaintext {
     pub entries_c: Vec<VaultEntry>,
     pub entries_plus: Vec<VaultEntry>,
+    #[serde(default)]
+    pub guard_enabled: bool,
+    #[serde(default)]
+    pub guard_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_device_id: Option<String>,
 }
 
 impl Drop for KeystorePlaintext {
@@ -659,6 +819,9 @@ impl UnlockedKeystore {
         let plaintext = KeystorePlaintext {
             entries_c: vec![create_vault_entry(VaultVariant::WotsC, 0, now_unix, true)],
             entries_plus: vec![create_vault_entry(VaultVariant::WotsPlus, 0, now_unix, true)],
+            guard_enabled: false,
+            guard_revision: 0,
+            bound_device_id: None,
         };
         let store = Self {
             plaintext,
@@ -670,16 +833,66 @@ impl UnlockedKeystore {
     }
 
     pub fn unlock(path: &Path, passphrase: &str) -> Result<Self, String> {
+        let (store, _meta) = Self::unlock_with_meta(path, passphrase)?;
+        Ok(store)
+    }
+
+    pub fn unlock_with_meta(
+        path: &Path,
+        passphrase: &str,
+    ) -> Result<(Self, Option<EnvelopeMetadata>), String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading keystore {}: {e}", path.display()))?;
         let env: EncryptedEnvelope =
             serde_json::from_str(&raw).map_err(|e| format!("invalid keystore envelope: {e}"))?;
+        let meta = env.meta.clone();
         let (plaintext, enc_key) = env.open(passphrase)?;
-        Ok(Self {
-            plaintext,
-            enc_key,
-            kdf: env.kdf,
-        })
+        Ok((
+            Self {
+                plaintext,
+                enc_key,
+                kdf: env.kdf,
+            },
+            meta,
+        ))
+    }
+
+    pub fn guard_enabled(&self) -> bool {
+        self.plaintext.guard_enabled
+    }
+
+    pub fn guard_revision(&self) -> u64 {
+        self.plaintext.guard_revision
+    }
+
+    pub fn bound_device_id(&self) -> Option<&str> {
+        self.plaintext.bound_device_id.as_deref()
+    }
+
+    pub fn set_guard_binding(
+        &mut self,
+        enabled: bool,
+        revision: u64,
+        bound_device_id: Option<String>,
+    ) {
+        self.plaintext.guard_enabled = enabled;
+        self.plaintext.guard_revision = revision;
+        self.plaintext.bound_device_id = bound_device_id;
+    }
+
+    pub fn seal_entry_burn_tombstone(
+        &self,
+        variant: VaultVariant,
+        index: u32,
+    ) -> Result<(String, String), String> {
+        let entry = self
+            .entry_by_index(variant, index)
+            .ok_or_else(|| format!("vault #{index} ({variant:?}) does not exist"))?;
+        let record = entry
+            .burn_record
+            .as_ref()
+            .ok_or_else(|| format!("vault #{index} has no burn record"))?;
+        seal_burn_tombstone(entry, record, &self.enc_key, &self.kdf.salt_b64)
     }
 
     pub fn save_durable(&self, path: &Path) -> Result<(), String> {
@@ -1559,6 +1772,9 @@ mod tests {
         });
         phone_assembled.incremental_patches.push(patch_v1.clone());
         let vault0_entry = ks_a.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let (v0_tomb_nonce, v0_tomb_cipher) = ks_a
+            .seal_entry_burn_tombstone(VaultVariant::WotsC, 0)
+            .expect("seal v0 burn tombstone");
         phone_assembled.public_burn_receipts.push(PublicBurnReceipt {
             variant: VaultVariant::WotsC,
             index: 0,
@@ -1567,6 +1783,8 @@ mod tests {
             pub_seed_hex: vault0_entry.pub_seed_hex,
             randomizer_hex: vault0_entry.randomizer_hex,
             created_at_unix: vault0_entry.created_at_unix,
+            tombstone_nonce_b64: v0_tomb_nonce,
+            tombstone_cipher_b64: v0_tomb_cipher,
             burn_record: updated_burn.clone(),
         });
         let phone_woov_json = serde_json::to_string_pretty(&phone_assembled).expect("phone woov");
@@ -1580,7 +1798,7 @@ mod tests {
         let (ks_b, imported_meta) =
             UnlockedKeystore::import_encrypted_backup_with_meta(&path_b, &phone_woov_json, "guard-pass-2026")
                 .expect("import phone backup on PC-B");
-        guard_b.apply_imported_backup_meta(imported_meta.as_ref(), 1_700_000_041);
+        guard_b.apply_imported_backup_state(&ks_b, imported_meta.as_ref(), 1_700_000_041);
         guard_b.save(&dev_b_path).expect("save guard_b");
 
         // Verify anti-clone & patch/burn merge on PC-B:
@@ -1691,8 +1909,8 @@ mod tests {
         ks_a.confirm_vault_backup_entry(&path_a, VaultVariant::WotsC, 2, None)
             .expect("confirm v2");
 
-        // 3. Burn Vault #1 on PC-A and build its BURN receipt QR.
-        let sign_v1 = ks_a
+        // 3. Burn Vault #1 on PC-A, mark broadcast_completed = true, and build its authenticated BURN QR.
+        let _sign_v1 = ks_a
             .sign_once_and_burn(
                 &path_a,
                 SignRequest {
@@ -1710,16 +1928,32 @@ mod tests {
                 1_700_000_030,
             )
             .expect("burn v1");
+        let confirmed_v1_burn = ks_a
+            .update_burn_receipt(
+                &path_a,
+                VaultVariant::WotsC,
+                1,
+                BurnReceiptUpdate {
+                    tx_hash: encode_0x(&[0x42; 32]),
+                    cycles: Some(9_800_000),
+                    fee_shannons: Some(1164),
+                    increment_bump: false,
+                    mark_broadcast_completed: Some(true),
+                },
+            )
+            .expect("mark v1 broadcast completed");
         let v1_entry = ks_a.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        let (v1_tomb_nonce, v1_tomb_cipher) = ks_a
+            .seal_entry_burn_tombstone(VaultVariant::WotsC, 1)
+            .expect("seal v1 burn tombstone");
         let burn_qr = guard_a
-            .build_burn_qr_session(&v1_entry, &sign_v1.burn_record)
+            .build_burn_qr_session(&v1_entry, &confirmed_v1_burn, v1_tomb_nonce, v1_tomb_cipher)
             .expect("burn qr");
         let burn_payload: GuardBurnPayload =
             decode_guard_uri(&burn_qr.uri, "burn").expect("decode burn qr");
 
-        // 4. Phone drops Vault #1's patch from incremental_patches and stores only its PublicBurnReceipt,
-        //    keeping Vault #2's encrypted patch. Also inject a rogue PublicBurnReceipt claiming index=2
-        //    with a DIFFERENT lock_args_hex to prove strict lock_args_hex matching never wipes Vault #2!
+        // 4. Phone drops Vault #1's patch from incremental_patches and stores only its authenticated
+        //    PublicBurnReceipt, keeping Vault #2's encrypted patch.
         let mut phone_env = pair_payload.inline_envelope.expect("inline base");
         phone_env.incremental_patches.push(patch_v2.clone());
         phone_env.public_burn_receipts.push(PublicBurnReceipt {
@@ -1730,17 +1964,9 @@ mod tests {
             pub_seed_hex: burn_payload.pub_seed_hex,
             randomizer_hex: burn_payload.randomizer_hex,
             created_at_unix: burn_payload.created_at_unix,
+            tombstone_nonce_b64: burn_payload.tombstone_nonce_b64,
+            tombstone_cipher_b64: burn_payload.tombstone_cipher_b64,
             burn_record: burn_payload.burn_record,
-        });
-        phone_env.public_burn_receipts.push(PublicBurnReceipt {
-            variant: VaultVariant::WotsC,
-            index: 2,
-            lock_args_hex: encode_0x(&[0xfe; 32]), // Mismatched lock_args!
-            pk_root_hex: String::new(),
-            pub_seed_hex: String::new(),
-            randomizer_hex: None,
-            created_at_unix: 0,
-            burn_record: sign_v1.burn_record,
         });
         let phone_woov = serde_json::to_string_pretty(&phone_env).unwrap();
 
@@ -1795,5 +2021,319 @@ mod tests {
         let _ = fs::remove_file(&path_a);
         let _ = fs::remove_file(&dev_a_path);
         let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn test_tampered_or_unauthenticated_burn_receipt_rejected_without_wiping_secret() {
+        let path_a = temp_keystore_path("tamper_burn_a");
+        let path_b = temp_keystore_path("tamper_burn_b");
+
+        let ks_a = UnlockedKeystore::create_new(&path_a, "tamper-test-pass", 1_700_000_000)
+            .expect("create ks_a");
+        let v0 = ks_a.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let mut env = ks_a.read_or_seal_envelope(&path_a, None).expect("read env");
+
+        // Inject a forged PublicBurnReceipt without a valid AEAD tombstone (no enc_key!)
+        env.public_burn_receipts.push(PublicBurnReceipt {
+            variant: VaultVariant::WotsC,
+            index: 0,
+            lock_args_hex: v0.lock_args_hex.clone(),
+            pk_root_hex: v0.pk_root_hex.clone(),
+            pub_seed_hex: v0.pub_seed_hex.clone(),
+            randomizer_hex: v0.randomizer_hex.clone(),
+            created_at_unix: v0.created_at_unix,
+            tombstone_nonce_b64: String::new(),
+            tombstone_cipher_b64: String::new(),
+            burn_record: BurnRecord {
+                index: 0,
+                message_digest_hex: encode_0x(&[0x11; 32]),
+                tx_hash: encode_0x(&[0x22; 32]),
+                destination: "ckt1attacker".into(),
+                cycles: None,
+                witness_bytes: 292,
+                signed_at_unix: 1_700_000_001,
+                variant: VaultVariant::WotsC,
+                sighash_mode: SighashModeArg::All,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: Some(1000),
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed: true,
+            },
+        });
+        let forged_missing_json = serde_json::to_string_pretty(&env).unwrap();
+        assert!(
+            UnlockedKeystore::import_encrypted_backup_with_meta(
+                &path_b,
+                &forged_missing_json,
+                "tamper-test-pass"
+            )
+            .is_err()
+        );
+        assert!(!path_b.exists());
+
+        // Also test a tampered ciphertext with valid-length random nonce & garbage ciphertext.
+        env.public_burn_receipts[0].tombstone_nonce_b64 = B64.encode([0x55u8; 12]);
+        env.public_burn_receipts[0].tombstone_cipher_b64 = B64.encode([0x66u8; 64]);
+        let forged_bad_ct_json = serde_json::to_string_pretty(&env).unwrap();
+        assert!(
+            UnlockedKeystore::import_encrypted_backup_with_meta(
+                &path_b,
+                &forged_bad_ct_json,
+                "tamper-test-pass"
+            )
+            .is_err()
+        );
+        assert!(!path_b.exists());
+
+        // Original keystore on disk remains completely intact with secret key preserved.
+        let reloaded = UnlockedKeystore::unlock(&path_a, "tamper-test-pass").unwrap();
+        assert!(reloaded.snapshot(VaultVariant::WotsC).vaults[0].has_secret_key);
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn test_missing_device_json_fails_closed_on_unlock_reconcile() {
+        use crate::guard::{DeviceGuardState, GuardPairPayload, compute_guard_code6, decode_guard_uri};
+
+        let path = temp_keystore_path("reconcile_ks");
+        let dev_path = path.with_file_name("reconcile_device.json");
+
+        let mut ks = UnlockedKeystore::create_new(&path, "reconcile-pass-9", 1_700_000_000)
+            .expect("create ks");
+        let mut guard = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).expect("init");
+        let env = ks.read_or_seal_envelope(&path, None).expect("env");
+        let pair = guard.begin_pairing(&dev_path, &env, 1_700_000_001).expect("pair");
+        let pair_p: GuardPairPayload = decode_guard_uri(&pair.uri, "pair").unwrap();
+        let code = compute_guard_code6(
+            &pair_p.pairing_secret_hex,
+            "PAIR",
+            &pair_p.device_id,
+            "pair",
+            &pair_p.keystore_digest_hex,
+        )
+        .unwrap();
+        guard
+            .confirm_pairing(&dev_path, &code, ks.kdf_salt_b64(), 1_700_000_002)
+            .expect("confirm");
+        // Persist AEAD-authenticated Guard binding inside KeystorePlaintext.
+        ks.set_guard_binding(true, guard.revision, Some(guard.device_id.clone()));
+        let meta = guard.build_envelope_meta(ks.total_vault_count(), 1_700_000_002);
+        ks.save_durable_with_meta(&path, Some(meta)).expect("save");
+
+        // Simulate attacker/user deleting device.json (or copying keystore.enc to another PC).
+        fs::remove_file(&dev_path).expect("delete device.json");
+        let mut fresh_guard =
+            DeviceGuardState::load_or_init(&dev_path, 1_700_000_010).expect("re-init device.json");
+        assert!(!fresh_guard.paired);
+        assert!(!fresh_guard.needs_handover);
+
+        // Unlock & reconcile MUST fail closed into needs_handover = true!
+        let (reloaded_ks, reloaded_meta) =
+            UnlockedKeystore::unlock_with_meta(&path, "reconcile-pass-9").expect("unlock");
+        assert!(reloaded_ks.guard_enabled());
+        fresh_guard
+            .reconcile_with_unlocked_keystore(
+                &dev_path,
+                &reloaded_ks,
+                reloaded_meta.as_ref(),
+                1_700_000_011,
+            )
+            .expect("reconcile");
+        assert!(fresh_guard.needs_handover);
+        assert!(!fresh_guard.paired);
+        assert!(fresh_guard.ensure_operational().is_err());
+
+        // Even if outer `meta` is stripped from `.woov` before import, AEAD plaintext `guard_enabled`
+        // still forces `needs_handover = true`!
+        let mut stripped_env = reloaded_ks.read_or_seal_envelope(&path, None).unwrap();
+        stripped_env.meta = None;
+        let stripped_json = serde_json::to_string(&stripped_env).unwrap();
+        let path_import = temp_keystore_path("reconcile_stripped");
+        let (imported_ks, imported_meta) = UnlockedKeystore::import_encrypted_backup_with_meta(
+            &path_import,
+            &stripped_json,
+            "reconcile-pass-9",
+        )
+        .unwrap();
+        assert!(imported_meta.is_none());
+        let mut third_guard = DeviceGuardState::load_or_init(
+            &path_import.with_file_name("reconcile_third.json"),
+            1_700_000_020,
+        )
+        .unwrap();
+        third_guard.apply_imported_backup_state(&imported_ks, imported_meta.as_ref(), 1_700_000_021);
+        assert!(third_guard.needs_handover);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&dev_path);
+        let _ = fs::remove_file(&path_import);
+        let _ = fs::remove_file(path_import.with_file_name("reconcile_third.json"));
+    }
+
+    #[test]
+    fn test_burn_receipt_sync_blocked_before_broadcast_completed() {
+        use crate::guard::{DeviceGuardState, GuardPairPayload, compute_guard_code6, decode_guard_uri};
+
+        let path = temp_keystore_path("burn_gate");
+        let dev_path = path.with_file_name("burn_gate_device.json");
+
+        let mut ks = UnlockedKeystore::create_new(&path, "burn-gate-pass", 1_700_000_000)
+            .expect("create ks");
+        let mut guard = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).expect("init");
+        let env = ks.read_or_seal_envelope(&path, None).unwrap();
+        let pair = guard.begin_pairing(&dev_path, &env, 1_700_000_001).unwrap();
+        let pair_p: GuardPairPayload = decode_guard_uri(&pair.uri, "pair").unwrap();
+        let code = compute_guard_code6(
+            &pair_p.pairing_secret_hex,
+            "PAIR",
+            &pair_p.device_id,
+            "pair",
+            &pair_p.keystore_digest_hex,
+        )
+        .unwrap();
+        guard
+            .confirm_pairing(&dev_path, &code, ks.kdf_salt_b64(), 1_700_000_002)
+            .unwrap();
+
+        let signed = ks
+            .sign_once_and_burn(
+                &path,
+                SignRequest {
+                    variant: VaultVariant::WotsC,
+                    sighash_mode: SighashModeArg::All,
+                    index: 0,
+                    msg_hex: encode_0x(&[0x77; 32]),
+                    tx_hash: encode_0x(&[0x88; 32]),
+                    destination: "ckt1dest".into(),
+                    partial_inputs: vec![],
+                    partial_output_shannons: None,
+                    fee_shannons: Some(1164),
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x01\"}".into()),
+                },
+                1_700_000_010,
+            )
+            .expect("sign");
+        assert!(!signed.burn_record.broadcast_completed);
+
+        // Before broadcast completes, both tombstone sealing and burn QR generation MUST fail!
+        assert!(ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 0).is_err());
+        let entry = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        assert!(
+            guard
+                .build_burn_qr_session(&entry, &signed.burn_record, "bm9uY2U=".into(), "Y2lwaGVy".into())
+                .is_err()
+        );
+
+        // After broadcast succeeds, both tombstone sealing and burn QR generation succeed!
+        let confirmed = ks
+            .update_burn_receipt(
+                &path,
+                VaultVariant::WotsC,
+                0,
+                BurnReceiptUpdate {
+                    tx_hash: encode_0x(&[0x88; 32]),
+                    cycles: Some(9_800_000),
+                    fee_shannons: Some(1164),
+                    increment_bump: false,
+                    mark_broadcast_completed: Some(true),
+                },
+            )
+            .unwrap();
+        let (nonce, cipher) = ks
+            .seal_entry_burn_tombstone(VaultVariant::WotsC, 0)
+            .expect("seal succeeds after broadcast");
+        let entry_after = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let qr = guard
+            .build_burn_qr_session(&entry_after, &confirmed, nonce, cipher)
+            .expect("burn qr succeeds after broadcast");
+        assert_eq!(qr.action, "burn");
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&dev_path);
+    }
+
+    #[test]
+    fn test_lost_phone_recovery_pending_fails_closed_until_new_phone_confirmed() {
+        use crate::guard::{DeviceGuardState, GuardPairPayload, compute_guard_code6, decode_guard_uri};
+
+        let path = temp_keystore_path("recovery_pending");
+        let dev_path = path.with_file_name("recovery_pending_device.json");
+
+        let mut ks = UnlockedKeystore::create_new(&path, "recovery-pass-99", 1_700_000_000)
+            .expect("create ks");
+        let mut guard = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).expect("init");
+        let env = ks.read_or_seal_envelope(&path, None).unwrap();
+        let pair = guard.begin_pairing(&dev_path, &env, 1_700_000_001).unwrap();
+        let pair_p: GuardPairPayload = decode_guard_uri(&pair.uri, "pair").unwrap();
+        let code = compute_guard_code6(
+            &pair_p.pairing_secret_hex,
+            "PAIR",
+            &pair_p.device_id,
+            "pair",
+            &pair_p.keystore_digest_hex,
+        )
+        .unwrap();
+        guard
+            .confirm_pairing(&dev_path, &code, ks.kdf_salt_b64(), 1_700_000_002)
+            .unwrap();
+        ks.set_guard_binding(true, guard.revision, Some(guard.device_id.clone()));
+        let meta = guard.build_envelope_meta(ks.total_vault_count(), 1_700_000_002);
+        ks.save_durable_with_meta(&path, Some(meta)).unwrap();
+
+        // Initiate lost-phone reset, keeping guard_enabled = true in keystore plaintext & meta.
+        let next_rev = guard.revision + 1;
+        ks.set_guard_binding(true, next_rev, Some(guard.device_id.clone()));
+        let mut reset_meta = guard.build_envelope_meta(ks.total_vault_count(), 1_700_000_010);
+        reset_meta.revision = next_rev;
+        reset_meta.guard_enabled = true;
+        ks.save_durable_with_meta(&path, Some(reset_meta)).unwrap();
+        let env_reset = ks.read_or_seal_envelope(&path, None).unwrap();
+        let reset_session = guard
+            .reset_for_lost_phone(&dev_path, &env_reset, 1_700_000_010)
+            .expect("reset session");
+
+        // Reload DeviceGuardState & keystore from disk without confirming the new phone!
+        let mut reloaded_guard = DeviceGuardState::load_or_init(&dev_path, 1_700_000_020).unwrap();
+        let (reloaded_ks, reloaded_meta) =
+            UnlockedKeystore::unlock_with_meta(&path, "recovery-pass-99").unwrap();
+        reloaded_guard
+            .reconcile_with_unlocked_keystore(
+                &dev_path,
+                &reloaded_ks,
+                reloaded_meta.as_ref(),
+                1_700_000_020,
+            )
+            .unwrap();
+        assert!(reloaded_guard.recovery_pending);
+        assert!(!reloaded_guard.paired);
+        assert!(reloaded_ks.guard_enabled());
+        assert!(reloaded_guard.ensure_operational().is_err());
+
+        // Only after confirming the new phone's PAIR code does ensure_operational() pass!
+        let new_pair_p: GuardPairPayload = decode_guard_uri(&reset_session.uri, "pair").unwrap();
+        let new_code = compute_guard_code6(
+            &new_pair_p.pairing_secret_hex,
+            "PAIR",
+            &new_pair_p.device_id,
+            "pair",
+            &new_pair_p.keystore_digest_hex,
+        )
+        .unwrap();
+        reloaded_guard
+            .confirm_pairing(&dev_path, &new_code, reloaded_ks.kdf_salt_b64(), 1_700_000_030)
+            .expect("confirm new phone");
+        assert!(!reloaded_guard.recovery_pending);
+        assert!(reloaded_guard.paired);
+        assert!(reloaded_guard.ensure_operational().is_ok());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&dev_path);
     }
 }

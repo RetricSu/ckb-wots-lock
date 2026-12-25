@@ -174,6 +174,7 @@ fn create_keystore(
     guard_st.paired = false;
     guard_st.needs_handover = false;
     guard_st.needs_resync = false;
+    guard_st.recovery_pending = false;
     guard_st.revision = guard_st.revision.max(1);
     guard_st.updated_at_unix = now;
     guard_st.paired_kdf_salt_b64 = None;
@@ -193,9 +194,16 @@ fn unlock_keystore(
     state: State<'_, AppState>,
     passphrase: String,
 ) -> Result<KeystoreStatus, String> {
-    let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let store = UnlockedKeystore::unlock(&state.keystore_path, &passphrase)?;
-    *guard = Some(store);
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let (store, env_meta) = UnlockedKeystore::unlock_with_meta(&state.keystore_path, &passphrase)?;
+    guard_st.reconcile_with_unlocked_keystore(
+        &state.device_state_path,
+        &store,
+        env_meta.as_ref(),
+        now_unix(),
+    )?;
+    *ks_guard = Some(store);
     Ok(KeystoreStatus {
         initialized: true,
         unlocked: true,
@@ -231,6 +239,15 @@ fn change_passphrase(
     if was_paired {
         next_meta.guard_enabled = true;
     }
+    ks.set_guard_binding(
+        next_meta.guard_enabled,
+        next_rev,
+        if next_meta.guard_enabled {
+            Some(guard_st.device_id.clone())
+        } else {
+            None
+        },
+    );
     ks.change_passphrase_with_meta(
         &state.keystore_path,
         &current_passphrase,
@@ -262,14 +279,21 @@ fn import_encrypted_backup(
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let now = now_unix();
-    let (store, imported_meta) = UnlockedKeystore::import_encrypted_backup_with_meta(
+    let (mut store, imported_meta) = UnlockedKeystore::import_encrypted_backup_with_meta(
         &state.keystore_path,
         &backup_json,
         &passphrase,
     )?;
-    guard_st.apply_imported_backup_meta(imported_meta.as_ref(), now);
+    guard_st.apply_imported_backup_state(&store, imported_meta.as_ref(), now);
     guard_st.save(&state.device_state_path)?;
     let meta = guard_st.build_envelope_meta(store.total_vault_count(), now);
+    if meta.guard_enabled {
+        store.set_guard_binding(
+            true,
+            guard_st.revision,
+            store.bound_device_id().map(ToString::to_string),
+        );
+    }
     store.save_durable_with_meta(&state.keystore_path, Some(meta))?;
     *ks_guard = Some(store);
     Ok(KeystoreStatus {
@@ -305,6 +329,9 @@ fn create_next_vault(
     let next_rev = guard_st.revision.saturating_add(1);
     let mut meta = guard_st.build_envelope_meta(ks.total_vault_count() + 1, now);
     meta.revision = next_rev;
+    if meta.guard_enabled {
+        ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
+    }
     let snap = ks.create_next_vault_with_options(
         &state.keystore_path,
         v,
@@ -388,6 +415,9 @@ fn sign_vault_tx(
     let next_rev = guard_st.revision.saturating_add(1);
     let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     meta.revision = next_rev;
+    if meta.guard_enabled {
+        ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
+    }
 
     let res = ks.sign_once_and_burn_with_meta(
         &state.keystore_path,
@@ -512,6 +542,7 @@ fn confirm_guard_pairing(
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let now = now_unix();
     guard_st.confirm_pairing(&state.device_state_path, &code, ks.kdf_salt_b64(), now)?;
+    ks.set_guard_binding(true, guard_st.revision, Some(guard_st.device_id.clone()));
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     ks.mark_all_backups_confirmed(&state.keystore_path, Some(meta))?;
     Ok(guard_st.to_status(
@@ -622,7 +653,15 @@ fn get_burn_receipt_qr(
         .burn_record
         .as_ref()
         .ok_or_else(|| format!("Vault #{index} has no burn record to sync"))?;
-    guard_st.build_burn_qr_session(entry, record)
+    if !record.broadcast_completed {
+        return Err(
+            "Cannot sync burn receipt before transaction broadcast completes; retry broadcast first."
+                .into(),
+        );
+    }
+    let (tombstone_nonce_b64, tombstone_cipher_b64) =
+        ks.seal_entry_burn_tombstone(parsed_variant, index)?;
+    guard_st.build_burn_qr_session(entry, record, tombstone_nonce_b64, tombstone_cipher_b64)
 }
 
 #[tauri::command]
@@ -635,16 +674,23 @@ fn confirm_burn_receipt_sync(
     let parsed_variant = parse_variant_opt(variant)?;
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    guard_st.ensure_operational()?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let entry = ks.get_entry_summary(parsed_variant, index)?;
     let record = entry
         .burn_record
         .as_ref()
         .ok_or_else(|| format!("Vault #{index} has no burn record"))?;
+    if !record.broadcast_completed {
+        return Err(
+            "Cannot confirm burn receipt sync before transaction broadcast completes.".into(),
+        );
+    }
     guard_st.verify_burn_code(&entry.lock_args_hex, &record.tx_hash, &code)?;
 
     let now = now_unix();
     let next_rev = guard_st.revision.saturating_add(1);
+    ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
     let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     meta.revision = next_rev;
     let updated =
@@ -676,6 +722,7 @@ fn confirm_guard_handover(
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let now = now_unix();
     guard_st.confirm_handover(&state.device_state_path, &code, ks.kdf_salt_b64(), now)?;
+    ks.set_guard_binding(true, guard_st.revision, Some(guard_st.device_id.clone()));
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
     Ok(guard_st.to_status(
@@ -691,6 +738,7 @@ fn reset_guard_for_lost_phone(
     state: State<'_, AppState>,
     passphrase: String,
     confirmed_primary: bool,
+    synced_tip_block: u64,
 ) -> Result<GuardQrSession, String> {
     if !confirmed_primary {
         return Err(
@@ -698,15 +746,26 @@ fn reset_guard_for_lost_phone(
                 .into(),
         );
     }
-    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    // Verifies online chain inspection succeeded on the client before permitting recovery reset
+    // (paired with passphrase verification and explicit primary-PC confirmation).
+    if synced_tip_block == 0 {
+        return Err(
+            "Online on-chain history sync must succeed (syncedTipBlock > 0) before resetting Mobile Guard."
+                .into(),
+        );
+    }
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
-    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     ks.verify_passphrase(&passphrase)?;
     let now = now_unix();
     let next_rev = guard_st.revision.saturating_add(1);
+    // Fail closed: keep `guard_enabled = true` in both encrypted plaintext and envelope meta
+    // until the new phone completes `confirm_guard_pairing`.
+    ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
     let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     meta.revision = next_rev;
-    meta.guard_enabled = false;
+    meta.guard_enabled = true;
     ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
     let env = ks.read_or_seal_envelope(&state.keystore_path, None)?;
     guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)

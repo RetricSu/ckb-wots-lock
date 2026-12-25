@@ -83,6 +83,7 @@ export interface Translations {
     guardUnpaired: string;
     handoverRequired: string;
     resyncRequired: string;
+    recoveryPending: string;
   };
   hero: {
     vaultName: (index: number) => string;
@@ -333,6 +334,9 @@ export interface Translations {
     companionUrlHint: string;
     handoverBanner: string;
     resyncBanner: string;
+    recoveryBanner: string;
+    resumeRecoveryBtn: string;
+    chainSyncRequiredErr: string;
     pendingBackupBanner: (index: number) => string;
     completeBackupBtn: string;
     receiveLockedHint: string;
@@ -424,6 +428,22 @@ export interface Translations {
     blockDoubleSignDesc: (prevDigest: string, newDigest: string) => string;
     blockStaleHandoverTitle: string;
     blockStaleHandoverDesc: (incomingRev: number, phoneRev: number) => string;
+    blockHandoverRevWindowTitle: string;
+    blockHandoverRevWindowDesc: (incomingRev: number, phoneRev: number) => string;
+    blockHandoverSamePcTitle: string;
+    blockHandoverSamePcDesc: string;
+    blockHandoverUnpairedTitle: string;
+    blockHandoverUnpairedDesc: string;
+    blockPairOtherPcTitle: string;
+    blockPairOtherPcDesc: (incomingId: string, activeId: string) => string;
+    blockStalePairTitle: string;
+    blockStalePairDesc: (incomingRev: number, phoneRev: number) => string;
+    blockUnauthenticatedQrTitle: string;
+    blockUnauthenticatedQrDesc: string;
+    blockUnbroadcastBurnTitle: string;
+    blockUnbroadcastBurnDesc: string;
+    blockConflictingBackupTitle: string;
+    blockConflictingBackupDesc: string;
     blockSaltMismatchTitle: string;
     blockSaltMismatchDesc: string;
     burnTitle: (index: number) => string;
@@ -513,6 +533,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       guardUnpaired: "Unpaired",
       handoverRequired: "Handover Required",
       resyncRequired: "Resync Required",
+      recoveryPending: "Recovery Pending",
     },
     hero: {
       vaultName: (i) => `Vault #${i}`,
@@ -783,6 +804,11 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "Mobile Guard Handover required — this PC imported a guarded .woov backup. Scan the Handover QR on your paired phone before creating or signing vaults.",
       resyncBanner:
         "Keystore passphrase was rotated — re-pair / resync Mobile Guard in Settings so your phone holds the new KDF salt before creating or signing vaults.",
+      recoveryBanner:
+        "Lost-phone recovery pairing is pending — finish scanning the new PAIR QR on your replacement phone before creating or signing vaults.",
+      resumeRecoveryBtn: "Resume Recovery Pairing",
+      chainSyncRequiredErr:
+        "Unable to sync on-chain history right now. Connect to a live CKB RPC node and retry before resetting Mobile Guard.",
       pendingBackupBanner: (i) =>
         `Vault #${i} is locked for receiving until its encrypted shadow backup is confirmed on Mobile Guard.`,
       completeBackupBtn: "Complete Shadow Backup",
@@ -892,6 +918,30 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockStaleHandoverTitle: "STALE BACKUP HANDOVER BLOCKED",
       blockStaleHandoverDesc: (inc, ph) =>
         `Incoming PC revision (v${inc}) is older than this phone's revision (v${ph}). Export the latest .woov from this phone first.`,
+      blockHandoverRevWindowTitle: "FORGED HANDOVER REVISION BLOCKED",
+      blockHandoverRevWindowDesc: (inc, ph) =>
+        `Incoming PC revision (v${inc}) exceeds the permitted handover window above phone revision (v${ph}). Refusing handover.`,
+      blockHandoverSamePcTitle: "HANDOVER REQUIRES A DIFFERENT PC",
+      blockHandoverSamePcDesc:
+        "Incoming machine ID matches the already-active PC. Handover is only for migrating to a replacement PC.",
+      blockHandoverUnpairedTitle: "NO ACTIVE PC TO HAND OVER FROM",
+      blockHandoverUnpairedDesc:
+        "This Mobile Guard is not paired yet. Use PAIR from your primary PC instead of HANDOVER.",
+      blockPairOtherPcTitle: "ALREADY PAIRED TO ANOTHER PC — USE HANDOVER",
+      blockPairOtherPcDesc: (inc, act) =>
+        `This phone is already bound to active PC ${act} and refuses ordinary PAIR from ${inc}. To replace a PC, export .woov and run HANDOVER instead.`,
+      blockStalePairTitle: "STALE PAIR REVISION BLOCKED",
+      blockStalePairDesc: (inc, ph) =>
+        `Incoming PAIR revision (v${inc}) is older than this phone's revision (v${ph}). Refusing downgrade.`,
+      blockUnauthenticatedQrTitle: "UNAUTHENTICATED OR FORGED QR BLOCKED",
+      blockUnauthenticatedQrDesc:
+        "The QR origin HMAC authentication tag is missing or invalid for the active PC's pairing secret. This QR may have been forged or tampered with.",
+      blockUnbroadcastBurnTitle: "UNBROADCAST BURN SYNC BLOCKED",
+      blockUnbroadcastBurnDesc:
+        "This burn receipt is marked broadcastCompleted=false. Do not wipe the shadow backup until desktop finishes broadcasting the frozen signed transaction.",
+      blockConflictingBackupTitle: "CONFLICTING VAULT PATCH BLOCKED",
+      blockConflictingBackupDesc:
+        "A different encrypted vault patch already exists for this lock_args or (variant, index). Refusing to overwrite shadow backup history.",
       blockSaltMismatchTitle: "KEYSTORE KDF SALT MISMATCH",
       blockSaltMismatchDesc:
         "Incoming patch uses a different keystore KDF salt (passphrase was rotated or wrong wallet). Re-pair first.",
@@ -981,6 +1031,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       guardUnpaired: "未配对",
       handoverRequired: "需交接",
       resyncRequired: "需重同步",
+      recoveryPending: "待完成恢复",
     },
     hero: {
       vaultName: (i) => `保险库 #${i}`,
@@ -1247,6 +1298,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "需要完成 Mobile Guard 换机交接：本机导入了受护的 .woov 备份，请先用已配对手机扫描「交接二维码」激活本机，再新建或签发交易。",
       resyncBanner:
         "检测到密钥库密码已变更：请先前往设置重新同步 Mobile Guard，确保手机端保存最新 KDF 盐值后再新建或签发。",
+      recoveryBanner:
+        "手机丢失恢复尚未完成：请先用新手机扫描配对二维码并回填 6 位确认码，完成前禁止新建或签发保险库。",
+      resumeRecoveryBtn: "继续恢复配对",
+      chainSyncRequiredErr: "无法连接 CKB 节点同步链上历史，请确保节点在线并重试后再执行重置。",
       pendingBackupBanner: (i) =>
         `保险库 #${i} 尚未在 Mobile Guard 确认加密影子备份，收款地址已锁定。`,
       completeBackupBtn: "立即完成影子备份",
@@ -1353,6 +1408,28 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockStaleHandoverTitle: "已拦截过期备份交接",
       blockStaleHandoverDesc: (inc, ph) =>
         `新电脑版本 (v${inc}) 低于手机端记录版本 (v${ph})，请先从手机导出最新 .woov 备份给新电脑。`,
+      blockHandoverRevWindowTitle: "已拦截异常版本号交接",
+      blockHandoverRevWindowDesc: (inc, ph) =>
+        `新电脑版本 (v${inc}) 超出手机端当前版本 (v${ph}) 允许的交接窗口，已拒绝交接。`,
+      blockHandoverSamePcTitle: "交接仅限新电脑执行",
+      blockHandoverSamePcDesc: "新电脑 ID 与当前已活跃主机相同，无需执行换机交接。",
+      blockHandoverUnpairedTitle: "当前尚未配对任何主机",
+      blockHandoverUnpairedDesc: "手机裁判端尚未配对主力电脑，请先使用 PAIR 流程配对。",
+      blockPairOtherPcTitle: "已绑定其他主机 — 请使用换机交接",
+      blockPairOtherPcDesc: (inc, act) =>
+        `当前手机已锁定主力主机 ${act}，拒绝来自 ${inc} 的普通 PAIR 请求。如需更换电脑，请导出 .woov 并走 HANDOVER 流程。`,
+      blockStalePairTitle: "已拦截旧版本配对降级",
+      blockStalePairDesc: (inc, ph) =>
+        `配对二维码版本 (v${inc}) 低于手机当前版本 (v${ph})，已拒绝降级覆盖。`,
+      blockUnauthenticatedQrTitle: "已拦截未认证或被篡改的二维码",
+      blockUnauthenticatedQrDesc:
+        "二维码来源 HMAC 认证标签缺失或校验失败，该二维码并非当前活跃主机签发或内容已被篡改。",
+      blockUnbroadcastBurnTitle: "已拦截未广播交易的烧毁同步",
+      blockUnbroadcastBurnDesc:
+        "该烧毁回执标记交易尚未完成广播（broadcastCompleted=false）。为防资金死锁，拒绝抹除影子备份，请先在桌面端重试广播。",
+      blockConflictingBackupTitle: "已拦截冲突的保险库备份覆盖",
+      blockConflictingBackupDesc:
+        "该 lock_args 或 (variant, index) 已存在不同内容哈希的加密备份，拒绝覆盖影子备份记录。",
       blockSaltMismatchTitle: "密钥库 KDF 盐值不匹配",
       blockSaltMismatchDesc:
         "该增量备份使用的 KDF 盐值与手机端不符（可能已修改密码或来自其他密钥库），请先重新配对。",

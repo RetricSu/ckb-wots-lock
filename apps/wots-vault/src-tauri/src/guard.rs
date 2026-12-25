@@ -1,5 +1,6 @@
 use crate::keystore::{
-    EncryptedEnvelope, EncryptedVaultPatch, EnvelopeMetadata, VaultEntry, write_atomic_secure,
+    EncryptedEnvelope, EncryptedVaultPatch, EnvelopeMetadata, UnlockedKeystore, VaultEntry,
+    compact_burn_record_for_sync, write_atomic_secure,
 };
 use crate::vault::{BurnRecord, SighashModeArg, VaultVariant, decode_hex_32, encode_0x};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -125,6 +126,112 @@ pub fn variant_wire_str(variant: VaultVariant) -> &'static str {
     }
 }
 
+pub fn sighash_mode_wire_str(mode: SighashModeArg) -> &'static str {
+    match mode {
+        SighashModeArg::All => "all",
+        SighashModeArg::Partial => "partial",
+    }
+}
+
+/// Computes a full 256-bit HMAC-SHA256 origin authentication tag (`0x` + 64 lowercase hex chars)
+/// for PC -> Phone QR payloads (`BACKUP`, `APPROVE`, `BURN`).
+pub fn compute_qr_auth_tag_hex(
+    pairing_secret_hex: &str,
+    canonical_msg: &str,
+) -> Result<String, String> {
+    let secret = Zeroizing::new(decode_hex_32(pairing_secret_hex)?);
+    let tag = hmac_sha256(&*secret, canonical_msg.as_bytes());
+    Ok(encode_0x(&tag))
+}
+
+/// Constant-time verification of a 256-bit HMAC-SHA256 QR origin authentication tag.
+pub fn verify_qr_auth_tag_hex(
+    pairing_secret_hex: &str,
+    canonical_msg: &str,
+    provided_tag_hex: &str,
+) -> Result<bool, String> {
+    let Ok(provided) = decode_hex_32(provided_tag_hex) else {
+        return Ok(false);
+    };
+    let secret = Zeroizing::new(decode_hex_32(pairing_secret_hex)?);
+    let expected = hmac_sha256(&*secret, canonical_msg.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in provided.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    Ok(diff == 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_backup_qr_auth_msg(
+    v: u32,
+    device_id: &str,
+    rev: u64,
+    kdf_salt_b64: &str,
+    variant: VaultVariant,
+    index: u32,
+    lock_args_hex: &str,
+    created_at_unix: u64,
+    nonce_b64: &str,
+    patch_cipher_b64: &str,
+    content_hash_hex: &str,
+) -> String {
+    format!(
+        "QR_BACKUP|{v}|{device_id}|{rev}|{}|{}|{index}|{}|{created_at_unix}|{}|{}|{}",
+        kdf_salt_b64.trim(),
+        variant_wire_str(variant),
+        lock_args_hex.trim().to_lowercase(),
+        nonce_b64.trim(),
+        patch_cipher_b64.trim(),
+        content_hash_hex.trim().to_lowercase()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_approve_qr_auth_msg(
+    v: u32,
+    device_id: &str,
+    rev: u64,
+    variant: VaultVariant,
+    index: u32,
+    lock_args_hex: &str,
+    sighash_digest_hex: &str,
+    sighash_mode: SighashModeArg,
+    destination: &str,
+    amount_shannons: &str,
+    fee_shannons: &str,
+) -> String {
+    format!(
+        "QR_APPROVE|{v}|{device_id}|{rev}|{}|{index}|{}|{}|{}|{destination}|{amount_shannons}|{fee_shannons}",
+        variant_wire_str(variant),
+        lock_args_hex.trim().to_lowercase(),
+        sighash_digest_hex.trim().to_lowercase(),
+        sighash_mode_wire_str(sighash_mode)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_burn_qr_auth_msg(
+    v: u32,
+    device_id: &str,
+    rev: u64,
+    variant: VaultVariant,
+    index: u32,
+    lock_args_hex: &str,
+    tx_hash_hex: &str,
+    tombstone_nonce_b64: &str,
+    tombstone_cipher_b64: &str,
+) -> String {
+    format!(
+        "QR_BURN|{v}|{device_id}|{rev}|{}|{index}|{}|{}|{}|{}",
+        variant_wire_str(variant),
+        lock_args_hex.trim().to_lowercase(),
+        tx_hash_hex.trim().to_lowercase(),
+        tombstone_nonce_b64.trim(),
+        tombstone_cipher_b64.trim()
+    )
+}
+
 /// Canonical content hash for an incremental encrypted vault patch.
 ///
 /// Formula (shared verbatim with TypeScript `computePatchContentHashHex`):
@@ -236,6 +343,8 @@ pub struct GuardBackupPayload {
     pub nonce_b64: String,
     pub patch_cipher_b64: String,
     pub content_hash_hex: String,
+    #[serde(default)]
+    pub auth_tag_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +362,8 @@ pub struct GuardApprovePayload {
     pub destination: String,
     pub amount_shannons: String,
     pub fee_shannons: String,
+    #[serde(default)]
+    pub auth_tag_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +383,12 @@ pub struct GuardBurnPayload {
     pub randomizer_hex: Option<String>,
     #[serde(default)]
     pub created_at_unix: u64,
+    #[serde(default)]
+    pub tombstone_nonce_b64: String,
+    #[serde(default)]
+    pub tombstone_cipher_b64: String,
+    #[serde(default)]
+    pub auth_tag_hex: String,
     pub burn_record: BurnRecord,
 }
 
@@ -295,6 +412,7 @@ pub struct GuardStatus {
     pub paired: bool,
     pub needs_handover: bool,
     pub needs_resync: bool,
+    pub recovery_pending: bool,
     pub revision: u64,
     pub updated_at_unix: u64,
     pub pending_backup_count: usize,
@@ -328,6 +446,8 @@ pub struct DeviceGuardState {
     pub needs_handover: bool,
     #[serde(default)]
     pub needs_resync: bool,
+    #[serde(default)]
+    pub recovery_pending: bool,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -384,6 +504,7 @@ impl DeviceGuardState {
             paired: false,
             needs_handover: false,
             needs_resync: false,
+            recovery_pending: false,
             revision: 0,
             updated_at_unix: now_unix,
             active_pairing_secret_hex: None,
@@ -410,7 +531,10 @@ impl DeviceGuardState {
             last_device_id: self.device_id.clone(),
             last_device_name: self.device_name.clone(),
             vault_count,
-            guard_enabled: self.paired || self.needs_handover || self.needs_resync,
+            guard_enabled: self.paired
+                || self.needs_handover
+                || self.needs_resync
+                || self.recovery_pending,
         }
     }
 
@@ -427,6 +551,7 @@ impl DeviceGuardState {
             paired: self.paired,
             needs_handover: self.needs_handover,
             needs_resync: self.needs_resync,
+            recovery_pending: self.recovery_pending,
             revision: self.revision,
             updated_at_unix: self.updated_at_unix,
             pending_backup_count,
@@ -458,6 +583,12 @@ impl DeviceGuardState {
     }
 
     pub fn ensure_operational(&self) -> Result<(), String> {
+        if self.recovery_pending {
+            return Err(
+                "Mobile Guard recovery pairing is pending — finish pairing your new phone before creating or signing vaults."
+                    .into(),
+            );
+        }
         if self.needs_handover {
             return Err(
                 "Mobile Guard handover required: scan the Handover QR on your paired phone to activate this PC."
@@ -473,10 +604,58 @@ impl DeviceGuardState {
         Ok(())
     }
 
-    /// Updates local machine state after importing an encrypted `.woov` backup.
-    /// Never overwrites `device_id` or `device_name`, and never copies a pairing secret.
-    pub fn apply_imported_backup_meta(
+    /// Reconciles local `device.json` against an unlocked keystore's AEAD-authenticated Guard binding
+    /// (and outer envelope metadata). Fails closed into `needs_handover = true` if `device.json` was
+    /// deleted, corrupted, or belongs to another machine.
+    pub fn reconcile_with_unlocked_keystore(
         &mut self,
+        device_state_path: &Path,
+        ks: &UnlockedKeystore,
+        env_meta: Option<&EnvelopeMetadata>,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        let guard_required = ks.guard_enabled() || env_meta.is_some_and(|m| m.guard_enabled);
+        if !guard_required {
+            return Ok(());
+        }
+
+        let max_rev = self
+            .revision
+            .max(ks.guard_revision())
+            .max(env_meta.map_or(0, |m| m.revision));
+        let rev_changed = max_rev != self.revision;
+        self.revision = max_rev;
+
+        let valid_resync_state = self.needs_resync
+            && self.paired
+            && self.active_pairing_secret_hex.is_some()
+            && ks.bound_device_id().is_none_or(|id| id == self.device_id);
+        let binding_ok = self.paired
+            && self.active_pairing_secret_hex.is_some()
+            && self.paired_kdf_salt_b64.as_deref() == Some(ks.kdf_salt_b64())
+            && ks.bound_device_id().is_none_or(|id| id == self.device_id);
+
+        if !binding_ok && !valid_resync_state && !self.recovery_pending {
+            self.clear_active_secret();
+            self.clear_pending_sessions();
+            self.paired = false;
+            self.needs_resync = false;
+            self.needs_handover = true;
+            self.updated_at_unix = now_unix;
+            self.save(device_state_path)?;
+        } else if rev_changed {
+            self.updated_at_unix = now_unix;
+            self.save(device_state_path)?;
+        }
+        Ok(())
+    }
+
+    /// Updates local machine state after importing an encrypted `.woov` backup.
+    /// Uses both AEAD-authenticated plaintext binding and outer envelope metadata.
+    /// Never overwrites `device_id` or `device_name`, and never copies a pairing secret.
+    pub fn apply_imported_backup_state(
+        &mut self,
+        ks: &UnlockedKeystore,
         meta: Option<&EnvelopeMetadata>,
         now_unix: u64,
     ) {
@@ -484,14 +663,15 @@ impl DeviceGuardState {
         self.clear_pending_sessions();
         self.paired = false;
         self.needs_resync = false;
+        self.recovery_pending = false;
         self.paired_kdf_salt_b64 = None;
 
-        if let Some(m) = meta {
-            self.revision = self.revision.max(m.revision);
-            self.needs_handover = m.guard_enabled;
-        } else {
-            self.needs_handover = false;
-        }
+        let guard_enabled = ks.guard_enabled() || meta.is_some_and(|m| m.guard_enabled);
+        let imported_rev = ks
+            .guard_revision()
+            .max(meta.map_or(0, |m| m.revision));
+        self.revision = self.revision.max(imported_rev);
+        self.needs_handover = guard_enabled;
         self.updated_at_unix = now_unix;
     }
 
@@ -580,6 +760,7 @@ impl DeviceGuardState {
         self.paired = true;
         self.needs_handover = false;
         self.needs_resync = false;
+        self.recovery_pending = false;
         self.revision = self.revision.max(1);
         self.updated_at_unix = now_unix;
         self.paired_kdf_salt_b64 = Some(kdf_salt_b64.to_string());
@@ -655,6 +836,7 @@ impl DeviceGuardState {
         self.paired = true;
         self.needs_handover = false;
         self.needs_resync = false;
+        self.recovery_pending = false;
         self.revision = self.revision.saturating_add(1);
         self.updated_at_unix = now_unix;
         self.paired_kdf_salt_b64 = Some(kdf_salt_b64.to_string());
@@ -667,9 +849,27 @@ impl DeviceGuardState {
         patch: &EncryptedVaultPatch,
     ) -> Result<GuardQrSession, String> {
         self.ensure_operational()?;
-        if !self.paired {
-            return Err("Mobile Guard is not paired on this PC".into());
-        }
+        let secret = self
+            .active_pairing_secret_hex
+            .as_deref()
+            .filter(|_| self.paired)
+            .ok_or_else(|| "Mobile Guard is not paired on this PC".to_string())?;
+        let lock_args_lower = patch.lock_args_hex.to_lowercase();
+        let content_hash_lower = patch.content_hash_hex.to_lowercase();
+        let auth_msg = build_backup_qr_auth_msg(
+            GUARD_PROTOCOL_VERSION,
+            &self.device_id,
+            self.revision,
+            kdf_salt_b64,
+            patch.variant,
+            patch.index,
+            &lock_args_lower,
+            patch.created_at_unix,
+            &patch.nonce_b64,
+            &patch.patch_cipher_b64,
+            &content_hash_lower,
+        );
+        let auth_tag_hex = compute_qr_auth_tag_hex(secret, &auth_msg)?;
         let payload = GuardBackupPayload {
             v: GUARD_PROTOCOL_VERSION,
             device_id: self.device_id.clone(),
@@ -678,18 +878,19 @@ impl DeviceGuardState {
             kdf_salt_b64: kdf_salt_b64.to_string(),
             variant: patch.variant,
             index: patch.index,
-            lock_args_hex: patch.lock_args_hex.to_lowercase(),
+            lock_args_hex: lock_args_lower,
             created_at_unix: patch.created_at_unix,
             nonce_b64: patch.nonce_b64.clone(),
             patch_cipher_b64: patch.patch_cipher_b64.clone(),
-            content_hash_hex: patch.content_hash_hex.to_lowercase(),
+            content_hash_hex: content_hash_lower.clone(),
+            auth_tag_hex,
         };
         let uri = encode_guard_uri("backup", &payload)?;
         Ok(GuardQrSession {
             action: "backup".into(),
             uri,
             revision: self.revision,
-            digest_hex: payload.content_hash_hex,
+            digest_hex: content_hash_lower,
             inline_envelope_included: false,
         })
     }
@@ -732,11 +933,28 @@ impl DeviceGuardState {
         fee_shannons: String,
     ) -> Result<GuardQrSession, String> {
         self.ensure_operational()?;
-        if !self.paired {
-            return Err("Mobile Guard is not paired on this PC".into());
-        }
+        let secret = self
+            .active_pairing_secret_hex
+            .as_deref()
+            .filter(|_| self.paired)
+            .ok_or_else(|| "Mobile Guard is not paired on this PC".to_string())?;
         let digest_bytes = decode_hex_32(sighash_digest_hex)?;
         let normalized_digest = encode_0x(&digest_bytes);
+        let lock_args_lower = lock_args_hex.to_lowercase();
+        let auth_msg = build_approve_qr_auth_msg(
+            GUARD_PROTOCOL_VERSION,
+            &self.device_id,
+            self.revision,
+            variant,
+            index,
+            &lock_args_lower,
+            &normalized_digest,
+            sighash_mode,
+            &destination,
+            &amount_shannons,
+            &fee_shannons,
+        );
+        let auth_tag_hex = compute_qr_auth_tag_hex(secret, &auth_msg)?;
         let payload = GuardApprovePayload {
             v: GUARD_PROTOCOL_VERSION,
             device_id: self.device_id.clone(),
@@ -744,12 +962,13 @@ impl DeviceGuardState {
             rev: self.revision,
             variant,
             index,
-            lock_args_hex: lock_args_hex.to_lowercase(),
+            lock_args_hex: lock_args_lower,
             sighash_digest_hex: normalized_digest.clone(),
             sighash_mode,
             destination,
             amount_shannons,
             fee_shannons,
+            auth_tag_hex,
         };
         let uri = encode_guard_uri("approve", &payload)?;
         Ok(GuardQrSession {
@@ -790,35 +1009,53 @@ impl DeviceGuardState {
         &self,
         entry: &VaultEntry,
         burn_record: &BurnRecord,
+        tombstone_nonce_b64: String,
+        tombstone_cipher_b64: String,
     ) -> Result<GuardQrSession, String> {
-        if !self.paired {
-            return Err("Mobile Guard is not paired on this PC".into());
+        self.ensure_operational()?;
+        let secret = self
+            .active_pairing_secret_hex
+            .as_deref()
+            .filter(|_| self.paired)
+            .ok_or_else(|| "Mobile Guard is not paired on this PC".to_string())?;
+        if !burn_record.broadcast_completed {
+            return Err(
+                "Cannot sync burn receipt before transaction broadcast completes; retry broadcast first."
+                    .into(),
+            );
         }
-        // Keep the burn receipt QR compact so phone cameras scan instantly.
-        let mut compact_record = burn_record.clone();
-        compact_record.prepared_tx_json = None;
-        compact_record.broadcast_completed = true;
-        compact_record.burn_synced_to_guard = true;
-        if compact_record.sighash_mode == SighashModeArg::All
-            || compact_record
-                .witness_lock_hex
-                .as_ref()
-                .is_some_and(|w| w.len() > 700)
-        {
-            compact_record.witness_lock_hex = None;
+        if tombstone_nonce_b64.trim().is_empty() || tombstone_cipher_b64.trim().is_empty() {
+            return Err("missing AEAD burn tombstone payload".into());
         }
+        let compact_record = compact_burn_record_for_sync(burn_record);
         let tx_hash_norm = compact_record.tx_hash.trim().to_lowercase();
+        let lock_args_lower = entry.lock_args_hex.to_lowercase();
+        let auth_msg = build_burn_qr_auth_msg(
+            GUARD_PROTOCOL_VERSION,
+            &self.device_id,
+            self.revision,
+            entry.variant,
+            entry.index,
+            &lock_args_lower,
+            &tx_hash_norm,
+            &tombstone_nonce_b64,
+            &tombstone_cipher_b64,
+        );
+        let auth_tag_hex = compute_qr_auth_tag_hex(secret, &auth_msg)?;
         let payload = GuardBurnPayload {
             v: GUARD_PROTOCOL_VERSION,
             device_id: self.device_id.clone(),
             rev: self.revision,
             variant: entry.variant,
             index: entry.index,
-            lock_args_hex: entry.lock_args_hex.to_lowercase(),
+            lock_args_hex: lock_args_lower,
             pk_root_hex: entry.pk_root_hex.clone(),
             pub_seed_hex: entry.pub_seed_hex.clone(),
             randomizer_hex: entry.randomizer_hex.clone(),
             created_at_unix: entry.created_at_unix,
+            tombstone_nonce_b64,
+            tombstone_cipher_b64,
+            auth_tag_hex,
             burn_record: compact_record,
         };
         let uri = encode_guard_uri("burn", &payload)?;
@@ -856,7 +1093,8 @@ impl DeviceGuardState {
     }
 
     /// Disaster recovery when the paired phone is lost or broken.
-    /// Clears old pairing state, bumps revision, and starts a fresh `PAIR` session.
+    /// Clears old pairing state, marks `recovery_pending = true` (fail-closed until new phone confirms),
+    /// bumps revision, and starts a fresh `PAIR` session.
     pub fn reset_for_lost_phone(
         &mut self,
         device_state_path: &Path,
@@ -868,6 +1106,7 @@ impl DeviceGuardState {
         self.paired = false;
         self.needs_handover = false;
         self.needs_resync = false;
+        self.recovery_pending = true;
         self.paired_kdf_salt_b64 = None;
         self.revision = self.revision.saturating_add(1);
         self.updated_at_unix = now_unix;
@@ -1003,11 +1242,13 @@ mod tests {
             nonce_b64: "bm9uY2U=".into(),
             patch_cipher_b64: "Y2lwaGVy".into(),
             content_hash_hex: encode_0x(&[0x44; 32]),
+            auth_tag_hex: encode_0x(&[0x99; 32]),
         };
         let uri_backup = encode_guard_uri("backup", &backup).unwrap();
         let dec_backup: GuardBackupPayload = decode_guard_uri(&uri_backup, "backup").unwrap();
         assert_eq!(dec_backup.index, 1);
         assert_eq!(dec_backup.content_hash_hex, backup.content_hash_hex);
+        assert_eq!(dec_backup.auth_tag_hex, backup.auth_tag_hex);
 
         let approve = GuardApprovePayload {
             v: 1,
@@ -1022,10 +1263,12 @@ mod tests {
             destination: "ckt1dest".into(),
             amount_shannons: "10000000000".into(),
             fee_shannons: "1164".into(),
+            auth_tag_hex: encode_0x(&[0x98; 32]),
         };
         let uri_approve = encode_guard_uri("approve", &approve).unwrap();
         let dec_approve: GuardApprovePayload = decode_guard_uri(&uri_approve, "approve").unwrap();
         assert_eq!(dec_approve.sighash_digest_hex, approve.sighash_digest_hex);
+        assert_eq!(dec_approve.auth_tag_hex, approve.auth_tag_hex);
 
         let burn = GuardBurnPayload {
             v: 1,
@@ -1038,6 +1281,9 @@ mod tests {
             pub_seed_hex: encode_0x(&[0x35; 16]),
             randomizer_hex: Some(encode_0x(&[0x36; 32])),
             created_at_unix: 1_700_000_001,
+            tombstone_nonce_b64: "bm9uY2U=".into(),
+            tombstone_cipher_b64: "dG9tYg==".into(),
+            auth_tag_hex: encode_0x(&[0x97; 32]),
             burn_record: BurnRecord {
                 index: 1,
                 message_digest_hex: encode_0x(&[0x55; 32]),
@@ -1077,5 +1323,73 @@ mod tests {
             decode_guard_uri(&uri_handover, "handover").unwrap();
         assert_eq!(dec_handover.new_device_id, "dev_bbb");
         assert!(decode_guard_uri::<GuardPairPayload>(&uri_handover, "pair").is_err());
+    }
+
+    #[test]
+    fn test_qr_auth_tag_hex_parity_and_tamper_rejection() {
+        let secret = "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let device_id = "dev_00112233445566778899aabbccddeeff";
+        let lock_args = "0x9e348a10c4f82e71b30562d917440bc1f02a63d8e71a99c3810644a9c2817f04";
+        let digest = "0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427bbc";
+
+        let backup_msg = build_backup_qr_auth_msg(
+            1,
+            device_id,
+            2,
+            "c2FsdA==",
+            VaultVariant::WotsC,
+            1,
+            lock_args,
+            1_700_000_001,
+            "bm9uY2U=",
+            "Y2lwaGVy",
+            digest,
+        );
+        let backup_tag = compute_qr_auth_tag_hex(secret, &backup_msg).unwrap();
+        assert_eq!(
+            backup_tag,
+            "0x05d61a95b746e45f2e0c5ed2687d3e928d74d6f9e5f0e3a92b6ea879de87e072"
+        );
+
+        let approve_msg = build_approve_qr_auth_msg(
+            1,
+            device_id,
+            2,
+            VaultVariant::WotsC,
+            1,
+            lock_args,
+            digest,
+            SighashModeArg::All,
+            "ckt1dest",
+            "10000000000",
+            "1164",
+        );
+        let approve_tag = compute_qr_auth_tag_hex(secret, &approve_msg).unwrap();
+        assert_eq!(
+            approve_tag,
+            "0xb22abeb5b92bb11df9d36773dc5f538dc26808f4f54ec62fbdfcb6a2a9692c78"
+        );
+
+        let burn_msg = build_burn_qr_auth_msg(
+            1,
+            device_id,
+            3,
+            VaultVariant::WotsC,
+            1,
+            lock_args,
+            digest,
+            "bm9uY2U=",
+            "dG9tYg==",
+        );
+        let burn_tag = compute_qr_auth_tag_hex(secret, &burn_msg).unwrap();
+        assert_eq!(
+            burn_tag,
+            "0xac2b402aefec9bc8274a8f1b199e4fe583dc72f9e6873c5312dbbf2137a4c140"
+        );
+
+        assert!(verify_qr_auth_tag_hex(secret, &approve_msg, &approve_tag).unwrap());
+        assert!(!verify_qr_auth_tag_hex(secret, &approve_msg, &backup_tag).unwrap());
+        assert!(!verify_qr_auth_tag_hex(secret, &approve_msg, "").unwrap());
+        assert!(!verify_qr_auth_tag_hex(secret, &approve_msg, "0xdeadbeef").unwrap());
     }
 }

@@ -192,6 +192,7 @@ export function App() {
   const [lostPhonePass, setLostPhonePass] = useState<string>("");
   const [lostPhoneConfirmed, setLostPhoneConfirmed] = useState<boolean>(false);
   const [lostPhoneChainSynced, setLostPhoneChainSynced] = useState<boolean>(false);
+  const [lostPhoneSyncedTip, setLostPhoneSyncedTip] = useState<number | null>(null);
 
   // Optional user-supplied external Secp256k1 fee payer (strictly empty by default, memory-only)
   const [feePayerPrivKey, setFeePayerPrivKey] = useState<string>("");
@@ -597,9 +598,9 @@ export function App() {
       const target =
         explicitVault ??
         previewStore[variant]?.find((v) => v.info.index === index)?.info;
-      if (!target?.burnRecord) return;
+      if (!target?.burnRecord || target.burnRecord.broadcastCompleted === false) return;
       try {
-        const session = previewBuildBurnQr(previewGuard, target);
+        const session = await previewBuildBurnQr(previewGuard, target);
         setGuardModal({ kind: "burn", session, variant, index });
       } catch (err) {
         setNotice({ kind: "err", text: String(err) });
@@ -818,14 +819,56 @@ export function App() {
     }
   };
 
+  const verifyChainSyncForRecovery = async (): Promise<number | null> => {
+    if (previewMode) {
+      const tipNum = Number(PREVIEW_TIP_BLOCK);
+      setLostPhoneChainSynced(true);
+      setLostPhoneSyncedTip(tipNum);
+      setNotice({ kind: "ok", text: t.messages.syncPreviewOk(PREVIEW_TIP_BLOCK) });
+      return tipNum;
+    }
+    if (!activeDeployment || !client) {
+      setLostPhoneChainSynced(false);
+      setLostPhoneSyncedTip(null);
+      setNotice({ kind: "err", text: t.guard.chainSyncRequiredErr });
+      return null;
+    }
+    try {
+      setBusyAction(t.messages.syncingChain);
+      const [freshWallet, tip] = await Promise.all([
+        invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant }),
+        client.getTip(),
+      ]);
+      const tipNum = Number(tip);
+      if (!Number.isFinite(tipNum) || tipNum <= 0) {
+        throw new Error("Invalid CKB tip block number");
+      }
+      setWallet(freshWallet);
+      await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
+      setLostPhoneChainSynced(true);
+      setLostPhoneSyncedTip(tipNum);
+      return tipNum;
+    } catch (err) {
+      setLostPhoneChainSynced(false);
+      setLostPhoneSyncedTip(null);
+      setNotice({ kind: "err", text: `${t.guard.chainSyncRequiredErr} (${String(err)})` });
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleResetLostPhone = async () => {
-    if (!lostPhoneConfirmed) return;
+    if (!lostPhoneConfirmed || !lostPhoneChainSynced || !lostPhoneSyncedTip || lostPhoneSyncedTip <= 0) {
+      return;
+    }
     if (previewMode) {
       const resetBase: PreviewGuardInternalState = {
         ...previewGuard,
         paired: false,
         needsHandover: false,
         needsResync: false,
+        recoveryPending: true,
         activePairingSecretHex: null,
         revision: previewGuard.revision + 1,
       };
@@ -834,6 +877,8 @@ export function App() {
       setLostPhoneModalOpen(false);
       setLostPhonePass("");
       setLostPhoneConfirmed(false);
+      setLostPhoneChainSynced(false);
+      setLostPhoneSyncedTip(null);
       setGuardCodeInput("");
       setGuardModal({ kind: "pair", session });
       return;
@@ -843,11 +888,14 @@ export function App() {
       const session = await invoke<GuardQrSession>("reset_guard_for_lost_phone", {
         passphrase: lostPhonePass,
         confirmedPrimary: lostPhoneConfirmed,
+        syncedTipBlock: lostPhoneSyncedTip,
       });
       await refreshGuardStatus();
       setLostPhoneModalOpen(false);
       setLostPhonePass("");
       setLostPhoneConfirmed(false);
+      setLostPhoneChainSynced(false);
+      setLostPhoneSyncedTip(null);
       setGuardCodeInput("");
       setGuardModal({ kind: "pair", session });
     } catch (err) {
@@ -967,6 +1015,10 @@ export function App() {
 
   const handleCreateVault = async () => {
     if (previewMode) {
+      if (previewGuard.recoveryPending) {
+        setNotice({ kind: "err", text: t.guard.recoveryBanner });
+        return;
+      }
       if (previewGuard.needsHandover) {
         setNotice({ kind: "err", text: t.guard.handoverBanner });
         return;
@@ -1057,6 +1109,10 @@ export function App() {
       setNotice({ kind: "err", text: t.guard.pendingBackupBanner(selectedVault.index) });
       return;
     }
+    if (guardStatus?.recoveryPending) {
+      setNotice({ kind: "err", text: t.guard.recoveryBanner });
+      return;
+    }
     if (guardStatus?.needsHandover) {
       setNotice({ kind: "err", text: t.guard.handoverBanner });
       return;
@@ -1100,17 +1156,16 @@ export function App() {
       setDualInspection(buildPreviewDualInspection(digest, sighashMode === "partial", 1389));
       setSendApproveCode("");
       if (previewGuard.paired) {
-        setSendApproveSession(
-          previewBuildApproveQr(
-            previewGuard,
-            selectedVault,
-            digest,
-            sighashMode,
-            destAddress.trim(),
-            out.toString(),
-            initFee.toString(),
-          ),
+        const approveSession = await previewBuildApproveQr(
+          previewGuard,
+          selectedVault,
+          digest,
+          sighashMode,
+          destAddress.trim(),
+          out.toString(),
+          initFee.toString(),
         );
+        setSendApproveSession(approveSession);
       } else {
         setSendApproveSession(null);
       }
@@ -1259,7 +1314,7 @@ export function App() {
           : t.messages.broadcastPreviewCommittedOk(simTxHash),
       });
       if (nextGuard.paired) {
-        const burnSession = previewBuildBurnQr(nextGuard, updatedVaultInfo);
+        const burnSession = await previewBuildBurnQr(nextGuard, updatedVaultInfo);
         setGuardCodeInput("");
         setGuardModal({
           kind: "burn",
@@ -2228,6 +2283,24 @@ export function App() {
           </div>
         )}
 
+        {!guardStatus?.needsHandover && !guardStatus?.needsResync && guardStatus?.recoveryPending && (
+          <div className="guard-banner guard-banner-warn">
+            <div className="guard-banner-text">
+              <ShieldAlert size={16} />
+              <span>{t.guard.recoveryBanner}</span>
+            </div>
+            <div className="ok-row-right">
+              <button
+                type="button"
+                className="ok-btn ok-btn-sm ok-btn-amber"
+                onClick={() => void handleStartPairing()}
+              >
+                {t.guard.resumeRecoveryBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ==================== PAGE 1: Assets ==================== */}
         {navPage === "assets" && (
           <main className="ok-container">
@@ -2339,6 +2412,7 @@ export function App() {
                       disabled={
                         selectedVault.chainStatus.lifecycle !== "FUNDED" ||
                         selectedVault.backupConfirmed === false ||
+                        guardStatus?.recoveryPending ||
                         guardStatus?.needsHandover ||
                         guardStatus?.needsResync ||
                         !!busyAction
@@ -2393,6 +2467,7 @@ export function App() {
 
                     {guardStatus?.paired &&
                       selectedVault.burnRecord &&
+                      selectedVault.burnRecord.broadcastCompleted !== false &&
                       !selectedVault.burnRecord.burnSyncedToGuard && (
                         <button
                           type="button"
@@ -2757,17 +2832,19 @@ export function App() {
                                 {t.guard.retryBroadcastBtn}
                               </button>
                             )}
-                            {guardStatus?.paired && !record.burnSyncedToGuard && (
-                              <button
-                                type="button"
-                                className="ok-btn ok-btn-sm ok-btn-secondary"
-                                onClick={() =>
-                                  void handleOpenBurnSyncQr(record.variant, record.index)
-                                }
-                              >
-                                {t.guard.syncBurnBtn}
-                              </button>
-                            )}
+                            {guardStatus?.paired &&
+                              record.broadcastCompleted !== false &&
+                              !record.burnSyncedToGuard && (
+                                <button
+                                  type="button"
+                                  className="ok-btn ok-btn-sm ok-btn-secondary"
+                                  onClick={() =>
+                                    void handleOpenBurnSyncQr(record.variant, record.index)
+                                  }
+                                >
+                                  {t.guard.syncBurnBtn}
+                                </button>
+                              )}
                             {record.sighashMode === "partial" &&
                               record.witnessLockHex &&
                               record.partialInputs.length > 0 &&
@@ -3008,7 +3085,7 @@ export function App() {
                       <strong>{t.guard.sectionTitle}</strong>
                       <span
                         className={`ok-badge ${
-                          guardStatus.needsHandover
+                          guardStatus.needsHandover || guardStatus.recoveryPending
                             ? "ok-badge-burned"
                             : guardStatus.needsResync
                               ? "ok-badge-pending"
@@ -3020,11 +3097,13 @@ export function App() {
                         <Smartphone size={11} />
                         {guardStatus.needsHandover
                           ? t.badge.handoverRequired
-                          : guardStatus.needsResync
-                            ? t.badge.resyncRequired
-                            : guardStatus.paired
-                              ? t.badge.guardPaired
-                              : t.badge.guardUnpaired}
+                          : guardStatus.recoveryPending
+                            ? t.badge.recoveryPending
+                            : guardStatus.needsResync
+                              ? t.badge.resyncRequired
+                              : guardStatus.paired
+                                ? t.badge.guardPaired
+                                : t.badge.guardUnpaired}
                       </span>
                     </div>
                     <span>{t.guard.sectionSub}</span>
@@ -3039,6 +3118,16 @@ export function App() {
                       >
                         <Smartphone size={13} />
                         <span>{t.guard.handoverBtn}</span>
+                      </button>
+                    ) : guardStatus.recoveryPending ? (
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-amber"
+                        onClick={() => void handleStartPairing()}
+                        disabled={!!busyAction}
+                      >
+                        <Smartphone size={13} />
+                        <span>{t.guard.resumeRecoveryBtn}</span>
                       </button>
                     ) : guardStatus.needsResync ? (
                       <button
@@ -3060,28 +3149,20 @@ export function App() {
                         <Smartphone size={13} />
                         <span>{t.guard.pairBtn}</span>
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="ok-btn ok-btn-sm ok-btn-secondary"
-                        onClick={() => void handleStartPairing()}
-                        disabled={!!busyAction}
-                      >
-                        <Smartphone size={13} />
-                        <span>{t.guard.repairBtn}</span>
-                      </button>
-                    )}
+                    ) : null}
 
-                    {!guardStatus.paired && !guardStatus.needsHandover && (
-                      <button
-                        type="button"
-                        className="ok-btn ok-btn-sm ok-btn-ghost"
-                        onClick={() => void handleStartHandover()}
-                        disabled={!!busyAction}
-                      >
-                        {t.guard.handoverBtn}
-                      </button>
-                    )}
+                    {!guardStatus.paired &&
+                      !guardStatus.needsHandover &&
+                      !guardStatus.recoveryPending && (
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn-sm ok-btn-ghost"
+                          onClick={() => void handleStartHandover()}
+                          disabled={!!busyAction}
+                        >
+                          {t.guard.handoverBtn}
+                        </button>
+                      )}
 
                     <button
                       type="button"
@@ -3135,7 +3216,10 @@ export function App() {
                   </div>
                 </div>
 
-                {(guardStatus.paired || guardStatus.needsHandover || guardStatus.needsResync) && (
+                {(guardStatus.paired ||
+                  guardStatus.needsHandover ||
+                  guardStatus.needsResync ||
+                  guardStatus.recoveryPending) && (
                   <div className="ok-setting-row">
                     <div className="ok-setting-label">
                       <strong>{t.guard.lostPhoneBtn}</strong>
@@ -3148,6 +3232,7 @@ export function App() {
                         setLostPhonePass("");
                         setLostPhoneConfirmed(false);
                         setLostPhoneChainSynced(false);
+                        setLostPhoneSyncedTip(null);
                         setLostPhoneModalOpen(true);
                       }}
                     >
@@ -3971,15 +4056,12 @@ export function App() {
               type="button"
               className="ok-btn ok-btn-rect ok-btn-secondary ok-btn-full"
               disabled={!!busyAction}
-              onClick={async () => {
-                await handleRefresh();
-                setLostPhoneChainSynced(true);
-              }}
+              onClick={() => void verifyChainSyncForRecovery()}
             >
               <RefreshCw size={14} />
               <span>
-                {lostPhoneChainSynced
-                  ? t.guard.lostPhoneChainVerified(tipBlock)
+                {lostPhoneChainSynced && lostPhoneSyncedTip
+                  ? t.guard.lostPhoneChainVerified(String(lostPhoneSyncedTip))
                   : t.guard.lostPhoneVerifyChainBtn}
               </span>
             </button>
@@ -4014,6 +4096,7 @@ export function App() {
               disabled={
                 !!busyAction ||
                 !lostPhoneChainSynced ||
+                !lostPhoneSyncedTip ||
                 !lostPhoneConfirmed ||
                 (!previewMode && !lostPhonePass)
               }

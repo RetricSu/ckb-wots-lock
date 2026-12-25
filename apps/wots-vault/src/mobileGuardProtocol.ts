@@ -41,6 +41,8 @@ export interface PublicBurnReceipt {
   pubSeedHex?: string;
   randomizerHex?: string | null;
   createdAtUnix?: number;
+  tombstoneNonceB64?: string;
+  tombstoneCipherB64?: string;
   burnRecord: BurnRecord;
 }
 
@@ -80,6 +82,7 @@ export interface GuardBackupPayload {
   nonceB64: string;
   patchCipherB64: string;
   contentHashHex: string;
+  authTagHex?: string;
 }
 
 export interface GuardApprovePayload {
@@ -95,6 +98,7 @@ export interface GuardApprovePayload {
   destination: string;
   amountShannons: string;
   feeShannons: string;
+  authTagHex?: string;
 }
 
 export interface GuardBurnPayload {
@@ -108,6 +112,9 @@ export interface GuardBurnPayload {
   pubSeedHex?: string;
   randomizerHex?: string | null;
   createdAtUnix?: number;
+  tombstoneNonceB64?: string;
+  tombstoneCipherB64?: string;
+  authTagHex?: string;
   burnRecord: BurnRecord;
 }
 
@@ -134,6 +141,7 @@ export interface GuardStatus {
   paired: boolean;
   needsHandover: boolean;
   needsResync: boolean;
+  recoveryPending: boolean;
   revision: number;
   updatedAtUnix: number;
   pendingBackupCount: number;
@@ -291,6 +299,60 @@ export async function verifyGuardCode6(
     diff |= clean.charCodeAt(i) ^ expected.charCodeAt(i);
   }
   return diff === 0;
+}
+
+/**
+ * Computes a full 256-bit HMAC-SHA256 origin authentication tag (`0x` + 64 lowercase hex chars)
+ * for PC -> Phone QR payloads (`BACKUP`, `APPROVE`, `BURN`).
+ * Matches Rust `guard::compute_qr_auth_tag_hex` byte-for-byte.
+ */
+export async function computeQrAuthTagHex(
+  pairingSecretHex: string,
+  canonicalMsg: string,
+): Promise<string> {
+  const keyBytes = hexToBytes(pairingSecretHex);
+  if (keyBytes.length !== 32) {
+    throw new Error(`Expected 32-byte pairing secret, got ${keyBytes.length} bytes`);
+  }
+  const tag = await hmacSha256Bytes(keyBytes, textEncoder.encode(canonicalMsg));
+  return bytesToHex0x(tag);
+}
+
+/**
+ * Constant-time verification of a 256-bit HMAC-SHA256 QR origin authentication tag.
+ */
+export async function verifyQrAuthTagHex(
+  pairingSecretHex: string,
+  canonicalMsg: string,
+  providedTagHex: string | undefined,
+): Promise<boolean> {
+  if (!providedTagHex) return false;
+  let providedBytes: Uint8Array;
+  try {
+    providedBytes = hexToBytes(providedTagHex);
+  } catch {
+    return false;
+  }
+  if (providedBytes.length !== 32) return false;
+  const expectedHex = await computeQrAuthTagHex(pairingSecretHex, canonicalMsg);
+  const expectedBytes = hexToBytes(expectedHex);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) {
+    diff |= providedBytes[i] ^ expectedBytes[i];
+  }
+  return diff === 0;
+}
+
+export function buildBackupQrAuthMessage(p: GuardBackupPayload): string {
+  return `QR_BACKUP|${p.v}|${p.deviceId}|${p.rev}|${p.kdfSaltB64.trim()}|${p.variant}|${p.index}|${p.lockArgsHex.trim().toLowerCase()}|${p.createdAtUnix}|${p.nonceB64.trim()}|${p.patchCipherB64.trim()}|${p.contentHashHex.trim().toLowerCase()}`;
+}
+
+export function buildApproveQrAuthMessage(p: GuardApprovePayload): string {
+  return `QR_APPROVE|${p.v}|${p.deviceId}|${p.rev}|${p.variant}|${p.index}|${p.lockArgsHex.trim().toLowerCase()}|${p.sighashDigestHex.trim().toLowerCase()}|${p.sighashMode}|${p.destination}|${p.amountShannons}|${p.feeShannons}`;
+}
+
+export function buildBurnQrAuthMessage(p: GuardBurnPayload): string {
+  return `QR_BURN|${p.v}|${p.deviceId}|${p.rev}|${p.variant}|${p.index}|${p.lockArgsHex.trim().toLowerCase()}|${p.burnRecord.txHash.trim().toLowerCase()}|${(p.tombstoneNonceB64 ?? "").trim()}|${(p.tombstoneCipherB64 ?? "").trim()}`;
 }
 
 /**

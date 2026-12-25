@@ -9,14 +9,21 @@ import type {
   WalletSnapshot,
 } from "./types";
 import {
+  buildApproveQrAuthMessage,
+  buildBackupQrAuthMessage,
+  buildBurnQrAuthMessage,
   bytesToBase64,
   computeKeystoreDigestHex,
   computePatchContentHashHex,
+  computeQrAuthTagHex,
   encodeGuardUri,
   randomHexBytes,
   verifyGuardCode6,
   type EncryptedEnvelope,
   type EncryptedVaultPatch,
+  type GuardApprovePayload,
+  type GuardBackupPayload,
+  type GuardBurnPayload,
   type GuardQrSession,
   type GuardStatus,
 } from "./mobileGuardProtocol";
@@ -321,6 +328,7 @@ export interface PreviewGuardInternalState {
   paired: boolean;
   needsHandover: boolean;
   needsResync: boolean;
+  recoveryPending: boolean;
   revision: number;
   updatedAtUnix: number;
   kdfSaltB64: string;
@@ -381,6 +389,7 @@ export function createInitialPreviewGuardState(): PreviewGuardInternalState {
     paired: false,
     needsHandover: false,
     needsResync: false,
+    recoveryPending: false,
     revision: 1,
     updatedAtUnix: now,
     kdfSaltB64,
@@ -419,6 +428,7 @@ export function previewGuardToStatus(
     paired: st.paired,
     needsHandover: st.needsHandover,
     needsResync: st.needsResync,
+    recoveryPending: Boolean(st.recoveryPending),
     revision: st.revision,
     updatedAtUnix: st.updatedAtUnix,
     pendingBackupCount,
@@ -484,6 +494,7 @@ export async function previewConfirmPairing(
     paired: true,
     needsHandover: false,
     needsResync: false,
+    recoveryPending: false,
     activePairingSecretHex: st.pendingPairingSecretHex,
     pendingPairingSecretHex: null,
     pendingPairingDigestHex: null,
@@ -498,7 +509,7 @@ export async function previewGetBackupQr(
   st: PreviewGuardInternalState,
   vault: VaultInfo,
 ): Promise<{ nextState: PreviewGuardInternalState; session: GuardQrSession }> {
-  if (!st.paired) throw new Error("Mobile Guard is not paired");
+  if (!st.paired || !st.activePairingSecretHex) throw new Error("Mobile Guard is not paired");
   const key = `${vault.variant}:${vault.index}`;
   let patch = st.pendingPatches[key];
   if (!patch) {
@@ -525,14 +536,19 @@ export async function previewGetBackupQr(
       contentHashHex,
     };
   }
-  const uri = encodeGuardUri("backup", {
+  const basePayload: GuardBackupPayload = {
     v: 1,
     deviceId: st.deviceId,
     deviceName: st.deviceName,
     rev: st.revision,
     kdfSaltB64: st.kdfSaltB64,
     ...patch,
-  });
+  };
+  const authTagHex = await computeQrAuthTagHex(
+    st.activePairingSecretHex,
+    buildBackupQrAuthMessage(basePayload),
+  );
+  const uri = encodeGuardUri("backup", { ...basePayload, authTagHex });
   const nextState: PreviewGuardInternalState = {
     ...st,
     pendingPatches: { ...st.pendingPatches, [key]: patch },
@@ -580,7 +596,7 @@ export async function previewVerifyBackupCode(
   return next;
 }
 
-export function previewBuildApproveQr(
+export async function previewBuildApproveQr(
   st: PreviewGuardInternalState,
   vault: VaultInfo,
   sighashDigestHex: string,
@@ -588,8 +604,11 @@ export function previewBuildApproveQr(
   destination: string,
   amountShannons: string,
   feeShannons: string,
-): GuardQrSession {
-  const uri = encodeGuardUri("approve", {
+): Promise<GuardQrSession> {
+  if (!st.paired || !st.activePairingSecretHex) {
+    throw new Error("Mobile Guard is not paired");
+  }
+  const basePayload: GuardApprovePayload = {
     v: 1,
     deviceId: st.deviceId,
     deviceName: st.deviceName,
@@ -602,7 +621,12 @@ export function previewBuildApproveQr(
     destination,
     amountShannons,
     feeShannons,
-  });
+  };
+  const authTagHex = await computeQrAuthTagHex(
+    st.activePairingSecretHex,
+    buildApproveQrAuthMessage(basePayload),
+  );
+  const uri = encodeGuardUri("approve", { ...basePayload, authTagHex });
   return {
     action: "approve",
     uri,
@@ -612,12 +636,24 @@ export function previewBuildApproveQr(
   };
 }
 
-export function previewBuildBurnQr(
+export async function previewBuildBurnQr(
   st: PreviewGuardInternalState,
   vault: VaultInfo,
-): GuardQrSession {
+): Promise<GuardQrSession> {
+  if (!st.paired || !st.activePairingSecretHex) {
+    throw new Error("Mobile Guard is not paired");
+  }
   if (!vault.burnRecord) throw new Error("Vault has no burn record");
-  const uri = encodeGuardUri("burn", {
+  if (vault.burnRecord.broadcastCompleted === false) {
+    throw new Error("Cannot sync burn receipt before transaction broadcast completes");
+  }
+  const tombNonce = new Uint8Array(12);
+  const tombCipher = new Uint8Array(48);
+  globalThis.crypto.getRandomValues(tombNonce);
+  globalThis.crypto.getRandomValues(tombCipher);
+  const tombstoneNonceB64 = bytesToBase64(tombNonce);
+  const tombstoneCipherB64 = bytesToBase64(tombCipher);
+  const basePayload: GuardBurnPayload = {
     v: 1,
     deviceId: st.deviceId,
     rev: st.revision,
@@ -627,13 +663,20 @@ export function previewBuildBurnQr(
     pkRootHex: vault.pkRootHex,
     pubSeedHex: vault.pubSeedHex,
     createdAtUnix: vault.burnRecord.signedAtUnix,
+    tombstoneNonceB64,
+    tombstoneCipherB64,
     burnRecord: {
       ...vault.burnRecord,
       preparedTxJson: null,
       burnSyncedToGuard: true,
       broadcastCompleted: true,
     },
-  });
+  };
+  const authTagHex = await computeQrAuthTagHex(
+    st.activePairingSecretHex,
+    buildBurnQrAuthMessage(basePayload),
+  );
+  const uri = encodeGuardUri("burn", { ...basePayload, authTagHex });
   return {
     action: "burn",
     uri,
@@ -697,6 +740,7 @@ export async function previewConfirmHandover(
     paired: true,
     needsHandover: false,
     needsResync: false,
+    recoveryPending: false,
     activePairingSecretHex: st.pendingHandoverSecretHex,
     pendingHandoverSecretHex: null,
     pendingHandoverDigestHex: null,
