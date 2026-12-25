@@ -1,0 +1,9 @@
+{
+  "name": "WOOV Mobile Guard",
+  "short_name": "WOOV Guard",
+  "description": "Single-active post-quantum WOTS sign arbiter & encrypted shadow backup companion for WOOV",
+  "start_url": "/?mode=guard",
+  "display": "standalone",
+  "background_color": "#0d0d0f",
+  "theme_color": "#0d0d0f"
+}

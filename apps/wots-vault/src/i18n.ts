@@ -78,6 +78,12 @@ export interface Translations {
     pending: string;
     burned: string;
     keyErased: string;
+    pendingBackup: string;
+    guardPaired: string;
+    guardUnpaired: string;
+    handoverRequired: string;
+    resyncRequired: string;
+    recoveryPending: string;
   };
   hero: {
     vaultName: (index: number) => string;
@@ -310,6 +316,147 @@ export interface Translations {
     cmpRowCycles: string;
     cmpRowCyclesGain: string;
   };
+  guard: {
+    sectionTitle: string;
+    sectionSub: string;
+    deviceNameLabel: string;
+    saveNameBtn: string;
+    deviceIdLabel: string;
+    revisionLabel: string;
+    pendingBackupsLabel: string;
+    unsyncedBurnsLabel: string;
+    pairBtn: string;
+    repairBtn: string;
+    handoverBtn: string;
+    resyncBtn: string;
+    openCompanionBtn: string;
+    lostPhoneBtn: string;
+    companionUrlHint: string;
+    handoverBanner: string;
+    resyncBanner: string;
+    recoveryBanner: string;
+    resumeRecoveryBtn: string;
+    chainSyncRequiredErr: string;
+    pendingBackupBanner: (index: number) => string;
+    completeBackupBtn: string;
+    receiveLockedHint: string;
+    syncBurnBtn: string;
+    retryBroadcastBtn: string;
+    retryBroadcastSub: string;
+    modalPairTitle: string;
+    modalPairSubInline: string;
+    modalPairSubExternal: string;
+    modalBackupTitle: (index: number) => string;
+    modalBackupSub: string;
+    modalBurnTitle: (index: number) => string;
+    modalBurnSub: string;
+    modalHandoverTitle: string;
+    modalHandoverSub: string;
+    codeInputLabel: string;
+    codeInputPlaceholder: string;
+    confirmCodeBtn: string;
+    copyUriBtn: string;
+    skipForNowBtn: string;
+    sendApproveTitle: string;
+    sendApproveSub: string;
+    sendApproveInputPlaceholder: string;
+    sendApproveRequiredHint: string;
+    lostPhoneTitle: string;
+    lostPhoneWarn: string;
+    lostPhoneVerifyChainBtn: string;
+    lostPhoneChainVerified: (tip: string) => string;
+    lostPhoneMetaDevice: string;
+    lostPhoneMetaRev: string;
+    lostPhoneMetaVaults: string;
+    lostPhoneMetaLatest: string;
+    lostPhoneCheckbox: string;
+    lostPhonePassLabel: string;
+    lostPhoneConfirmBtn: string;
+    pairConfirmedOk: string;
+    backupConfirmedOk: (index: number) => string;
+    burnSyncedOk: (index: number) => string;
+    handoverConfirmedOk: string;
+    deviceNameSavedOk: string;
+    retryBroadcastOk: (status: string, hash: string) => string;
+    exportBaseFirstBtn: string;
+  };
+  mobile: {
+    title: string;
+    subtitle: string;
+    backToDesktop: string;
+    statusPaired: string;
+    statusUnpaired: string;
+    activePc: string;
+    noActivePc: string;
+    statPatches: string;
+    statApproved: string;
+    statBurned: string;
+    saveShadowBtn: string;
+    saveShadowUnsaved: (count: number) => string;
+    itpWarning: string;
+    attachBaseBtn: string;
+    exportStateBtn: string;
+    importStateBtn: string;
+    resetGuardBtn: string;
+    scannerTitle: string;
+    startCameraBtn: string;
+    stopCameraBtn: string;
+    scanPhotoBtn: string;
+    pastePlaceholder: string;
+    processUriBtn: string;
+    cameraError: (err: string) => string;
+    noQrInPhoto: string;
+    codeCardTitle: (domain: string) => string;
+    codeCardHint: string;
+    dismissBtn: string;
+    pairTitle: string;
+    pairInlineOk: string;
+    pairNeedBase: string;
+    pairBaseMatched: string;
+    pairBaseMismatch: string;
+    pairConfirmBtn: string;
+    backupTitle: (index: number) => string;
+    backupIdempotentNote: string;
+    backupConfirmBtn: string;
+    approveTitle: (index: number) => string;
+    approveIdempotentNote: string;
+    approveConfirmBtn: string;
+    approveWarn: string;
+    blockInactiveTitle: string;
+    blockInactiveDesc: (incomingId: string, activeId: string) => string;
+    blockDoubleSignTitle: string;
+    blockDoubleSignDesc: (prevDigest: string, newDigest: string) => string;
+    blockStaleHandoverTitle: string;
+    blockStaleHandoverDesc: (incomingRev: number, phoneRev: number) => string;
+    blockHandoverRevWindowTitle: string;
+    blockHandoverRevWindowDesc: (incomingRev: number, phoneRev: number) => string;
+    blockHandoverSamePcTitle: string;
+    blockHandoverSamePcDesc: string;
+    blockHandoverUnpairedTitle: string;
+    blockHandoverUnpairedDesc: string;
+    blockPairOtherPcTitle: string;
+    blockPairOtherPcDesc: (incomingId: string, activeId: string) => string;
+    blockStalePairTitle: string;
+    blockStalePairDesc: (incomingRev: number, phoneRev: number) => string;
+    blockUnauthenticatedQrTitle: string;
+    blockUnauthenticatedQrDesc: string;
+    blockUnbroadcastBurnTitle: string;
+    blockUnbroadcastBurnDesc: string;
+    blockConflictingBackupTitle: string;
+    blockConflictingBackupDesc: string;
+    blockSaltMismatchTitle: string;
+    blockSaltMismatchDesc: string;
+    burnTitle: (index: number) => string;
+    burnConfirmBtn: string;
+    handoverTitle: string;
+    handoverWarn: (oldName: string, newName: string) => string;
+    handoverConfirmBtn: string;
+    savedShadowOk: (filename: string) => string;
+    stateImportedOk: string;
+    stateExportedOk: string;
+    guardResetOk: string;
+    baseAttachedOk: string;
+  };
 }
 
 export const TRANSLATIONS: Record<Locale, Translations> = {
@@ -381,6 +528,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       pending: "Pending",
       burned: "Burned",
       keyErased: "Key Erased",
+      pendingBackup: "Pending Backup",
+      guardPaired: "Guarded",
+      guardUnpaired: "Unpaired",
+      handoverRequired: "Handover Required",
+      resyncRequired: "Resync Required",
+      recoveryPending: "Recovery Pending",
     },
     hero: {
       vaultName: (i) => `Vault #${i}`,
@@ -630,6 +783,180 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       cmpRowCycles: "Measured CKB-VM Cycles (1-in)",
       cmpRowCyclesGain: "~33% - 45% fewer cycles",
     },
+    guard: {
+      sectionTitle: "WOOV Mobile Guard (Single-Active Arbiter & Shadow Backup)",
+      sectionSub:
+        "Air-gapped static QR + 6-digit HMAC confirmation codes. Your phone holds zero passwords and zero plaintext keys while preventing forgotten backups and cross-device WOTS double-signing.",
+      deviceNameLabel: "This PC Name",
+      saveNameBtn: "Save Name",
+      deviceIdLabel: "Machine ID",
+      revisionLabel: "Guard Revision",
+      pendingBackupsLabel: "Pending Backups",
+      unsyncedBurnsLabel: "Unsynced Burns",
+      pairBtn: "Pair Mobile Guard",
+      repairBtn: "Re-Pair Phone",
+      handoverBtn: "Handover to This PC",
+      resyncBtn: "Resync Guard",
+      openCompanionBtn: "Open Mobile Guard",
+      lostPhoneBtn: "Lost Phone Recovery",
+      companionUrlHint: "Open ?mode=guard on your phone or browser tab",
+      handoverBanner:
+        "Mobile Guard Handover required — this PC imported a guarded .woov backup. Scan the Handover QR on your paired phone before creating or signing vaults.",
+      resyncBanner:
+        "Keystore passphrase was rotated — re-pair / resync Mobile Guard in Settings so your phone holds the new KDF salt before creating or signing vaults.",
+      recoveryBanner:
+        "Lost-phone recovery pairing is pending — finish scanning the new PAIR QR on your replacement phone before creating or signing vaults.",
+      resumeRecoveryBtn: "Resume Recovery Pairing",
+      chainSyncRequiredErr:
+        "Unable to sync on-chain history right now. Connect to a live CKB RPC node and retry before resetting Mobile Guard.",
+      pendingBackupBanner: (i) =>
+        `Vault #${i} is locked for receiving until its encrypted shadow backup is confirmed on Mobile Guard.`,
+      completeBackupBtn: "Complete Shadow Backup",
+      receiveLockedHint: "Confirm Mobile Guard backup before copying address or receiving funds",
+      syncBurnBtn: "Sync Burn Receipt",
+      retryBroadcastBtn: "Retry Broadcast (Frozen Signed Tx)",
+      retryBroadcastSub:
+        "Vault key was erased after signing, but broadcast did not finish. Retry using the frozen signed transaction — zero re-signing.",
+      modalPairTitle: "Pair WOOV Mobile Guard",
+      modalPairSubInline:
+        "Scan this QR with WOOV Mobile Guard (includes compact encrypted base .woov snapshot), then enter the 6-digit PAIR code shown on your phone.",
+      modalPairSubExternal:
+        "Your keystore exceeds inline QR capacity. Export your .woov file and attach it on your phone when scanning this QR, then enter the 6-digit PAIR code.",
+      modalBackupTitle: (i) => `Mandatory Shadow Backup · Vault #${i}`,
+      modalBackupSub:
+        "Scan with Mobile Guard to store this vault's ~180 B encrypted backup patch, then enter the 6-digit BACKUP code to unlock Receive.",
+      modalBurnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
+      modalBurnSub:
+        "Scan on Mobile Guard to wipe this burned vault's shadow ciphertext and archive its public burn receipt, then enter the 6-digit BURN code.",
+      modalHandoverTitle: "Handover Active PC to This Machine",
+      modalHandoverSub:
+        "Scan this Handover QR on your paired Mobile Guard phone to deactivate your old PC and bind this machine, then enter the 6-digit HANDOVER code.",
+      codeInputLabel: "6-Digit Confirmation Code from Phone",
+      codeInputPlaceholder: "e.g. 123 456",
+      confirmCodeBtn: "Verify 6-Digit Code",
+      copyUriBtn: "Copy Guard URI",
+      skipForNowBtn: "Skip for Now",
+      sendApproveTitle: "Mobile Guard Sign Approval (Mandatory)",
+      sendApproveSub:
+        "Scan with your paired phone to verify this single-spend digest and obtain the 6-digit APPROVE code.",
+      sendApproveInputPlaceholder: "Enter 6-digit APPROVE code",
+      sendApproveRequiredHint: "Enter the 6-digit APPROVE code from your paired phone to unlock signing.",
+      lostPhoneTitle: "Disaster Recovery — Lost or Broken Phone",
+      lostPhoneWarn:
+        "Only perform this ritual on your LATEST primary PC. Resetting on an outdated PC could cause you to forget newer vaults or reuse stale state.",
+      lostPhoneVerifyChainBtn: "Sync On-Chain History Now",
+      lostPhoneChainVerified: (tip) => `Chain history synced at tip #${tip}`,
+      lostPhoneMetaDevice: "This Machine",
+      lostPhoneMetaRev: "Local Revision",
+      lostPhoneMetaVaults: "Total Vaults",
+      lostPhoneMetaLatest: "Latest Vault Created",
+      lostPhoneCheckbox:
+        "I verified on-chain history and confirm this PC holds my latest primary WOOV keystore.",
+      lostPhonePassLabel: "Current Keystore Passphrase",
+      lostPhoneConfirmBtn: "Verify Passphrase & Generate New Pair QR",
+      pairConfirmedOk: "WOOV Mobile Guard paired and active on this PC",
+      backupConfirmedOk: (i) => `Vault #${i} shadow backup confirmed — Receive unlocked`,
+      burnSyncedOk: (i) => `Vault #${i} burn receipt synced to Mobile Guard`,
+      handoverConfirmedOk: "Mobile Guard handover completed — this PC is now active",
+      deviceNameSavedOk: "Device name updated",
+      retryBroadcastOk: (st, hash) => `Frozen signed tx rebroadcast (${st}): ${hash}`,
+      exportBaseFirstBtn: "Export .woov File",
+    },
+    mobile: {
+      title: "WOOV Mobile Guard",
+      subtitle: "Single-Active WOTS Arbiter · Encrypted Shadow Backup",
+      backToDesktop: "Desktop Wallet",
+      statusPaired: "Paired",
+      statusUnpaired: "Not Paired",
+      activePc: "Active PC",
+      noActivePc: "No paired desktop yet",
+      statPatches: "Patches",
+      statApproved: "Approved",
+      statBurned: "Burned",
+      saveShadowBtn: "Save .woov Shadow Backup",
+      saveShadowUnsaved: (n) => `${n} unsaved`,
+      itpWarning:
+        "Browser storage can be cleared by iOS Safari (ITP). Save your latest .woov shadow backup file to Files / iCloud Drive after updates.",
+      attachBaseBtn: "Attach Base .woov",
+      exportStateBtn: "Export Guard State",
+      importStateBtn: "Import Guard State",
+      resetGuardBtn: "Reset Guard",
+      scannerTitle: "Scan Desktop QR",
+      startCameraBtn: "Open Camera",
+      stopCameraBtn: "Stop Camera",
+      scanPhotoBtn: "Scan Photo",
+      pastePlaceholder: "Or paste woov://guard/... URI directly",
+      processUriBtn: "Process URI",
+      cameraError: (e) => `Camera unavailable: ${e}. Use Scan Photo or paste URI below.`,
+      noQrInPhoto: "No QR code detected in that image.",
+      codeCardTitle: (d) => `${d} Confirmation Code`,
+      codeCardHint: "Type these 6 digits into WOOV Desktop to complete this step.",
+      dismissBtn: "Done",
+      pairTitle: "Pair New Desktop PC",
+      pairInlineOk: "Compact encrypted base .woov included inside QR.",
+      pairNeedBase:
+        "Base .woov omitted from QR due to size. Attach the exported .woov file from your desktop (digest verified locally).",
+      pairBaseMatched: "Attached base .woov digest verified!",
+      pairBaseMismatch: "Attached .woov file does NOT match the QR keystore digest!",
+      pairConfirmBtn: "Bind PC & Show PAIR Code",
+      backupTitle: (i) => `Encrypted Shadow Backup · Vault #${i}`,
+      backupIdempotentNote:
+        "Idempotent retry: this exact vault patch is already saved. Re-issuing matching BACKUP code.",
+      backupConfirmBtn: "Save Encrypted Patch & Show Code",
+      approveTitle: (i) => `Approve One-Time Sign · Vault #${i}`,
+      approveIdempotentNote:
+        "Idempotent retry: identical sighash digest already approved for this vault. Re-displaying same 6-digit APPROVE code.",
+      approveConfirmBtn: "Approve One-Time Sign",
+      approveWarn:
+        "Once approved, this vault is permanently locked to this exact sighash digest. Any different transaction for this vault will be hard-blocked.",
+      blockInactiveTitle: "INACTIVE DEVICE BLOCKED",
+      blockInactiveDesc: (inc, act) =>
+        `Request came from ${inc}, but this Mobile Guard is locked to active PC ${act}. No approval code can be issued.`,
+      blockDoubleSignTitle: "CRITICAL WOTS DOUBLE-SIGN BLOCKED",
+      blockDoubleSignDesc: (prev, next) =>
+        `This vault was already approved for digest ${prev}, but this request asks to sign a DIFFERENT digest ${next}. Signing twice leaks WOTS private hash chains!`,
+      blockStaleHandoverTitle: "STALE BACKUP HANDOVER BLOCKED",
+      blockStaleHandoverDesc: (inc, ph) =>
+        `Incoming PC revision (v${inc}) is older than this phone's revision (v${ph}). Export the latest .woov from this phone first.`,
+      blockHandoverRevWindowTitle: "FORGED HANDOVER REVISION BLOCKED",
+      blockHandoverRevWindowDesc: (inc, ph) =>
+        `Incoming PC revision (v${inc}) exceeds the permitted handover window above phone revision (v${ph}). Refusing handover.`,
+      blockHandoverSamePcTitle: "HANDOVER REQUIRES A DIFFERENT PC",
+      blockHandoverSamePcDesc:
+        "Incoming machine ID matches the already-active PC. Handover is only for migrating to a replacement PC.",
+      blockHandoverUnpairedTitle: "NO ACTIVE PC TO HAND OVER FROM",
+      blockHandoverUnpairedDesc:
+        "This Mobile Guard is not paired yet. Use PAIR from your primary PC instead of HANDOVER.",
+      blockPairOtherPcTitle: "ALREADY PAIRED TO ANOTHER PC — USE HANDOVER",
+      blockPairOtherPcDesc: (inc, act) =>
+        `This phone is already bound to active PC ${act} and refuses ordinary PAIR from ${inc}. To replace a PC, export .woov and run HANDOVER instead.`,
+      blockStalePairTitle: "STALE PAIR REVISION BLOCKED",
+      blockStalePairDesc: (inc, ph) =>
+        `Incoming PAIR revision (v${inc}) is older than this phone's revision (v${ph}). Refusing downgrade.`,
+      blockUnauthenticatedQrTitle: "UNAUTHENTICATED OR FORGED QR BLOCKED",
+      blockUnauthenticatedQrDesc:
+        "The QR origin HMAC authentication tag is missing or invalid for the active PC's pairing secret. This QR may have been forged or tampered with.",
+      blockUnbroadcastBurnTitle: "UNBROADCAST BURN SYNC BLOCKED",
+      blockUnbroadcastBurnDesc:
+        "This burn receipt is marked broadcastCompleted=false. Do not wipe the shadow backup until desktop finishes broadcasting the frozen signed transaction.",
+      blockConflictingBackupTitle: "CONFLICTING VAULT PATCH BLOCKED",
+      blockConflictingBackupDesc:
+        "A different encrypted vault patch already exists for this lock_args or (variant, index). Refusing to overwrite shadow backup history.",
+      blockSaltMismatchTitle: "KEYSTORE KDF SALT MISMATCH",
+      blockSaltMismatchDesc:
+        "Incoming patch uses a different keystore KDF salt (passphrase was rotated or wrong wallet). Re-pair first.",
+      burnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
+      burnConfirmBtn: "Wipe Shadow Patch & Archive Receipt",
+      handoverTitle: "Switch Active Desktop PC (Handover)",
+      handoverWarn: (oldName, newName) =>
+        `Deactivate "${oldName}" and transfer single-active signing authority to "${newName}".`,
+      handoverConfirmBtn: "Confirm Handover & Show Code",
+      savedShadowOk: (f) => `Downloaded shadow backup: ${f}`,
+      stateImportedOk: "Imported Mobile Guard state",
+      stateExportedOk: "Exported Mobile Guard state JSON",
+      guardResetOk: "Mobile Guard state cleared",
+      baseAttachedOk: "Base .woov envelope attached",
+    },
   },
   zh: {
     common: {
@@ -699,6 +1026,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       pending: "确认中",
       burned: "已归档",
       keyErased: "私钥已擦除",
+      pendingBackup: "待备份",
+      guardPaired: "已受护",
+      guardUnpaired: "未配对",
+      handoverRequired: "需交接",
+      resyncRequired: "需重同步",
+      recoveryPending: "待完成恢复",
     },
     hero: {
       vaultName: (i) => `保险库 #${i}`,
@@ -943,6 +1276,174 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       cmpRowShaMore: (d) => `+${d} 次 (单步更轻，cycles 仍低)`,
       cmpRowCycles: "实测 CKB-VM Cycles（单输入）",
       cmpRowCyclesGain: "节省约 33% ~ 45% Cycles",
+    },
+    guard: {
+      sectionTitle: "WOOV Mobile Guard（手机单活裁判 + 加密影子备份）",
+      sectionSub:
+        "纯单向静态二维码 + 6 位 HMAC 确认码，无视一切网络与防火墙。手机零密码、零明文私钥，彻底防遗忘备份与跨设备 WOTS 双签。",
+      deviceNameLabel: "本机名称",
+      saveNameBtn: "保存名称",
+      deviceIdLabel: "本机 ID",
+      revisionLabel: "同步版本",
+      pendingBackupsLabel: "待确认备份",
+      unsyncedBurnsLabel: "待同步烧毁",
+      pairBtn: "配对 Mobile Guard",
+      repairBtn: "重新配对手机",
+      handoverBtn: "交接为主力电脑",
+      resyncBtn: "重新同步手机",
+      openCompanionBtn: "打开手机裁判端",
+      lostPhoneBtn: "手机丢失灾难恢复",
+      companionUrlHint: "在手机或新标签页打开 ?mode=guard",
+      handoverBanner:
+        "需要完成 Mobile Guard 换机交接：本机导入了受护的 .woov 备份，请先用已配对手机扫描「交接二维码」激活本机，再新建或签发交易。",
+      resyncBanner:
+        "检测到密钥库密码已变更：请先前往设置重新同步 Mobile Guard，确保手机端保存最新 KDF 盐值后再新建或签发。",
+      recoveryBanner:
+        "手机丢失恢复尚未完成：请先用新手机扫描配对二维码并回填 6 位确认码，完成前禁止新建或签发保险库。",
+      resumeRecoveryBtn: "继续恢复配对",
+      chainSyncRequiredErr: "无法连接 CKB 节点同步链上历史，请确保节点在线并重试后再执行重置。",
+      pendingBackupBanner: (i) =>
+        `保险库 #${i} 尚未在 Mobile Guard 确认加密影子备份，收款地址已锁定。`,
+      completeBackupBtn: "立即完成影子备份",
+      receiveLockedHint: "请先通过 Mobile Guard 确认影子备份后再获取收款地址",
+      syncBurnBtn: "同步烧毁回执",
+      retryBroadcastBtn: "重试广播（复用已签交易）",
+      retryBroadcastSub:
+        "私钥已在签发后物理擦除，但广播尚未完成。点击即可原封不动重推广播，绝不触发二次签名。",
+      modalPairTitle: "配对 WOOV Mobile Guard",
+      modalPairSubInline:
+        "用手机裁判端扫描下方二维码（已内嵌精简加密 .woov 底座），再输入手机显示的 6 位 PAIR 确认码。",
+      modalPairSubExternal:
+        "当前密钥库超出单张二维码内嵌上限，请先导出 .woov 文件并在手机扫码时附加该文件，然后输入 6 位 PAIR 确认码。",
+      modalBackupTitle: (i) => `强制影子备份 · 保险库 #${i}`,
+      modalBackupSub:
+        "用 Mobile Guard 扫描此二维码保存约 180 B 的单库加密增量备份，输入手机显示的 6 位 BACKUP 确认码后自动解锁收款。",
+      modalBurnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
+      modalBurnSub:
+        "用 Mobile Guard 扫描以抹除手机端影子密文并归档公开烧毁回执，输入 6 位 BURN 确认码完成同步。",
+      modalHandoverTitle: "交接活跃主机权限至本机",
+      modalHandoverSub:
+        "用原已配对的 Mobile Guard 手机扫描下方交接二维码，使旧电脑失效并绑定本机，再输入 6 位 HANDOVER 确认码。",
+      codeInputLabel: "输入手机显示的 6 位确认码",
+      codeInputPlaceholder: "例如 123 456",
+      confirmCodeBtn: "校验 6 位确认码",
+      copyUriBtn: "复制 Guard URI",
+      skipForNowBtn: "暂不同步",
+      sendApproveTitle: "Mobile Guard 签发审批（强制）",
+      sendApproveSub: "请用已配对手机扫描下方审批二维码核对摘要，并输入 6 位 APPROVE 确认码。",
+      sendApproveInputPlaceholder: "输入手机 6 位 APPROVE 码",
+      sendApproveRequiredHint: "输入手机端 6 位 APPROVE 确认码后方可解锁长按签发。",
+      lostPhoneTitle: "灾难恢复 — 手机丢失或损毁",
+      lostPhoneWarn:
+        "仅可在您最后使用的主力电脑上执行此操作！在停留在旧状态的电脑上重置可能导致遗忘后续新建保险库。",
+      lostPhoneVerifyChainBtn: "立即同步核对链上历史",
+      lostPhoneChainVerified: (tip) => `已同步最新链上历史 (Tip #${tip})`,
+      lostPhoneMetaDevice: "本机名称",
+      lostPhoneMetaRev: "本机版本号",
+      lostPhoneMetaVaults: "保险库总数",
+      lostPhoneMetaLatest: "最近创建时间",
+      lostPhoneCheckbox: "我已核对链上历史，并确认这台电脑是我最后使用过的主力 WOOV 密钥库。",
+      lostPhonePassLabel: "当前密钥库密码",
+      lostPhoneConfirmBtn: "校验密码并生成新配对二维码",
+      pairConfirmedOk: "WOOV Mobile Guard 配对成功，单活保护已激活",
+      backupConfirmedOk: (i) => `保险库 #${i} 影子备份已确认，收款地址已解锁`,
+      burnSyncedOk: (i) => `保险库 #${i} 烧毁回执已同步至手机`,
+      handoverConfirmedOk: "换机交接成功，本机已成为唯一活跃主机",
+      deviceNameSavedOk: "本机名称已更新",
+      retryBroadcastOk: (st, hash) => `已使用冻结签名重推广播 (${st})：${hash}`,
+      exportBaseFirstBtn: "导出 .woov 文件",
+    },
+    mobile: {
+      title: "WOOV Mobile Guard",
+      subtitle: "单活签发裁判 · 加密影子备份",
+      backToDesktop: "返回桌面端",
+      statusPaired: "已配对",
+      statusUnpaired: "未配对",
+      activePc: "当前活跃主机",
+      noActivePc: "尚未绑定主力电脑",
+      statPatches: "增量备份",
+      statApproved: "已批签名",
+      statBurned: "已归档",
+      saveShadowBtn: "保存 .woov 影子备份",
+      saveShadowUnsaved: (n) => `${n} 项未落盘`,
+      itpWarning:
+        "iOS Safari 浏览器存储存在被系统回收风险（ITP）。每次同步后请点击保存最新 .woov 影子备份到「文件 / iCloud Drive」。",
+      attachBaseBtn: "附加基础 .woov",
+      exportStateBtn: "导出裁判状态",
+      importStateBtn: "导入裁判状态",
+      resetGuardBtn: "清空重置",
+      scannerTitle: "扫描桌面端二维码",
+      startCameraBtn: "打开摄像头扫码",
+      stopCameraBtn: "停止扫码",
+      scanPhotoBtn: "从相册/拍照识别",
+      pastePlaceholder: "或直接粘贴 woov://guard/... URI",
+      processUriBtn: "解析 URI",
+      cameraError: (e) => `无法打开摄像头：${e}。请改用「拍照识别」或粘贴 URI。`,
+      noQrInPhoto: "图片中未检测到有效二维码。",
+      codeCardTitle: (d) => `${d} 6 位确认码`,
+      codeCardHint: "请将以下 6 位数字输入到 WOOV 桌面端完成确认。",
+      dismissBtn: "完成",
+      pairTitle: "配对新主力电脑",
+      pairInlineOk: "二维码已内嵌精简加密基础 .woov 快照。",
+      pairNeedBase:
+        "密钥库较大，二维码未内嵌基础密文。请先附加桌面端导出的 .woov 文件（手机本地校验摘要）。",
+      pairBaseMatched: "已附加的基础 .woov 摘要校验通过！",
+      pairBaseMismatch: "附加的 .woov 文件摘要与二维码不匹配！",
+      pairConfirmBtn: "绑定主机并显示 PAIR 码",
+      backupTitle: (i) => `加密影子备份 · 保险库 #${i}`,
+      backupIdempotentNote: "幂等重入：该保险库密文哈希已保存，直接重新显示相同 BACKUP 确认码。",
+      backupConfirmBtn: "保存加密增量并显示确认码",
+      approveTitle: (i) => `批准单次签发 · 保险库 #${i}`,
+      approveIdempotentNote:
+        "幂等重入：该保险库此前已批准完全相同的交易摘要，安全重显同一组 APPROVE 确认码。",
+      approveConfirmBtn: "批准单次签发",
+      approveWarn:
+        "批准后，手机将永久把该保险库锁定到当前交易摘要。任何不同摘要的二次请求都会被红牌硬拦截。",
+      blockInactiveTitle: "非活跃旧电脑已被拦截",
+      blockInactiveDesc: (inc, act) =>
+        `请求来自 ${inc}，但当前唯一活跃主机为 ${act}。拒绝签发审批码！`,
+      blockDoubleSignTitle: "严重警告：已拦截 WOTS 双签风险",
+      blockDoubleSignDesc: (prev, next) =>
+        `该保险库此前已批准摘要 ${prev}，而本次请求要求签署不同的摘要 ${next}。重复签名将暴露 WOTS 私钥链！`,
+      blockStaleHandoverTitle: "已拦截过期备份交接",
+      blockStaleHandoverDesc: (inc, ph) =>
+        `新电脑版本 (v${inc}) 低于手机端记录版本 (v${ph})，请先从手机导出最新 .woov 备份给新电脑。`,
+      blockHandoverRevWindowTitle: "已拦截异常版本号交接",
+      blockHandoverRevWindowDesc: (inc, ph) =>
+        `新电脑版本 (v${inc}) 超出手机端当前版本 (v${ph}) 允许的交接窗口，已拒绝交接。`,
+      blockHandoverSamePcTitle: "交接仅限新电脑执行",
+      blockHandoverSamePcDesc: "新电脑 ID 与当前已活跃主机相同，无需执行换机交接。",
+      blockHandoverUnpairedTitle: "当前尚未配对任何主机",
+      blockHandoverUnpairedDesc: "手机裁判端尚未配对主力电脑，请先使用 PAIR 流程配对。",
+      blockPairOtherPcTitle: "已绑定其他主机 — 请使用换机交接",
+      blockPairOtherPcDesc: (inc, act) =>
+        `当前手机已锁定主力主机 ${act}，拒绝来自 ${inc} 的普通 PAIR 请求。如需更换电脑，请导出 .woov 并走 HANDOVER 流程。`,
+      blockStalePairTitle: "已拦截旧版本配对降级",
+      blockStalePairDesc: (inc, ph) =>
+        `配对二维码版本 (v${inc}) 低于手机当前版本 (v${ph})，已拒绝降级覆盖。`,
+      blockUnauthenticatedQrTitle: "已拦截未认证或被篡改的二维码",
+      blockUnauthenticatedQrDesc:
+        "二维码来源 HMAC 认证标签缺失或校验失败，该二维码并非当前活跃主机签发或内容已被篡改。",
+      blockUnbroadcastBurnTitle: "已拦截未广播交易的烧毁同步",
+      blockUnbroadcastBurnDesc:
+        "该烧毁回执标记交易尚未完成广播（broadcastCompleted=false）。为防资金死锁，拒绝抹除影子备份，请先在桌面端重试广播。",
+      blockConflictingBackupTitle: "已拦截冲突的保险库备份覆盖",
+      blockConflictingBackupDesc:
+        "该 lock_args 或 (variant, index) 已存在不同内容哈希的加密备份，拒绝覆盖影子备份记录。",
+      blockSaltMismatchTitle: "密钥库 KDF 盐值不匹配",
+      blockSaltMismatchDesc:
+        "该增量备份使用的 KDF 盐值与手机端不符（可能已修改密码或来自其他密钥库），请先重新配对。",
+      burnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
+      burnConfirmBtn: "抹除影子密文并归档回执",
+      handoverTitle: "交接活跃主机权限（Handover）",
+      handoverWarn: (oldName, newName) =>
+        `将使「${oldName}」立即失效，并将唯一活跃主机权限移交至「${newName}」。`,
+      handoverConfirmBtn: "确认交接并显示 HANDOVER 码",
+      savedShadowOk: (f) => `已保存最新影子备份：${f}`,
+      stateImportedOk: "已导入 Mobile Guard 状态",
+      stateExportedOk: "已导出 Mobile Guard 状态 JSON",
+      guardResetOk: "Mobile Guard 本地状态已清空",
+      baseAttachedOk: "已附加基础 .woov 加密信封",
     },
   },
 };

@@ -25,6 +25,9 @@ export interface BurnRecord {
   lastFeeShannons: number | null;
   partialInputs: FrozenInputRef[];
   partialOutputShannons: string | null;
+  burnSyncedToGuard?: boolean;
+  preparedTxJson?: string | null;
+  broadcastCompleted?: boolean;
 }
 
 export interface KeystoreStatus {
@@ -40,6 +43,7 @@ export interface VaultInfo {
   pkRootHex: string;
   pubSeedHex: string;
   hasSecretKey: boolean;
+  backupConfirmed?: boolean;
   burnRecord: BurnRecord | null;
 }
 

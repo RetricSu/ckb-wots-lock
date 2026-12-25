@@ -340,6 +340,41 @@ export async function finalizeAndBroadcastSweep(
   return { txHash, cycles, status };
 }
 
+export function serializePreparedAllTx(prepared: PreparedSweepTx): string {
+  return JSON.stringify({
+    mode: "all",
+    unsignedTxBytesHex: ccc.hexFrom(prepared.tx.toBytes()),
+    feeShannons: prepared.feeShannons.toString(),
+    outputShannons: prepared.outputShannons.toString(),
+  });
+}
+
+export async function retryBroadcastFrozenAllTx(
+  client: ccc.Client,
+  unsignedTxBytesHex: string,
+  witnessLockHex: string,
+  waitCommit = true,
+  commitTimeoutMs = 30_000,
+): Promise<{ txHash: string; cycles: number | null; status: TxOnChainStatus }> {
+  const tx = ccc.Transaction.fromBytes(ccc.bytesFrom(unsignedTxBytesHex));
+  const signedWitness = ccc.WitnessArgs.from({
+    lock: witnessLockHex as ccc.Hex,
+  }).toBytes();
+  tx.witnesses[0] = ccc.hexFrom(signedWitness);
+
+  let cycles: number | null = null;
+  try {
+    const est = await client.estimateCycles(tx);
+    cycles = Number(est);
+  } catch {
+    // Fallback if node RPC rejects cycle estimation
+  }
+
+  const txHash = await client.sendTransaction(tx);
+  const status = waitCommit ? await waitForTxCommitted(client, txHash, commitTimeoutMs) : "pending";
+  return { txHash, cycles, status };
+}
+
 export async function broadcastSponsoredPartialTx(
   client: ccc.Client,
   deployment: DeploymentConfig,

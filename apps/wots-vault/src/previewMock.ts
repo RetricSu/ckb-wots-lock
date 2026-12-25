@@ -8,6 +8,25 @@ import type {
   VaultVariant,
   WalletSnapshot,
 } from "./types";
+import {
+  buildApproveQrAuthMessage,
+  buildBackupQrAuthMessage,
+  buildBurnQrAuthMessage,
+  bytesToBase64,
+  computeKeystoreDigestHex,
+  computePatchContentHashHex,
+  computeQrAuthTagHex,
+  encodeGuardUri,
+  randomHexBytes,
+  verifyGuardCode6,
+  type EncryptedEnvelope,
+  type EncryptedVaultPatch,
+  type GuardApprovePayload,
+  type GuardBackupPayload,
+  type GuardBurnPayload,
+  type GuardQrSession,
+  type GuardStatus,
+} from "./mobileGuardProtocol";
 
 /**
  * Browser-only UI preview mode active strictly under `vite dev` when Tauri runtime
@@ -82,6 +101,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
           pkRootHex: "0xf02a63d8e71a99c3810644a9c2817f04",
           pubSeedHex: "0x9e348a10c4f82e71b30562d917440bc1",
           hasSecretKey: true,
+          backupConfirmed: true,
           burnRecord: null,
         },
         address:
@@ -105,6 +125,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
           pkRootHex: "0xa7e5c0139b4f218c6e0d33a18f2b9c71",
           pubSeedHex: "0x3c91a47d2f0e8815b4c2619e08d37f12",
           hasSecretKey: true,
+          backupConfirmed: true,
           burnRecord: null,
         },
         address:
@@ -126,6 +147,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
           pkRootHex: "0xd9e471b23a08fc551e92a077b3d6e19a",
           pubSeedHex: "0x58b0e2194f1c73a8d6029e4f11c8a530",
           hasSecretKey: false,
+          backupConfirmed: true,
           burnRecord: {
             index: 2,
             messageDigestHex: PREVIEW_DIGEST_A,
@@ -151,6 +173,8 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
               },
             ],
             partialOutputShannons: "15000000000",
+            burnSyncedToGuard: true,
+            broadcastCompleted: true,
           },
         },
         address:
@@ -174,6 +198,7 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
           pkRootHex: "0x49a203e8c6712d9504b8fa12c70e33d8",
           pubSeedHex: "0x8177fa20c3b905e4192a4c8d30e1b572",
           hasSecretKey: false,
+          backupConfirmed: true,
           burnRecord: {
             index: 3,
             messageDigestHex: PREVIEW_DIGEST_B,
@@ -191,6 +216,8 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             lastFeeShannons: 1164,
             partialInputs: [],
             partialOutputShannons: null,
+            burnSyncedToGuard: true,
+            broadcastCompleted: true,
           },
         },
         address:
@@ -293,4 +320,433 @@ export function buildPreviewDigest(vaultIndex: number, mode: SighashMode): strin
   return mode === "partial"
     ? `0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427b${vaultIndex}c`
     : `0x7f4c9a18e2b50361d9c4f281a60e374d1b85f2c96a4103e7d8c21a90e3b47f${vaultIndex}2`;
+}
+
+export interface PreviewGuardInternalState {
+  deviceId: string;
+  deviceName: string;
+  paired: boolean;
+  needsHandover: boolean;
+  needsResync: boolean;
+  recoveryPending: boolean;
+  revision: number;
+  updatedAtUnix: number;
+  kdfSaltB64: string;
+  activePairingSecretHex: string | null;
+  pendingPairingSecretHex: string | null;
+  pendingPairingDigestHex: string | null;
+  pendingHandoverSecretHex: string | null;
+  pendingHandoverDigestHex: string | null;
+  pendingPatches: Record<string, EncryptedVaultPatch>;
+  baseEnvelope: EncryptedEnvelope;
+}
+
+const PREVIEW_GUARD_STORAGE_KEY = "woov-desktop-preview-guard-v1";
+
+export function createInitialPreviewGuardState(): PreviewGuardInternalState {
+  try {
+    const saved = localStorage.getItem(PREVIEW_GUARD_STORAGE_KEY);
+    if (saved) {
+      return JSON.parse(saved) as PreviewGuardInternalState;
+    }
+  } catch {
+    // ignore
+  }
+  const saltBytes = new Uint8Array(16);
+  const nonceBytes = new Uint8Array(12);
+  const ctBytes = new Uint8Array(48);
+  globalThis.crypto.getRandomValues(saltBytes);
+  globalThis.crypto.getRandomValues(nonceBytes);
+  globalThis.crypto.getRandomValues(ctBytes);
+  const kdfSaltB64 = bytesToBase64(saltBytes);
+  const deviceId = `dev_${randomHexBytes(16).slice(2)}`;
+  const now = Math.floor(Date.now() / 1000);
+  const baseEnvelope: EncryptedEnvelope = {
+    format: "woov-keystore",
+    version: 1,
+    kdf: {
+      algorithm: "argon2id",
+      mCost: 65536,
+      tCost: 3,
+      pCost: 1,
+      saltB64: kdfSaltB64,
+    },
+    cipher: "aes-256-gcm",
+    nonceB64: bytesToBase64(nonceBytes),
+    ciphertextB64: bytesToBase64(ctBytes),
+    meta: {
+      revision: 1,
+      updatedAtUnix: now,
+      lastDeviceId: deviceId,
+      lastDeviceName: "WOOV Preview Desktop",
+      vaultCount: 5,
+      guardEnabled: false,
+    },
+  };
+  return {
+    deviceId,
+    deviceName: "WOOV Preview Desktop",
+    paired: false,
+    needsHandover: false,
+    needsResync: false,
+    recoveryPending: false,
+    revision: 1,
+    updatedAtUnix: now,
+    kdfSaltB64,
+    activePairingSecretHex: null,
+    pendingPairingSecretHex: null,
+    pendingPairingDigestHex: null,
+    pendingHandoverSecretHex: null,
+    pendingHandoverDigestHex: null,
+    pendingPatches: {},
+    baseEnvelope,
+  };
+}
+
+export function savePreviewGuardState(st: PreviewGuardInternalState): void {
+  try {
+    localStorage.setItem(PREVIEW_GUARD_STORAGE_KEY, JSON.stringify(st));
+  } catch {
+    // ignore
+  }
+}
+
+export function previewGuardToStatus(
+  st: PreviewGuardInternalState,
+  store: Record<VaultVariant, PreviewVaultState[]>,
+): GuardStatus {
+  const all = [...(store["wots-c"] ?? []), ...(store["wots-plus"] ?? [])];
+  const pendingBackupCount = all.filter(
+    (v) => v.info.backupConfirmed === false && !v.info.burnRecord,
+  ).length;
+  const unsyncedBurnCount = all.filter(
+    (v) => v.info.burnRecord && !v.info.burnRecord.burnSyncedToGuard,
+  ).length;
+  return {
+    deviceId: st.deviceId,
+    deviceName: st.deviceName,
+    paired: st.paired,
+    needsHandover: st.needsHandover,
+    needsResync: st.needsResync,
+    recoveryPending: Boolean(st.recoveryPending),
+    revision: st.revision,
+    updatedAtUnix: st.updatedAtUnix,
+    pendingBackupCount,
+    unsyncedBurnCount,
+    totalVaultCount: all.length,
+    latestVaultCreatedAtUnix: st.updatedAtUnix,
+  };
+}
+
+export async function previewBeginPairing(
+  st: PreviewGuardInternalState,
+): Promise<{ nextState: PreviewGuardInternalState; session: GuardQrSession }> {
+  const secretHex = randomHexBytes(32);
+  const digestHex = await computeKeystoreDigestHex(st.baseEnvelope);
+  const rev = Math.max(st.revision, 1);
+  const uri = encodeGuardUri("pair", {
+    v: 1,
+    deviceId: st.deviceId,
+    deviceName: st.deviceName,
+    pairingSecretHex: secretHex,
+    rev,
+    kdfSaltB64: st.kdfSaltB64,
+    keystoreDigestHex: digestHex,
+    inlineEnvelope: st.baseEnvelope,
+  });
+  const nextState: PreviewGuardInternalState = {
+    ...st,
+    pendingPairingSecretHex: secretHex,
+    pendingPairingDigestHex: digestHex,
+    updatedAtUnix: Math.floor(Date.now() / 1000),
+  };
+  savePreviewGuardState(nextState);
+  return {
+    nextState,
+    session: {
+      action: "pair",
+      uri,
+      revision: rev,
+      digestHex,
+      inlineEnvelopeIncluded: true,
+    },
+  };
+}
+
+export async function previewConfirmPairing(
+  st: PreviewGuardInternalState,
+  code: string,
+): Promise<PreviewGuardInternalState> {
+  if (!st.pendingPairingSecretHex || !st.pendingPairingDigestHex) {
+    throw new Error("No pending pairing session");
+  }
+  const ok = await verifyGuardCode6(
+    st.pendingPairingSecretHex,
+    "PAIR",
+    st.deviceId,
+    "pair",
+    st.pendingPairingDigestHex,
+    code,
+  );
+  if (!ok) throw new Error("Invalid 6-digit PAIR confirmation code");
+  const next: PreviewGuardInternalState = {
+    ...st,
+    paired: true,
+    needsHandover: false,
+    needsResync: false,
+    recoveryPending: false,
+    activePairingSecretHex: st.pendingPairingSecretHex,
+    pendingPairingSecretHex: null,
+    pendingPairingDigestHex: null,
+    revision: Math.max(st.revision, 1),
+    updatedAtUnix: Math.floor(Date.now() / 1000),
+  };
+  savePreviewGuardState(next);
+  return next;
+}
+
+export async function previewGetBackupQr(
+  st: PreviewGuardInternalState,
+  vault: VaultInfo,
+): Promise<{ nextState: PreviewGuardInternalState; session: GuardQrSession }> {
+  if (!st.paired || !st.activePairingSecretHex) throw new Error("Mobile Guard is not paired");
+  const key = `${vault.variant}:${vault.index}`;
+  let patch = st.pendingPatches[key];
+  if (!patch) {
+    const nonce = new Uint8Array(12);
+    const cipher = new Uint8Array(96);
+    globalThis.crypto.getRandomValues(nonce);
+    globalThis.crypto.getRandomValues(cipher);
+    const nonceB64 = bytesToBase64(nonce);
+    const patchCipherB64 = bytesToBase64(cipher);
+    const contentHashHex = await computePatchContentHashHex(
+      vault.variant,
+      vault.index,
+      vault.lockArgsHex,
+      nonceB64,
+      patchCipherB64,
+    );
+    patch = {
+      variant: vault.variant,
+      index: vault.index,
+      lockArgsHex: vault.lockArgsHex.toLowerCase(),
+      createdAtUnix: Math.floor(Date.now() / 1000),
+      nonceB64,
+      patchCipherB64,
+      contentHashHex,
+    };
+  }
+  const basePayload: GuardBackupPayload = {
+    v: 1,
+    deviceId: st.deviceId,
+    deviceName: st.deviceName,
+    rev: st.revision,
+    kdfSaltB64: st.kdfSaltB64,
+    ...patch,
+  };
+  const authTagHex = await computeQrAuthTagHex(
+    st.activePairingSecretHex,
+    buildBackupQrAuthMessage(basePayload),
+  );
+  const uri = encodeGuardUri("backup", { ...basePayload, authTagHex });
+  const nextState: PreviewGuardInternalState = {
+    ...st,
+    pendingPatches: { ...st.pendingPatches, [key]: patch },
+  };
+  savePreviewGuardState(nextState);
+  return {
+    nextState,
+    session: {
+      action: "backup",
+      uri,
+      revision: st.revision,
+      digestHex: patch.contentHashHex,
+      inlineEnvelopeIncluded: false,
+    },
+  };
+}
+
+export async function previewVerifyBackupCode(
+  st: PreviewGuardInternalState,
+  vault: VaultInfo,
+  code: string,
+): Promise<PreviewGuardInternalState> {
+  const key = `${vault.variant}:${vault.index}`;
+  const patch = st.pendingPatches[key];
+  if (!st.activePairingSecretHex || !patch) {
+    throw new Error("No pending backup patch found for this vault");
+  }
+  const ok = await verifyGuardCode6(
+    st.activePairingSecretHex,
+    "BACKUP",
+    st.deviceId,
+    vault.lockArgsHex.toLowerCase(),
+    patch.contentHashHex,
+    code,
+  );
+  if (!ok) throw new Error("Invalid 6-digit BACKUP confirmation code");
+  const nextPatches = { ...st.pendingPatches };
+  delete nextPatches[key];
+  const next: PreviewGuardInternalState = {
+    ...st,
+    pendingPatches: nextPatches,
+    updatedAtUnix: Math.floor(Date.now() / 1000),
+  };
+  savePreviewGuardState(next);
+  return next;
+}
+
+export async function previewBuildApproveQr(
+  st: PreviewGuardInternalState,
+  vault: VaultInfo,
+  sighashDigestHex: string,
+  sighashMode: SighashMode,
+  destination: string,
+  amountShannons: string,
+  feeShannons: string,
+): Promise<GuardQrSession> {
+  if (!st.paired || !st.activePairingSecretHex) {
+    throw new Error("Mobile Guard is not paired");
+  }
+  const basePayload: GuardApprovePayload = {
+    v: 1,
+    deviceId: st.deviceId,
+    deviceName: st.deviceName,
+    rev: st.revision,
+    variant: vault.variant,
+    index: vault.index,
+    lockArgsHex: vault.lockArgsHex.toLowerCase(),
+    sighashDigestHex: sighashDigestHex.toLowerCase(),
+    sighashMode,
+    destination,
+    amountShannons,
+    feeShannons,
+  };
+  const authTagHex = await computeQrAuthTagHex(
+    st.activePairingSecretHex,
+    buildApproveQrAuthMessage(basePayload),
+  );
+  const uri = encodeGuardUri("approve", { ...basePayload, authTagHex });
+  return {
+    action: "approve",
+    uri,
+    revision: st.revision,
+    digestHex: sighashDigestHex.toLowerCase(),
+    inlineEnvelopeIncluded: false,
+  };
+}
+
+export async function previewBuildBurnQr(
+  st: PreviewGuardInternalState,
+  vault: VaultInfo,
+): Promise<GuardQrSession> {
+  if (!st.paired || !st.activePairingSecretHex) {
+    throw new Error("Mobile Guard is not paired");
+  }
+  if (!vault.burnRecord) throw new Error("Vault has no burn record");
+  if (vault.burnRecord.broadcastCompleted === false) {
+    throw new Error("Cannot sync burn receipt before transaction broadcast completes");
+  }
+  const tombNonce = new Uint8Array(12);
+  const tombCipher = new Uint8Array(48);
+  globalThis.crypto.getRandomValues(tombNonce);
+  globalThis.crypto.getRandomValues(tombCipher);
+  const tombstoneNonceB64 = bytesToBase64(tombNonce);
+  const tombstoneCipherB64 = bytesToBase64(tombCipher);
+  const basePayload: GuardBurnPayload = {
+    v: 1,
+    deviceId: st.deviceId,
+    rev: st.revision,
+    variant: vault.variant,
+    index: vault.index,
+    lockArgsHex: vault.lockArgsHex.toLowerCase(),
+    pkRootHex: vault.pkRootHex,
+    pubSeedHex: vault.pubSeedHex,
+    createdAtUnix: vault.burnRecord.signedAtUnix,
+    tombstoneNonceB64,
+    tombstoneCipherB64,
+    burnRecord: {
+      ...vault.burnRecord,
+      preparedTxJson: null,
+      burnSyncedToGuard: true,
+      broadcastCompleted: true,
+    },
+  };
+  const authTagHex = await computeQrAuthTagHex(
+    st.activePairingSecretHex,
+    buildBurnQrAuthMessage(basePayload),
+  );
+  const uri = encodeGuardUri("burn", { ...basePayload, authTagHex });
+  return {
+    action: "burn",
+    uri,
+    revision: st.revision,
+    digestHex: vault.burnRecord.txHash.toLowerCase(),
+    inlineEnvelopeIncluded: false,
+  };
+}
+
+export async function previewBeginHandover(
+  st: PreviewGuardInternalState,
+): Promise<{ nextState: PreviewGuardInternalState; session: GuardQrSession }> {
+  const secretHex = randomHexBytes(32);
+  const digestHex = await computeKeystoreDigestHex(st.baseEnvelope);
+  const uri = encodeGuardUri("handover", {
+    v: 1,
+    newDeviceId: st.deviceId,
+    newDeviceName: st.deviceName,
+    newPairingSecretHex: secretHex,
+    rev: st.revision,
+    kdfSaltB64: st.kdfSaltB64,
+    keystoreDigestHex: digestHex,
+  });
+  const nextState: PreviewGuardInternalState = {
+    ...st,
+    pendingHandoverSecretHex: secretHex,
+    pendingHandoverDigestHex: digestHex,
+    updatedAtUnix: Math.floor(Date.now() / 1000),
+  };
+  savePreviewGuardState(nextState);
+  return {
+    nextState,
+    session: {
+      action: "handover",
+      uri,
+      revision: st.revision,
+      digestHex,
+      inlineEnvelopeIncluded: false,
+    },
+  };
+}
+
+export async function previewConfirmHandover(
+  st: PreviewGuardInternalState,
+  code: string,
+): Promise<PreviewGuardInternalState> {
+  if (!st.pendingHandoverSecretHex || !st.pendingHandoverDigestHex) {
+    throw new Error("No pending handover session");
+  }
+  const ok = await verifyGuardCode6(
+    st.pendingHandoverSecretHex,
+    "HANDOVER",
+    st.deviceId,
+    "handover",
+    st.pendingHandoverDigestHex,
+    code,
+  );
+  if (!ok) throw new Error("Invalid 6-digit HANDOVER confirmation code");
+  const next: PreviewGuardInternalState = {
+    ...st,
+    paired: true,
+    needsHandover: false,
+    needsResync: false,
+    recoveryPending: false,
+    activePairingSecretHex: st.pendingHandoverSecretHex,
+    pendingHandoverSecretHex: null,
+    pendingHandoverDigestHex: null,
+    revision: st.revision + 1,
+    updatedAtUnix: Math.floor(Date.now() / 1000),
+  };
+  savePreviewGuardState(next);
+  return next;
 }

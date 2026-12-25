@@ -296,5 +296,11 @@ coverage-install:
 coverage-clean:
 	rm -rf $(COVERAGE_DIR)
 
+# Build and install WOOV.app locally on macOS
+install-mac:
+	chmod +x scripts/install-mac.sh
+	./scripts/install-mac.sh
+
 .PHONY: build test check clippy fmt cargo clean prepare deploy-devnet deploy-testnet checksum \
-        build-sim build-sim-cov coverage-run-tests coverage coverage-html coverage-lcov coverage-install coverage-clean
+        build-sim build-sim-cov coverage-run-tests coverage coverage-html coverage-lcov coverage-install coverage-clean \
+        install-mac
