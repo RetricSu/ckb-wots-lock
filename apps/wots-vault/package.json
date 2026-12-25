@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "verify:guard": "node scripts/verify-guard-v2-qr.mjs",
     "verify:guard-tabs": "node scripts/verify-guard-multitab.mjs",
+    "verify:lan": "node scripts/verify-lan-guard.mjs",
     "tauri": "cargo tauri"
   },
   "dependencies": {

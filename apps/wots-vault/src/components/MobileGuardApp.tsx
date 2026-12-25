@@ -89,6 +89,7 @@ export function MobileGuardApp() {
   const [scanAuthFailed, setScanAuthFailed] = useState<boolean>(false);
   const [pairAttachedEnv, setPairAttachedEnv] = useState<EncryptedEnvelope | null>(null);
   const [pairVerifiedDigest, setPairVerifiedDigest] = useState<string | null>(null);
+  const [pairBaseFetching, setPairBaseFetching] = useState<boolean>(false);
   const [scanSeq, setScanSeq] = useState<number>(0);
   const [issuedCode, setIssuedCode] = useState<IssuedCodeState | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -527,31 +528,76 @@ export function MobileGuardApp() {
     img.src = url;
   };
 
+  const applyVerifiedPairBase = async (
+    parsed: EncryptedEnvelope,
+    curScan: ParsedGuardUri,
+    myScanId: number,
+  ) => {
+    if (curScan.action !== "pair") return;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !parsed.kdf?.saltB64 ||
+      typeof parsed.nonceB64 !== "string" ||
+      typeof parsed.ciphertextB64 !== "string"
+    ) {
+      throw new Error("Invalid .woov base envelope shape");
+    }
+    const expectedDigest = curScan.payload.keystoreDigestHex.toLowerCase();
+    const expectedSalt = curScan.payload.kdfSaltB64;
+    const calc = await computeKeystoreDigestHex(parsed);
+    // Ignore stale result if user rescanned another QR meanwhile.
+    if (scanIdRef.current !== myScanId || pendingScanRef.current !== curScan) return;
+    const saltOk = !expectedSalt || parsed.kdf.saltB64 === expectedSalt;
+    const matched = saltOk && calc.toLowerCase() === expectedDigest;
+    setPairAttachedEnv(matched ? parsed : null);
+    setPairVerifiedDigest(matched ? expectedDigest : null);
+    if (!matched) {
+      setNotice({ kind: "err", text: t.mobile.pairBaseMismatch });
+    } else {
+      setNotice(null);
+    }
+  };
+
   const handleAttachBaseEnvelopeForPair = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     const curScan = pendingScanRef.current;
     if (!file || curScan?.action !== "pair") return;
     const myScanId = scanIdRef.current;
-    const expectedDigest = curScan.payload.keystoreDigestHex.toLowerCase();
-    const expectedSalt = curScan.payload.kdfSaltB64;
     try {
       const parsed = JSON.parse(await file.text()) as EncryptedEnvelope;
-      const calc = await computeKeystoreDigestHex(parsed);
-      // Ignore stale file verification if user rescanned another PAIR QR meanwhile.
-      if (scanIdRef.current !== myScanId || pendingScanRef.current !== curScan) return;
-      const saltOk = !expectedSalt || parsed.kdf?.saltB64 === expectedSalt;
-      const matched = saltOk && calc.toLowerCase() === expectedDigest;
-      setPairAttachedEnv(matched ? parsed : null);
-      setPairVerifiedDigest(matched ? expectedDigest : null);
-      if (!matched) {
-        setNotice({ kind: "err", text: t.mobile.pairBaseMismatch });
-      } else {
-        setNotice(null);
-      }
+      await applyVerifiedPairBase(parsed, curScan, myScanId);
     } catch (err) {
       if (scanIdRef.current !== myScanId) return;
       setNotice({ kind: "err", text: String(err) });
+    }
+  };
+
+  const handleFetchPairBaseFromLan = async () => {
+    const curScan = pendingScanRef.current;
+    if (!curScan || curScan.action !== "pair") return;
+    const myScanId = scanIdRef.current;
+    setPairBaseFetching(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/guard-pair-base.json", { cache: "no-store" });
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.ok || !contentType.includes("application/json")) {
+        throw new Error(`fetch failed: ${res.status}`);
+      }
+      const parsed = (await res.json()) as EncryptedEnvelope;
+      await applyVerifiedPairBase(parsed, curScan, myScanId);
+    } catch (err) {
+      if (scanIdRef.current !== myScanId) return;
+      const msg = String(err instanceof Error ? err.message : err);
+      if (!msg.includes("Invalid .woov")) {
+        setNotice({ kind: "err", text: t.mobile.fetchBaseFromPcFailed });
+      } else {
+        setNotice({ kind: "err", text: msg });
+      }
+    } finally {
+      setPairBaseFetching(false);
     }
   };
 
@@ -1408,20 +1454,32 @@ export function MobileGuardApp() {
                       <span>{t.mobile.pairInlineOk}</span>
                     </div>
                   ) : (
-                    <div className="ok-inline-info">
+                    <div className="ok-inline-info" style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
                       <span>
                         {pairDigestOk ? t.mobile.pairBaseMatched : t.mobile.pairNeedBase}
                       </span>
-                      <label className="ok-btn ok-btn-sm ok-btn-secondary" style={{ cursor: "pointer" }}>
-                        <Upload size={13} />
-                        <span>{t.mobile.attachBaseBtn}</span>
-                        <input
-                          type="file"
-                          accept=".woov,.json,application/json"
-                          style={{ display: "none" }}
-                          onChange={(e) => void handleAttachBaseEnvelopeForPair(e)}
-                        />
-                      </label>
+                      <div className="mg-util-row">
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn-sm ok-btn-secondary"
+                          disabled={pairBaseFetching}
+                          onClick={() => void handleFetchPairBaseFromLan()}
+                          data-testid="pair-fetch-base-lan-btn"
+                        >
+                          <Download size={13} />
+                          <span>{t.mobile.fetchBaseFromPcBtn}</span>
+                        </button>
+                        <label className="ok-btn ok-btn-sm ok-btn-secondary" style={{ cursor: "pointer" }}>
+                          <Upload size={13} />
+                          <span>{t.mobile.attachBaseBtn}</span>
+                          <input
+                            type="file"
+                            accept=".woov,.json,application/json"
+                            style={{ display: "none" }}
+                            onChange={(e) => void handleAttachBaseEnvelopeForPair(e)}
+                          />
+                        </label>
+                      </div>
                     </div>
                   )}
 

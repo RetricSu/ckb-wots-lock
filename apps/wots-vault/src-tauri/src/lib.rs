@@ -1,6 +1,7 @@
 pub mod guard;
 pub mod keystore;
 pub mod vault;
+pub mod lan_server;
 
 use guard::{DeviceGuardState, GuardQrSession, GuardStatus};
 use keystore::{KeystoreStatus, UnlockedKeystore, disable_core_dumps};
@@ -249,9 +250,13 @@ fn unlock_keystore(
 }
 
 #[tauri::command]
-fn lock_keystore(state: State<'_, AppState>) -> Result<KeystoreStatus, String> {
+fn lock_keystore(
+    state: State<'_, AppState>,
+    lan: State<'_, lan_server::LanGuardServer>,
+) -> Result<KeystoreStatus, String> {
     let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     *guard = None;
+    lan.clear_pair_base();
     Ok(KeystoreStatus {
         initialized: state.keystore_path.exists(),
         unlocked: false,
@@ -564,26 +569,37 @@ fn set_guard_device_name(
 }
 
 #[tauri::command]
-fn begin_guard_pairing(state: State<'_, AppState>) -> Result<GuardQrSession, String> {
+fn begin_guard_pairing(
+    state: State<'_, AppState>,
+    lan: State<'_, lan_server::LanGuardServer>,
+) -> Result<GuardQrSession, String> {
     let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
     let now = now_unix();
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     let env = ks.read_or_seal_envelope(&state.keystore_path, Some(meta))?;
-    guard_st.begin_pairing(&state.device_state_path, &env, now)
+    let session = guard_st.begin_pairing(&state.device_state_path, &env, now)?;
+    // Expose the already-encrypted base `.woov` on LAN HTTPS only while this PAIR session is
+    // pending; phone verifies its SHA-256 digest against the PAIR QR before accepting it.
+    if let Ok(json) = lan_server::build_pair_base_json(&env) {
+        lan.set_pair_base(json);
+    }
+    Ok(session)
 }
 
 #[tauri::command]
 fn confirm_guard_pairing(
     state: State<'_, AppState>,
     code: String,
+    lan: State<'_, lan_server::LanGuardServer>,
 ) -> Result<GuardStatus, String> {
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let now = now_unix();
     guard_st.confirm_pairing(&state.device_state_path, &code, ks.kdf_salt_b64(), now)?;
+    lan.clear_pair_base();
     ks.set_guard_binding(true, guard_st.revision, Some(guard_st.device_id.clone()));
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     ks.mark_all_backups_confirmed(&state.keystore_path, Some(meta))?;
@@ -780,6 +796,7 @@ fn confirm_guard_handover(
 #[tauri::command]
 fn reset_guard_for_lost_phone(
     state: State<'_, AppState>,
+    lan: State<'_, lan_server::LanGuardServer>,
     passphrase: String,
     confirmed_primary: bool,
     synced_tip_block: u64,
@@ -812,7 +829,9 @@ fn reset_guard_for_lost_phone(
     meta.guard_enabled = true;
     ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
     let env = ks.read_or_seal_envelope(&state.keystore_path, None)?;
-    guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)
+    let session = guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)?;
+    lan.clear_pair_base();
+    Ok(session)
 }
 
 #[tauri::command]
@@ -860,6 +879,11 @@ fn validate_external_url(url: &str) -> Result<&str, String> {
 }
 
 #[tauri::command]
+fn get_guard_lan_info(lan: State<'_, lan_server::LanGuardServer>) -> lan_server::GuardLanInfo {
+    lan.info()
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let validated = validate_external_url(&url)?;
     #[cfg(target_os = "macos")]
@@ -890,6 +914,11 @@ pub fn run() {
     disable_core_dumps();
     let keystore_path = resolve_keystore_path();
     let device_state_path = keystore_path.with_file_name("device.json");
+    let woov_dir = keystore_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".woov"));
+    let lan_server = lan_server::LanGuardServer::start(&woov_dir);
     let guard_state = DeviceGuardState::load_or_init(&device_state_path, now_unix())
         .expect("failed initializing WOOV device guard state");
 
@@ -900,6 +929,7 @@ pub fn run() {
             keystore_path,
             device_state_path,
         })
+        .manage(lan_server)
         .invoke_handler(tauri::generate_handler![
             get_deployments,
             get_deployment_config,
@@ -931,6 +961,7 @@ pub fn run() {
             reset_guard_for_lost_phone,
             apply_chain_safety_observations,
             confirm_restored_vaults_chain_status,
+            get_guard_lan_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

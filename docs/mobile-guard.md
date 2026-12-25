@@ -98,8 +98,8 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 
 #### 2.2.3 `PAIR` 配对流程（统一「基座 `.woov` 文件 + 轻量 PAIR 码」）
 
-1. 电脑生成轻量 `PAIR` 码（普通约 196 B，V10-M），同时提供「导出 `.woov` 文件」按钮。
-2. 用户将 `.woov` 文件通过 AirDrop / 文件传输发到手机；手机在 `MobileGuardApp` 网页内扫 `PAIR` 码（或粘贴 URI），点击「附加基础 `.woov`」选择该文件，手机本地计算 `computeKeystoreDigestHex` 与 QR 中的 `keystore_digest` 核对。
+1. 电脑生成轻量 `PAIR` 码（普通约 196 B，V10-M），同时提供「导出 `.woov` 文件」按钮，并在点击配对时将加密基座密文挂载到内置局域网 HTTPS 服务（仅当前未确认 PAIR 窗口内有效，`/guard-pair-base.json`）。
+2. 手机打开 `MobileGuardApp` 网页后扫 `PAIR` 码（或粘贴 URI），优先点击「从电脑获取基础 .woov」通过局域网同源拉取基座文件；也可沿用旧方式用 AirDrop / 文件传输把 `.woov` 发到手机后手动「附加基础 `.woov`」。手机在本地计算 `computeKeystoreDigestHex` 与 QR 中的 `keystore_digest` 核对（同时核对 `kdfSaltB64`），两种获取方式共用同一套摘要验证逻辑，局域网传输被篡改也无法蒙混过关。
 3. 摘要一致后手机持久化配对状态并展示 6 位 `PAIR` 码；电脑 `confirm_guard_pairing` 校验通过后激活保护。
 4. 旧的无 `meta` 密钥库在 `unlock_keystore`、导入备份或 `read_or_seal_envelope(Some(meta))` 时补齐合法外层 `meta` 头；`.woov` 附加到手机时不会因内嵌分支产生 2,438 B 超容码。
 
@@ -123,8 +123,12 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 
 #### 2.2.6 手机端入口、安全上下文与存储健壮性
 
-- **为什么不能直接用手机自带相机 App 扫**：二维码内容是 `woov://guard/...` 自定义 URI，iOS/Android 系统没有注册处理 `woov://` 的原生 App，自带相机扫了只显示文本，不会执行裁判逻辑也不会算 6 位码。必须在手机浏览器打开 **WOOV Mobile Guard 页面**（URL 加 `?mode=guard` 或 hash `#guard`），在页面内点击「打开摄像头扫码」/「从相册识别」/粘贴 URI。
-- **必须 HTTPS（或 localhost）**：浏览器只在安全上下文暴露摄像头 `getUserMedia` 和 WebCrypto `crypto.subtle`。用普通 `http://192.168.x.x` 打开时手机页面顶部会显示醒目的非安全上下文警告，`sha256Hex`/`hmacSha256Bytes` 也会抛出清晰可读的 HTTPS 提示。本架构不内置局域网 HTTP 服务器；手机使用方式是将纯静态前端（`pnpm --dir apps/wots-vault build` → `dist/`）部署到任意 HTTPS 静态托管后访问 `https://<host>/?mode=guard`（纯客户端运行，不向服务器发送任何数据），并建议「添加到主屏幕」作为 PWA 使用。电脑设置页内置了可复制的地址框和完整图文引导。
+- **为什么不能直接用手机自带相机 App 扫 `woov://` 码**：业务二维码内容是 `woov://guard/...` 自定义 URI，iOS/Android 系统没有注册处理 `woov://` 的原生 App，自带相机扫了只显示文本，不会执行裁判逻辑也不会算 6 位码。必须在手机浏览器打开 **WOOV Mobile Guard 页面**（URL 加 `?mode=guard` 或 hash `#guard`），在页面内点击「打开摄像头扫码」/「拍照识别」/粘贴 URI。
+- **内置局域网 HTTPS 服务（默认，无需用户自己部署）**：桌面端启动时自动启动 `src-tauri/src/lan_server.rs` 中的轻量 HTTPS 服务（`rcgen` 本地自签 ECDSA P-256 证书 + `rustls` `ring` provider，不依赖外部 openssl 进程），绑定 `0.0.0.0` 的固定优选端口 `17820–17829`（避开系统临时端口段，保证重启后 origin 尽量不变，手机 `localStorage` 得以保留；全占用时才回退临时端口）。服务只从编译期嵌入二进制的 `dist/`（`build.rs` 生成 `EMBEDDED_GUARD_ASSETS`）返回静态文件（仅 GET/HEAD，`Cache-Control: no-store`，`X-Content-Type-Options: nosniff`，`Cross-Origin-Resource-Policy: same-origin`、无 CORS 头，限制 16 KiB 请求头与 32 并发连接），不暴露任何密钥接口或 Tauri IPC。
+- **局域网入口二维码**：设置页 Mobile Guard 卡片直接展示局域网入口二维码与可复制/可编辑的 `https://<局域网IP>:<端口>/?mode=guard` 地址（多网卡/VPN 时可点击候选 IP 切换或手动修改），各业务弹窗（PAIR/BACKUP/BURN/HANDOVER）内也有可展开的「局域网入口码」。用户用手机自带相机扫这个 `https://` 入口码即可直接跳转到手机网页端，再在网页内扫业务二维码。
+- **为什么局域网也走自签 HTTPS 而非普通 `http://192.168.x.x`**：普通局域网 HTTP 不是安全上下文，浏览器会同时禁用摄像头 `getUserMedia`、WebCrypto `crypto.subtle` 和 Web Locks `navigator.locks`（本协议 fail-closed 要求无 Web Locks 绝不写入/发码）。自签 HTTPS 首次打开时手机浏览器会出现证书提示，用户点「高级 → 继续前往」（iOS Safari「显示详细信息 → 访问此网站」）后即进入完整安全上下文（已在桌面 Chrome 实测绕过自签提示后 `isSecureContext === true`、`crypto.subtle`/`navigator.locks`/`getUserMedia` 全部可用）。证书私钥持久化在 `~/.woov/guard-lan-key.pem`（`0600`），证书有效期 365 天（含当前局域网 IPv4 SAN，重启时重签以适应 DHCP IP 变化）。介意自签提示或需跨网络/异地使用时，仍可在「高级选项：使用外部 HTTPS 托管地址」把 `dist/` 放到任意公网 HTTPS 托管（GitHub Pages / Cloudflare Pages / Vercel 等）使用。
+- **局域网基座 `.woov` 自动获取的安全门控**：`/guard-pair-base.json` 仅在桌面端执行 `begin_guard_pairing` 后、尚未 `confirm_guard_pairing` 成功（或锁定密钥库 / Lost Phone 重置）时返回内容，其余时刻返回 `404`。返回的是 `Argon2id + AES-256-GCM` 已加密信封（与手动导出的 `.woov` 完全一致），且手机必须本地核对 SHA-256 `keystore_digest` 与 `kdfSaltB64` 与 PAIR 二维码内字段一致才会采用；无 CORS 头阻止其他网站跨源读取。
+- **手机 `localStorage` 与 origin 绑定提示**：浏览器存储按 `scheme://host:port` 隔离；若局域网 IP 因 DHCP 变化或端口回退改变，新地址下的页面会是全新存储，需要重新 `PAIR`（或用之前导出的 `.woov` 影子备份/裁判状态 JSON 恢复）。因此仍建议定期在手机上「保存 .woov 影子备份」和「导出裁判状态」。
 - **手机 `localStorage` 配额防爆（5 MiB 硬顶）**：
   - `persistState` 使用不抛异常的 `tryPersistMobileGuardState`，捕获 `QuotaExceededError` 等写入错误：**写失败绝不更新内存状态、绝不展示 6 位确认码**，并显示常驻红色告警卡片与一键「导出裁判状态 JSON」「保存 .woov 影子备份」自救按钮。
   - **所有写入共用 Web Locks 跨标签互斥锁（缺锁即 fail-closed）**：`withMobileGuardStateLock`（`navigator.locks` 排他锁 `woov-mobile-guard-state-lock-v1`，与安全上下文 WebCrypto 同可用域）包裹所有 `MobileGuardApp` 状态写入与 `commitAtomic` 提交。当浏览器不提供 `navigator.locks` 时直接抛错并拒绝执行任何写入/发码回调；所有非空 6 位码展示路径（含重扫幂等自动重显）都在该锁内执行，无锁浏览器重扫已批准 QR 也只显示存储错误横幅而不显示确认码（UI 提示需支持 Web Locks 的现代浏览器或先用「导出裁判状态」自救）；锁内同步从 `localStorage` 重读最新状态 → mutator 冲突检查/合并 → `setItem` 落盘 → 更新 React 状态并计算 6 位码，全程互斥。保存 `.woov` 影子备份只更新 `unsavedChanges/lastSavedAtUnix` 保存标记，绝不覆盖另一标签页刚写入的 `approvedVaults`/patch；并监听 `storage` 事件实时同步其他标签页变更。已有真实双 Chrome 标签并发验收脚本 `pnpm verify:guard-tabs`。 **TOCTOU 绑定一致性**：`BACKUP`/`APPROVE`/`BURN` 的 HMAC 验签、`cur` 绑定检查、冲突检查、落盘和 6 位码计算全部在同一个 Web Lock 任务内完成并共用锁内同一个 `cur.pairingSecretHex`（锁内多次检查 `scanId` 有效性），并发重配对换盐换密钥要么发生在锁前使旧 HMAC 失败，要么在锁后由重配对清理旧盐 patches，绝不混盐；独立「附加基础 `.woov`」在锁内拒绝与当前 `kdfSaltB64` 不一致的文件（换盐必须走 PAIR 流程）。
