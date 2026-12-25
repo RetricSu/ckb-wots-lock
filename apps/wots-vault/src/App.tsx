@@ -45,6 +45,7 @@ import {
 } from "./ckb";
 import { ChainInspector } from "./components/ChainInspector";
 import { CopyButton } from "./components/CopyButton";
+import { GuardLanConnectBox } from "./components/GuardLanConnectBox";
 import { HoldToSignButton } from "./components/HoldToSignButton";
 import { QrCodeBox } from "./components/QrCodeBox";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -3460,63 +3461,59 @@ export function App() {
                   </div>
                 </div>
 
-                {/* Companion phone-page guide: explains system camera limitation, HTTPS, and flow */}
-                {(() => {
-                  const trimmedUrl = companionUrlInput.trim();
-                  const isUsableUrl =
-                    /^https:\/\/.+/i.test(trimmedUrl) ||
-                    /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(trimmedUrl);
-                  return (
-                    <div className="companion-guide-box" id="woov-companion-guide">
-                      <strong>{t.guard.companionGuideTitle}</strong>
-                      <div className="ok-setting-label">
-                        <span>{t.guard.companionUrlLabel}</span>
-                        <div className="companion-url-row">
-                          <input
-                            className="ok-input ok-input-sm mono"
-                            style={{ flex: 1, minWidth: 240 }}
-                            type="text"
-                            placeholder="https://your-host/?mode=guard"
-                            value={companionUrlInput}
-                            onChange={(e) => {
-                              const v = e.target.value;
-                              setCompanionUrlInput(v);
-                              try {
-                                localStorage.setItem("woov-guard-companion-url", v);
-                              } catch {
-                                // ignore storage failure for non-critical URL pref
-                              }
-                            }}
-                            onFocus={(e) => e.currentTarget.select()}
+                {/* Built-in LAN HTTPS server entry QR: phone scans once to open Guard page */}
+                <div id="woov-companion-guide">
+                  <GuardLanConnectBox locale={locale} />
+                </div>
+
+                {/* Optional external HTTPS hosting (cross-network / remote access) */}
+                <details className="companion-guide-details">
+                  <summary>{t.guard.externalHostingToggle}</summary>
+                  <div className="companion-guide-box" style={{ marginTop: 10 }}>
+                    <div className="ok-setting-label">
+                      <span>{t.guard.companionUrlLabel}</span>
+                      <div className="companion-url-row">
+                        <input
+                          className="ok-input ok-input-sm mono"
+                          style={{ flex: 1, minWidth: 240 }}
+                          type="text"
+                          placeholder="https://your-host/?mode=guard"
+                          value={companionUrlInput}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setCompanionUrlInput(v);
+                            try {
+                              localStorage.setItem("woov-guard-companion-url", v);
+                            } catch {
+                              // ignore storage failure for non-critical URL pref
+                            }
+                          }}
+                          onFocus={(e) => e.currentTarget.select()}
+                        />
+                        {(/^https:\/\/.+/i.test(companionUrlInput.trim()) ||
+                          /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(companionUrlInput.trim())) && (
+                          <CopyButton
+                            value={companionUrlInput.trim()}
+                            label={t.guard.copyCompanionUrlBtn}
+                            copiedLabel={t.common.copied}
+                            compact
                           />
-                          {isUsableUrl && (
-                            <CopyButton
-                              value={trimmedUrl}
-                              label={t.guard.copyCompanionUrlBtn}
-                              copiedLabel={t.common.copied}
-                              compact
-                            />
-                          )}
-                        </div>
-                        {!isUsableUrl && (
-                          <span className="ok-row-sub">{t.guard.companionUrlUnconfiguredHint}</span>
                         )}
                       </div>
-                      <div className="ok-inline-info">
-                        <span>{t.guard.companionWhyNotCamera}</span>
-                      </div>
-                      <ul className="companion-guide-steps">
-                        <li>{t.guard.companionStep1}</li>
-                        <li>{t.guard.companionStep2}</li>
-                        <li>{t.guard.companionStep3}</li>
-                        <li>{t.guard.companionStep4}</li>
-                      </ul>
-                      <p className="muted" style={{ margin: 0, fontSize: 11.5, lineHeight: 1.5 }}>
-                        {t.guard.companionHttpsNote}
-                      </p>
                     </div>
-                  );
-                })()}
+                    <div className="ok-inline-info">
+                      <span>{t.guard.companionWhyNotCamera}</span>
+                    </div>
+                    <ul className="companion-guide-steps">
+                      <li>{t.guard.companionStep2}</li>
+                      <li>{t.guard.companionStep3}</li>
+                      <li>{t.guard.companionStep4}</li>
+                    </ul>
+                    <p className="muted" style={{ margin: 0, fontSize: 11.5, lineHeight: 1.5 }}>
+                      {t.guard.companionHttpsNote}
+                    </p>
+                  </div>
+                </details>
 
                 {(guardStatus.paired ||
                   guardStatus.needsHandover ||
@@ -4311,6 +4308,11 @@ export function App() {
                 />
               </div>
             </div>
+
+            <details className="lan-modal-details">
+              <summary>{t.guard.lanModalToggle}</summary>
+              <GuardLanConnectBox locale={locale} compact />
+            </details>
 
             <form
               style={{ display: "flex", flexDirection: "column", gap: 10 }}

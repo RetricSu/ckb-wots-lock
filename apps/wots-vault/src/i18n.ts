@@ -397,6 +397,18 @@ export interface Translations {
     chainSafetyCheckedOk: string;
     chainUnverifiedWarn: string;
     companionUrlUnconfiguredHint: string;
+    lanConnectTitle: string;
+    lanQrLabel: string;
+    lanEntryQrBadge: string;
+    lanStep1: string;
+    lanStep2: string;
+    lanStep3: string;
+    lanUrlLabel: string;
+    lanManualUrlHint: string;
+    lanRefreshBtn: string;
+    lanCompactHint: string;
+    lanModalToggle: string;
+    externalHostingToggle: string;
     restoredChainConfirmBtn: string;
     restoredChainConfirmHint: string;
     restoredChainConfirmedOk: string;
@@ -433,6 +445,8 @@ export interface Translations {
     pairTitle: string;
     pairInlineOk: string;
     pairNeedBase: string;
+    fetchBaseFromPcBtn: string;
+    fetchBaseFromPcFailed: string;
     pairBaseMatched: string;
     pairBaseMismatch: string;
     pairConfirmBtn: string;
@@ -855,7 +869,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       modalPairSubInline:
         "Scan this QR with WOOV Mobile Guard (includes compact encrypted base .woov snapshot), then enter the 6-digit PAIR code shown on your phone.",
       modalPairSubExternal:
-        "Lightweight PAIR QR (compact v2). Pair in 3 steps: (1) Export .woov on PC and send the file to your phone (AirDrop / Files). (2) Scan this PAIR QR in Mobile Guard on your phone and tap Attach Base .woov to pick that file. (3) Tap Confirm on phone and enter the 6-digit PAIR code here.",
+        "Lightweight PAIR QR (compact v2). Pair in 3 steps: (1) Open Mobile Guard on your phone (scan the LAN entry QR below with Camera if not open yet). (2) Scan this PAIR QR inside Mobile Guard and tap 'Fetch Base .woov from PC' over LAN (or attach an exported .woov file via AirDrop/Files). (3) Tap Confirm on phone and enter the 6-digit PAIR code here.",
       modalBackupTitle: (i) => `Mandatory Shadow Backup · Vault #${i}`,
       modalBackupSub:
         "Scan with Mobile Guard to store this vault's compact encrypted backup patch (~120B ciphertext in a low-density QR), then enter the 6-digit BACKUP code to unlock Receive.",
@@ -922,6 +936,22 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       chainUnverifiedWarn:
         "This vault's key was restored from a backup and is quarantined until an online chain-spend check confirms it has not been spent on this exact network script. Connect to CKB RPC and sync chain status (or click Refresh).",
       companionUrlUnconfiguredHint: "No phone-reachable HTTPS Guard page URL configured yet. Paste your deployed https://.../?mode=guard address into the field above to enable copying it for your phone (or open it via localhost on this machine).",
+      lanConnectTitle: "Open Guard on Phone via LAN (Built-in Server)",
+      lanQrLabel: "LAN Mobile Guard page URL QR",
+      lanEntryQrBadge: "Scan with phone Camera",
+      lanStep1:
+        "1. Open automatically: this PC already runs a local LAN HTTPS server serving the Guard web page directly. Scan this entry QR with your phone's built-in Camera app and open the link (phone must be on the same Wi-Fi/LAN). No GitHub Pages / Vercel deployment needed.",
+      lanStep2:
+        "2. First-open certificate prompt (expected): to enable camera scanning, WebCrypto and Web Locks, browsers require HTTPS — plain http://192.168.x.x disables them. The certificate is self-signed locally by your PC and never sent anywhere. Tap 'Advanced → Continue' (iPhone Safari: 'Show Details → Visit This Website').",
+      lanStep3:
+        "3. Then scan inside the Guard page: use the Guard page's own Open Camera / Scan Photo to scan the PAIR / BACKUP / APPROVE / BURN codes on this PC. During PAIR, tap 'Fetch Base .woov from PC' on the phone to pull the encrypted base file over LAN — no AirDrop needed. Keep 'Save .woov Shadow Backup' habits in case LAN IP/port changes.",
+      lanUrlLabel: "LAN Guard URL (phone and PC must be on the same Wi-Fi / LAN; edit or pick another interface if needed)",
+      lanManualUrlHint: "LAN IP not auto-detected — type your PC's LAN IP above to generate the QR (phone and PC must share a network).",
+      lanRefreshBtn: "Refresh IP",
+      lanCompactHint:
+        "Phone hasn't opened the Guard web page yet? Scan this entry code with the phone's Camera app to open it over LAN, then scan the Guard QR above inside that page.",
+      lanModalToggle: "Phone hasn't opened Guard page? Show LAN entry QR",
+      externalHostingToggle: "Advanced: Use an external HTTPS hosted URL (cross-network / remote access)",
       restoredChainConfirmBtn: "Confirm Chain Status & Unlock This Vault (This Network Only)",
       restoredChainConfirmHint:
         "Online check found no spend for this vault on the current network script, but chain queries cannot prove it was never signed in an unbroadcast transaction elsewhere. Only click to confirm after checking on-chain history and your records — unlock applies ONLY to this vault and this network script.",
@@ -960,7 +990,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       pairTitle: "Pair New Desktop PC",
       pairInlineOk: "Compact encrypted base .woov included inside QR.",
       pairNeedBase:
-        "Base .woov omitted from QR due to size. Attach the exported .woov file from your desktop (digest verified locally).",
+        "Base .woov omitted from QR due to size. Fetch it from the PC over LAN below, or attach an exported .woov file manually (both digest-verified locally).",
+      fetchBaseFromPcBtn: "Fetch from PC (LAN)",
+      fetchBaseFromPcFailed:
+        "Could not fetch base .woov from this page's server. Confirm the phone opened the page via the PC's LAN entry QR and the PC pairing dialog is still open — or attach the .woov file manually.",
       pairBaseMatched: "Attached base .woov digest verified!",
       pairBaseMismatch: "Attached .woov file does NOT match the QR keystore digest!",
       pairConfirmBtn: "Bind PC & Show PAIR Code",
@@ -1035,7 +1068,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       howToUseStep1:
         "Cannot scan with iPhone/Android Camera directly: WOOV QR codes are woov://guard/... URIs. Your system camera has no app to handle woov:// — it only displays text. Scanning here runs the single-active WOTS arbiter and computes your 6-digit code.",
       howToUseStep2:
-        "Open this Guard page via HTTPS (or localhost) — add to Home Screen as a PWA so iOS keeps storage longer. Plain http://192.168.x.x addresses disable camera and WebCrypto.",
+        "Open via the PC's LAN entry QR (local HTTPS served by your PC) so camera, WebCrypto and Web Locks are all enabled; or use your own HTTPS host. Plain http://192.168.x.x URLs disable those browser APIs. Add to Home Screen for convenience.",
       howToUseStep3:
         "Tap 'Open Camera' below (or 'Scan Photo' / paste URI if QR couldn't be scanned on PC) to scan the desktop's QR, review the vault/amount/revision, then tap Confirm.",
       howToUseStep4:
@@ -1401,7 +1434,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       modalPairSubInline:
         "用手机裁判端扫描下方二维码（已内嵌精简加密 .woov 底座），再输入手机显示的 6 位 PAIR 确认码。",
       modalPairSubExternal:
-        "轻量配对二维码（v2 紧凑格式）。三步完成配对：(1) 电脑端导出 .woov 文件并传到手机（AirDrop / 文件 App）；(2) 手机在 WOOV Mobile Guard 网页内扫此配对码，点击「附加基础 .woov」选择刚传过去的文件；(3) 点击手机确认按钮后，把显示的 6 位 PAIR 码输入电脑。",
+        "轻量配对二维码（v2 紧凑格式）。三步完成配对：(1) 手机打开 Guard 网页（未打开可展开下方局域网入口码用相机扫开）；(2) 在 Guard 网页内扫此配对码，点「从电脑获取基础 .woov」局域网自动拉取（或附加 AirDrop/文件传来的 .woov）；(3) 点击手机确认按钮后，把显示的 6 位 PAIR 码输入电脑。",
       modalBackupTitle: (i) => `强制影子备份 · 保险库 #${i}`,
       modalBackupSub:
         "用手机 Mobile Guard 网页扫描此二维码保存紧凑加密的增量备份（约 120B 密文、低密度大格子二维码），输入手机显示的 6 位 BACKUP 确认码后解锁收款。",
@@ -1466,6 +1499,22 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       chainUnverifiedWarn:
         "该保险库私钥刚从备份恢复，尚未在当前网络脚本上完成链上已花费核对（隔离保护中，禁止签名以防 WOTS 双签）。请联网并点击「刷新」完成链上同步。",
       companionUrlUnconfiguredHint: "尚未配置手机可访问的 HTTPS Guard 页面地址。请在上方输入框粘贴您已部署的 https://.../?mode=guard 地址后即可复制给手机（本机测试也可用 localhost）。",
+      lanConnectTitle: "局域网直连：手机扫码即开 Guard 网页（内置服务）",
+      lanQrLabel: "局域网 Mobile Guard 网页入口二维码",
+      lanEntryQrBadge: "手机自带相机扫此码",
+      lanStep1:
+        "1. 无需自己部署：电脑启动时已内置局域网 HTTPS 服务，直接把 Guard 网页提供给手机。用手机自带「相机」扫此入口码并点击打开链接即可（手机需与电脑连同一 Wi-Fi / 局域网），无需再传文件或部署到 GitHub Pages / Vercel。",
+      lanStep2:
+        "2. 首次打开提示证书风险属正常：浏览器规定非 HTTPS 会禁用摄像头、WebCrypto 和 Web Locks（普通 http://192.168.x.x 全被禁），所以本机服务使用电脑本地自签名的 HTTPS 证书，数据不出局域网。点「高级 → 继续前往」（iPhone Safari：「显示详细信息 → 访问此网站」）即可打开。",
+      lanStep3:
+        "3. 进网页后再扫业务码：在手机 Guard 网页里点「打开摄像头扫码」（或拍照识别）扫电脑上的配对/备份/签发/烧毁码。首次配对时点手机上的「从电脑获取基础 .woov」即可局域网直接拉取加密基座文件，无需 AirDrop 传文件。若以后局域网 IP 或端口变化导致网页存储不共享，可重新配对或用已导出的 .woov 影子备份恢复。",
+      lanUrlLabel: "局域网 Guard 地址（手机与电脑须在同一 Wi-Fi / 局域网；多网卡或特殊网络可手动改地址或点下方候选 IP）",
+      lanManualUrlHint: "未自动探测到局域网 IP —— 可在下方输入框手动填写电脑的局域网 IP 生成入口二维码（手机与电脑须在同一网络）。",
+      lanRefreshBtn: "刷新 IP",
+      lanCompactHint:
+        "手机还没打开 Guard 网页？先用手机自带「相机」扫这个入口码通过局域网打开网页，再在该网页内扫上方的配对/业务二维码。",
+      lanModalToggle: "手机还没打开 Guard 网页？点这里显示局域网入口码",
+      externalHostingToggle: "高级选项：使用外部 HTTPS 托管地址（跨网络 / 异地访问）",
       restoredChainConfirmBtn: "确认链上状态并解锁本保险库（仅限当前网络）",
       restoredChainConfirmHint:
         "在线核对在当前网络脚本上未发现该库被花费，但链上查询无法证明它未在其他电脑签署过未广播交易。请先核对链上历史与你的记录再点击确认——解锁仅对这一个保险库和当前网络脚本生效并落盘持久化。",
@@ -1504,7 +1553,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       pairTitle: "配对新主力电脑",
       pairInlineOk: "二维码已内嵌精简加密基础 .woov 快照。",
       pairNeedBase:
-        "密钥库较大，二维码未内嵌基础密文。请先附加桌面端导出的 .woov 文件（手机本地校验摘要）。",
+        "二维码未内嵌基础密文。可点击下方「从电脑获取」（局域网自动拉取并校验摘要），或手动选择已导出的 .woov 文件附加。",
+      fetchBaseFromPcBtn: "从电脑获取基础 .woov",
+      fetchBaseFromPcFailed:
+        "未能从当前网页所在服务器获取基础 .woov。请确认手机是通过电脑上的局域网入口二维码打开本页，且电脑端配对窗口仍在进行（也可手动选择 .woov 文件附加）。",
       pairBaseMatched: "已附加的基础 .woov 摘要校验通过！",
       pairBaseMismatch: "附加的 .woov 文件摘要与二维码不匹配！",
       pairConfirmBtn: "绑定主机并显示 PAIR 码",
@@ -1576,7 +1628,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       howToUseStep1:
         "不能直接用 iPhone/安卓自带相机 App 扫：WOOV 二维码是 woov://guard/... 自定义链接，系统相机没有对应 App 处理它，只会显示一串文本。在本网页内扫码才会执行单活裁判、影子备份逻辑并算出 6 位确认码。",
       howToUseStep2:
-        "请通过 HTTPS（或 localhost）打开本网页，并「添加到主屏幕」作为 PWA 使用（减少 iOS 存储回收）。普通 http://192.168.x.x 局域网链接会被浏览器禁用摄像头和加密接口。",
+        "请用手机自带相机扫电脑上的「局域网入口二维码」打开本页（电脑本机直传的 HTTPS，摄像头、WebCrypto、Web Locks 均可用），也可使用您自己的 HTTPS 托管地址；避免用普通 http://192.168.x.x 打开（浏览器会禁用上述接口）。可「添加到主屏幕」方便下次打开。",
       howToUseStep3:
         "点击下方「打开摄像头扫码」（或拍照识别 / 手动粘贴 URI）扫描电脑屏幕上的二维码，核对金额、地址或版本号后点击确认按钮。",
       howToUseStep4:

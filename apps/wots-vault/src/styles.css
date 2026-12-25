@@ -2255,3 +2255,81 @@ body {
   gap: 8px;
   flex-wrap: wrap;
 }
+
+.companion-guide-details summary,
+.lan-modal-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  padding: 6px 0;
+  user-select: none;
+}
+
+.companion-guide-details summary:hover,
+.lan-modal-details summary:hover {
+  color: var(--ink);
+}
+
+.lan-connect-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.lan-connect-compact {
+  padding: 10px;
+  margin-top: 6px;
+  gap: 8px;
+}
+
+.lan-connect-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.lan-connect-single {
+  display: flex;
+  justify-content: center;
+}
+
+.lan-qr-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.lan-qr-placeholder {
+  width: 188px;
+  min-height: 140px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+}
+
+.lan-candidate-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .lan-connect-grid {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+}

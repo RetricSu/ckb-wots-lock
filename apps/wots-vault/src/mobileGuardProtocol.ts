@@ -173,6 +173,14 @@ export interface GuardQrSession {
   inlineEnvelopeIncluded: boolean;
 }
 
+export interface GuardLanInfo {
+  running: boolean;
+  port: number;
+  primaryUrl: string;
+  candidateUrls: string[];
+  error: string | null;
+}
+
 export interface ApprovedVaultEntry {
   sighashDigestHex: string;
   approvedAtUnix: number;
