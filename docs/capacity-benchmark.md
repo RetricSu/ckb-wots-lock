@@ -1,6 +1,7 @@
 # WOOV 区块容量 / Cycles 与手机扫码备份容量实测报告
 
 > 测试对象：当前仓库 `v0.2.3`（`2864187`）应用与合约，未改动任何生产代码与合约代码。  
+> **历史快照说明（2026-12-25 补充）**：本文对应 commit `2864187`（PR #2）。此后合入的 PR #3（`c940a4d`）与 PR #4（`69c1ce3`）已修复本文第三节中列出的 **BURN QR 超容与渲染白屏、`localStorage` 配额异常未捕获导致静默拒绝、缺少内置局域网页面服务** 等问题（v2 BURN URI 已压缩至约 244 B；`qrUtils.ts` 捕获异常并由 `QrCodeBox` 降级渲染 Copy URI 卡片；手机写入改为配额失败 fail-closed 不发码；桌面端已内置自签 HTTPS 服务与入口 QR）。**仍然存在**的是：手机端仍为网页 `localStorage`（非原生沙盒，有 5 MiB 硬顶与 iOS ITP 风险）、自签证书提示与 origin 绑定、以及 v1 Partial 默认 2,000 shannons 低费率被拒。最新问题清单与当前代码状态请以 [`product-security-review.md`](product-security-review.md) 为准。  
 > 测试环境：macOS arm64；合约 RISC-V 目标 `riscv64imac-unknown-none-elf`；链上验证使用真实 CKB-VM（`ckb-testtool 1.1.1`）与真实全节点 **`ckb v0.210.0`**（官方 `aarch64-apple-darwin-portable` 发布二进制，`IntegrationTest` / `Miner` RPC 实跑 `send_transaction`、`generate_block`、`get_block_template`、`generate_block_with_template`、`test_tx_pool_accept`）。
 
 ---
