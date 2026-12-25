@@ -1,6 +1,6 @@
 [package]
 name = "wots-vault"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 default-run = "wots-vault"
 description = "WOOV — Post-quantum WOTS One-Off Vault desktop wallet for Nervos CKB"
