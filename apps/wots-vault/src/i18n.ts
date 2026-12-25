@@ -361,6 +361,10 @@ export interface Translations {
     sendApproveSub: string;
     sendApproveInputPlaceholder: string;
     sendApproveRequiredHint: string;
+    sendApproveReadyHint: string;
+    sendApproveConfirmBtn: string;
+    sendApproveInvalidCodeErr: string;
+    sendApproveRetryQrBtn: string;
     lostPhoneTitle: string;
     lostPhoneWarn: string;
     lostPhoneVerifyChainBtn: string;
@@ -888,7 +892,13 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       sendApproveSub:
         "Scan with your paired phone to verify this single-spend digest and obtain the 6-digit APPROVE code.",
       sendApproveInputPlaceholder: "Enter 6-digit APPROVE code",
-      sendApproveRequiredHint: "Enter the 6-digit APPROVE code from your paired phone to unlock signing.",
+      sendApproveRequiredHint: "Enter the 6-digit APPROVE code from your phone, then click Confirm & Sign below (or press Enter).",
+      sendApproveReadyHint:
+        "6-digit code entered. Click Confirm & Sign or press Enter to sign — a wrong code will not burn your key.",
+      sendApproveConfirmBtn: "Confirm & Sign",
+      sendApproveInvalidCodeErr:
+        "Invalid 6-digit APPROVE code. Check the code shown on your phone and try again — your vault key was NOT used.",
+      sendApproveRetryQrBtn: "Regenerate Approval QR",
       lostPhoneTitle: "Disaster Recovery — Lost or Broken Phone",
       lostPhoneWarn:
         "Only perform this ritual on your LATEST primary PC. Resetting on an outdated PC could cause you to forget newer vaults or reuse stale state.",
@@ -1452,7 +1462,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       sendApproveTitle: "Mobile Guard 签发审批（强制）",
       sendApproveSub: "请用已配对手机扫描下方审批二维码核对摘要，并输入 6 位 APPROVE 确认码。",
       sendApproveInputPlaceholder: "输入手机 6 位 APPROVE 码",
-      sendApproveRequiredHint: "输入手机端 6 位 APPROVE 确认码后方可解锁长按签发。",
+      sendApproveRequiredHint: "输入手机端 6 位 APPROVE 确认码后，点击下方「确认并签发」按钮或直接按回车。",
+      sendApproveReadyHint: "已输入 6 位确认码：点击「确认并签发」或按回车完成签名（若确认码错误不会消耗私钥）。",
+      sendApproveConfirmBtn: "确认并签发",
+      sendApproveInvalidCodeErr:
+        "6 位 APPROVE 确认码不正确，请核对手机端显示的验证码后重试（保险库私钥未被消耗，可继续签名）。",
+      sendApproveRetryQrBtn: "重新生成审批二维码",
       lostPhoneTitle: "灾难恢复 — 手机丢失或损毁",
       lostPhoneWarn:
         "仅可在您最后使用的主力电脑上执行此操作！在停留在旧状态的电脑上重置可能导致遗忘后续新建保险库。",
