@@ -128,6 +128,9 @@ pnpm tauri dev
 [`deployment/scripts.json`](deployment/scripts.json) is embedded directly into the desktop binary at compile time as a fallback (while `WOTS_DEPLOYMENT_PATH` or a local repo checkout takes precedence), so standalone `.dmg`, `.deb`, and `.AppImage` packages work out of the box against Pudge Testnet.
 
 ```bash
+# Build & install WOOV.app directly into /Applications (macOS) and launch it
+make install-mac
+
 # Build Apple Silicon macOS bundles locally (.app & .dmg)
 CI=true pnpm --dir apps/wots-vault tauri build \
   --target aarch64-apple-darwin \
