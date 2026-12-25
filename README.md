@@ -162,3 +162,5 @@ git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0
 - Technical Specification: [`docs/spec.md`](docs/spec.md)
 - Four-Layer Testing & Verification Plan: [`docs/testing.md`](docs/testing.md)
 - Mobile Guard Architecture & Protocol: [`docs/mobile-guard.md`](docs/mobile-guard.md)
+- Block Capacity, Cycles & Mobile Guard Backup Benchmark (实测报告): [`docs/capacity-benchmark.md`](docs/capacity-benchmark.md)
+- Plain-Language Block Capacity Summary (人话版链上容量报告): [`docs/block-benchmark-plain.md`](docs/block-benchmark-plain.md)
