@@ -1,8 +1,10 @@
-use crate::guard::{compute_patch_content_hash_hex, variant_wire_str};
+use crate::guard::{
+    compute_patch_content_hash_hex, sighash_mode_wire_str, variant_wire_str,
+};
 use crate::vault::{
-    BurnReceiptUpdate, BurnRecord, DualChainInspection, SighashModeArg, SignRequest,
-    SignVaultResult, VaultInfo, VaultVariant, WalletSnapshot, decode_hex_32, default_true,
-    encode_0x, inspect_message_with_mode, inspect_wots_c_message,
+    BurnReceiptUpdate, BurnRecord, ChainSafetyReport, DualChainInspection, SighashModeArg, SignRequest,
+    SignVaultResult, VaultChainObservation, VaultInfo, VaultVariant, WalletSnapshot, decode_hex_32,
+    default_true, encode_0x, inspect_message_with_mode, inspect_wots_c_message,
 };
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -180,6 +182,52 @@ fn burn_tombstone_aad_bytes(
     .into_bytes()
 }
 
+/// v2 compact tombstone: 5-byte plaintext `[0x02, signed_at_unix u32le]` + 16B GCM tag = 21B ciphertext.
+/// All public receipt fields (variant, index, lock_args, created_at, tx_hash, mode, broadcast_completed)
+/// are bound cryptographically via AAD so tampering any outer field fails AEAD verification.
+pub const COMPACT_TOMBSTONE_CT_LEN: usize = 21;
+const COMPACT_TOMBSTONE_PT_TAG: u8 = 0x02;
+
+#[allow(clippy::too_many_arguments)]
+fn burn_tombstone_aad_v2_bytes(
+    kdf_salt_b64: &str,
+    variant: VaultVariant,
+    index: u32,
+    created_at_unix: u64,
+    lock_args_hex: &str,
+    tx_hash_hex: &str,
+    mode: SighashModeArg,
+    broadcast_completed: bool,
+) -> Vec<u8> {
+    format!(
+        "woov-burn-v2|{}|{}|{}|{}|{}|{}|{}|{}",
+        kdf_salt_b64.trim(),
+        variant_wire_str(variant),
+        index,
+        created_at_unix,
+        lock_args_hex.trim().to_lowercase(),
+        tx_hash_hex.trim().to_lowercase(),
+        sighash_mode_wire_str(mode),
+        broadcast_completed
+    )
+    .into_bytes()
+}
+
+fn deterministic_public_placeholder(domain: &[u8], lock_args_hex: &str, byte_len: usize) -> String {
+    let mut out = Vec::with_capacity(byte_len);
+    let mut counter = 0u8;
+    while out.len() < byte_len {
+        let mut h = Sha256::new();
+        h.update(domain);
+        h.update([counter]);
+        h.update(lock_args_hex.trim().to_lowercase().as_bytes());
+        out.extend_from_slice(&h.finalize());
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(byte_len);
+    encode_0x(&out)
+}
+
 pub fn seal_burn_tombstone(
     entry: &VaultEntry,
     record: &BurnRecord,
@@ -191,32 +239,31 @@ pub fn seal_burn_tombstone(
             "cannot seal burn tombstone before transaction broadcast completes".into(),
         );
     }
-    let compact = compact_burn_record_for_sync(record);
-    let payload = BurnTombstonePayload {
-        variant: entry.variant,
-        index: entry.index,
-        lock_args_hex: entry.lock_args_hex.trim().to_lowercase(),
-        pk_root_hex: entry.pk_root_hex.clone(),
-        pub_seed_hex: entry.pub_seed_hex.clone(),
-        randomizer_hex: entry.randomizer_hex.clone(),
-        created_at_unix: entry.created_at_unix,
-        burn_record: compact,
-    };
-    let json_bytes = serde_json::to_vec(&payload)
-        .map_err(|e| format!("failed serializing burn tombstone: {e}"))?;
+    let signed_at_u32 = u32::try_from(record.signed_at_unix)
+        .map_err(|_| "burn signed_at_unix exceeds compact u32 range".to_string())?;
+    let mut pt = [0u8; 5];
+    pt[0] = COMPACT_TOMBSTONE_PT_TAG;
+    pt[1..5].copy_from_slice(&signed_at_u32.to_le_bytes());
+
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce_b64 = B64.encode(nonce_bytes);
-    let aad = burn_tombstone_aad_bytes(kdf_salt_b64, entry.variant, entry.index, &entry.lock_args_hex);
+    let aad = burn_tombstone_aad_v2_bytes(
+        kdf_salt_b64,
+        entry.variant,
+        entry.index,
+        entry.created_at_unix,
+        &entry.lock_args_hex,
+        &record.tx_hash,
+        record.sighash_mode,
+        true,
+    );
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| format!("burn tombstone cipher init failed: {e}"))?;
     let ct = cipher
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &json_bytes,
-                aad: &aad,
-            },
+            Payload { msg: &pt, aad: &aad },
         )
         .map_err(|_| "failed encrypting burn tombstone".to_string())?;
     Ok((nonce_b64, B64.encode(ct)))
@@ -244,14 +291,118 @@ pub fn open_burn_tombstone(
     let ct = B64
         .decode(receipt.tombstone_cipher_b64.trim())
         .map_err(|e| format!("invalid burn tombstone ciphertext: {e}"))?;
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| format!("burn tombstone cipher init failed: {e}"))?;
+
+    if ct.len() == COMPACT_TOMBSTONE_CT_LEN {
+        let aad = burn_tombstone_aad_v2_bytes(
+            kdf_salt_b64,
+            receipt.variant,
+            receipt.index,
+            receipt.created_at_unix,
+            &receipt.lock_args_hex,
+            &receipt.burn_record.tx_hash,
+            receipt.burn_record.sighash_mode,
+            receipt.burn_record.broadcast_completed,
+        );
+        let pt = cipher
+            .decrypt(Nonce::from_slice(&nonce_raw), Payload { msg: &ct, aad: &aad })
+            .map_err(|_| {
+                format!(
+                    "tampered or unauthenticated burn receipt for vault #{} (AEAD tag failed)",
+                    receipt.index
+                )
+            })?;
+        if pt.len() != 5 || pt[0] != COMPACT_TOMBSTONE_PT_TAG {
+            return Err(format!(
+                "corrupt compact burn tombstone payload for vault #{}",
+                receipt.index
+            ));
+        }
+        if !receipt.burn_record.broadcast_completed {
+            return Err(format!(
+                "burn tombstone for vault #{} is not marked broadcast_completed",
+                receipt.index
+            ));
+        }
+        let signed_at_unix = u64::from(u32::from_le_bytes([pt[1], pt[2], pt[3], pt[4]]));
+        let la_lower = receipt.lock_args_hex.trim().to_lowercase();
+        let tx_hash_norm = receipt.burn_record.tx_hash.trim().to_lowercase();
+        let witness_base = match receipt.variant {
+            VaultVariant::WotsC => 292,
+            VaultVariant::WotsPlus => 2176,
+        } + usize::from(receipt.burn_record.sighash_mode.is_partial());
+        let pk_root_hex = if !receipt.pk_root_hex.trim().is_empty() {
+            receipt.pk_root_hex.trim().to_string()
+        } else {
+            deterministic_public_placeholder(
+                b"woov-burn-v2-pkroot",
+                &la_lower,
+                match receipt.variant {
+                    VaultVariant::WotsC => 16,
+                    VaultVariant::WotsPlus => 32,
+                },
+            )
+        };
+        let pub_seed_hex = if !receipt.pub_seed_hex.trim().is_empty() {
+            receipt.pub_seed_hex.trim().to_string()
+        } else {
+            deterministic_public_placeholder(
+                b"woov-burn-v2-pubseed",
+                &la_lower,
+                match receipt.variant {
+                    VaultVariant::WotsC => 16,
+                    VaultVariant::WotsPlus => 32,
+                },
+            )
+        };
+        let randomizer_hex = if receipt.variant == VaultVariant::WotsC {
+            Some(match receipt.randomizer_hex.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => deterministic_public_placeholder(b"woov-burn-v2-r", &la_lower, 32),
+            })
+        } else {
+            None
+        };
+
+        return Ok(BurnTombstonePayload {
+            variant: receipt.variant,
+            index: receipt.index,
+            lock_args_hex: la_lower,
+            pk_root_hex,
+            pub_seed_hex,
+            randomizer_hex,
+            created_at_unix: receipt.created_at_unix,
+            burn_record: BurnRecord {
+                index: receipt.index,
+                message_digest_hex: tx_hash_norm.clone(),
+                tx_hash: tx_hash_norm,
+                destination: receipt.burn_record.destination.clone(),
+                cycles: receipt.burn_record.cycles,
+                witness_bytes: witness_base,
+                signed_at_unix,
+                variant: receipt.variant,
+                sighash_mode: receipt.burn_record.sighash_mode,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: receipt.burn_record.last_fee_shannons,
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed: true,
+            },
+        });
+    }
+
+    // Legacy v1 JSON tombstone compatibility (read-only for previously exported backups).
     let aad = burn_tombstone_aad_bytes(
         kdf_salt_b64,
         receipt.variant,
         receipt.index,
         &receipt.lock_args_hex,
     );
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| format!("burn tombstone cipher init failed: {e}"))?;
     let pt_bytes = cipher
         .decrypt(
             Nonce::from_slice(&nonce_raw),
@@ -301,36 +452,87 @@ fn patch_aad_bytes(
     .into_bytes()
 }
 
+fn patch_aad_v2_bytes(
+    kdf_salt_b64: &str,
+    variant: VaultVariant,
+    index: u32,
+    created_at_unix: u64,
+    lock_args_hex: &str,
+) -> Vec<u8> {
+    format!(
+        "woov-patch-v2|{}|{}|{}|{}|{}",
+        kdf_salt_b64.trim(),
+        variant_wire_str(variant),
+        index,
+        created_at_unix,
+        lock_args_hex.trim().to_lowercase()
+    )
+    .into_bytes()
+}
+
+/// Compact v2 binary patch plaintext: `[0x02]` + `sk_seed` (16B v2 / 32B v1) + `pub_seed` (16B v2 / 32B v1)
+/// + `r` (32B v2 only) = **65 bytes** plaintext -> **81 bytes** AES-256-GCM ciphertext for both variants.
+pub const COMPACT_PATCH_PLAIN_LEN: usize = 65;
+pub const COMPACT_PATCH_CT_LEN: usize = COMPACT_PATCH_PLAIN_LEN + 16;
+const COMPACT_PATCH_PT_TAG: u8 = 0x02;
+
 pub fn seal_vault_patch(
     entry: &VaultEntry,
     key: &[u8; 32],
     kdf_salt_b64: &str,
 ) -> Result<EncryptedVaultPatch, String> {
-    let mut clean_entry = entry.clone();
-    clean_entry.pending_backup_patch = None;
-    let mut json_bytes = serde_json::to_vec(&clean_entry)
-        .map_err(|e| format!("failed serializing vault patch: {e}"))?;
-    clean_entry.wipe_secret();
+    let sk_hex = entry
+        .sk_seed_hex
+        .as_deref()
+        .ok_or_else(|| format!("cannot seal patch for vault #{} without secret key", entry.index))?;
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(COMPACT_PATCH_PLAIN_LEN));
+    plaintext.push(COMPACT_PATCH_PT_TAG);
+    match entry.variant {
+        VaultVariant::WotsC => {
+            let sk = decode_hex_16_zeroizing(sk_hex)?;
+            let pk_seed = decode_hex_16(&entry.pub_seed_hex)?;
+            let r_hex = entry
+                .randomizer_hex
+                .as_deref()
+                .ok_or_else(|| "missing WOTS+C randomizer for patch".to_string())?;
+            let r = decode_hex_32_zeroizing(r_hex)?;
+            plaintext.extend_from_slice(&sk[..]);
+            plaintext.extend_from_slice(&pk_seed);
+            plaintext.extend_from_slice(&r[..]);
+        }
+        VaultVariant::WotsPlus => {
+            let sk = decode_hex_32_zeroizing(sk_hex)?;
+            let pub_seed = decode_hex_32(&entry.pub_seed_hex)?;
+            plaintext.extend_from_slice(&sk[..]);
+            plaintext.extend_from_slice(&pub_seed);
+        }
+    }
+    debug_assert_eq!(plaintext.len(), COMPACT_PATCH_PLAIN_LEN);
 
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce_b64 = B64.encode(nonce_bytes);
     let lock_args_lower = entry.lock_args_hex.trim().to_lowercase();
-    let aad = patch_aad_bytes(kdf_salt_b64, entry.variant, entry.index, &lock_args_lower);
+    let aad = patch_aad_v2_bytes(
+        kdf_salt_b64,
+        entry.variant,
+        entry.index,
+        entry.created_at_unix,
+        &lock_args_lower,
+    );
 
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| format!("patch cipher init failed: {e}"))?;
-    let ct_res = cipher
+    let ct = cipher
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
             Payload {
-                msg: &json_bytes,
+                msg: &plaintext,
                 aad: &aad,
             },
         )
-        .map_err(|_| "failed encrypting vault patch".to_string());
-    json_bytes.zeroize();
-    let patch_cipher_b64 = B64.encode(ct_res?);
+        .map_err(|_| "failed encrypting vault patch".to_string())?;
+    let patch_cipher_b64 = B64.encode(ct);
     let content_hash_hex = compute_patch_content_hash_hex(
         entry.variant,
         entry.index,
@@ -347,6 +549,69 @@ pub fn seal_vault_patch(
         nonce_b64,
         patch_cipher_b64,
         content_hash_hex,
+    })
+}
+
+fn open_binary_vault_patch(
+    pt: &[u8],
+    patch: &EncryptedVaultPatch,
+) -> Result<VaultEntry, String> {
+    if pt.len() != COMPACT_PATCH_PLAIN_LEN || pt[0] != COMPACT_PATCH_PT_TAG {
+        return Err(format!("malformed compact binary patch #{} length/tag", patch.index));
+    }
+    let (pk_root_hex, pub_seed_hex, randomizer_hex, sk_seed_hex, computed_lock_args) = match patch.variant {
+        VaultVariant::WotsC => {
+            let mut sk = Zeroizing::new([0u8; 16]);
+            sk.copy_from_slice(&pt[1..17]);
+            let mut pk_seed = [0u8; 16];
+            pk_seed.copy_from_slice(&pt[17..33]);
+            let r = &pt[33..65];
+            let (pk_root, lock_args) = wots_c::keygen(&sk, &pk_seed);
+            (
+                encode_0x(&pk_root),
+                encode_0x(&pk_seed),
+                Some(encode_0x(r)),
+                encode_0x(&sk[..]),
+                encode_0x(&lock_args),
+            )
+        }
+        VaultVariant::WotsPlus => {
+            let mut sk = Zeroizing::new([0u8; 32]);
+            sk.copy_from_slice(&pt[1..33]);
+            let mut pub_seed = [0u8; 32];
+            pub_seed.copy_from_slice(&pt[33..65]);
+            let (pk_root, lock_args) = keygen(&sk, &pub_seed);
+            (
+                encode_0x(&pk_root),
+                encode_0x(&pub_seed),
+                None,
+                encode_0x(&sk[..]),
+                encode_0x(&lock_args),
+            )
+        }
+    };
+    if !computed_lock_args.eq_ignore_ascii_case(&patch.lock_args_hex) {
+        return Err(format!(
+            "compact binary patch #{} lock_args does not match derived keypair",
+            patch.index
+        ));
+    }
+    Ok(VaultEntry {
+        index: patch.index,
+        variant: patch.variant,
+        lock_args_hex: patch.lock_args_hex.trim().to_lowercase(),
+        pk_root_hex,
+        pub_seed_hex,
+        randomizer_hex,
+        sk_seed_hex: Some(sk_seed_hex),
+        burn_record: None,
+        created_at_unix: patch.created_at_unix,
+        backup_confirmed: true,
+        pending_backup_patch: None,
+        chain_unverified: false,
+        restored_from_backup: false,
+        chain_verified_script_ids: Vec::new(),
+        chain_confirmed_script_ids: Vec::new(),
     })
 }
 
@@ -378,10 +643,31 @@ fn open_vault_patch(
     let ct = B64
         .decode(patch.patch_cipher_b64.trim())
         .map_err(|e| format!("invalid patch ciphertext: {e}"))?;
-    let aad = patch_aad_bytes(kdf_salt_b64, patch.variant, patch.index, &patch.lock_args_hex);
-
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| format!("patch cipher init failed: {e}"))?;
+
+    // 1) Try compact v2 binary patch (AAD `woov-patch-v2`, 65B binary plaintext).
+    if ct.len() == COMPACT_PATCH_CT_LEN {
+        let aad_v2 = patch_aad_v2_bytes(
+            kdf_salt_b64,
+            patch.variant,
+            patch.index,
+            patch.created_at_unix,
+            &patch.lock_args_hex,
+        );
+        if let Ok(pt) = cipher.decrypt(
+            Nonce::from_slice(&nonce_raw),
+            Payload { msg: &ct, aad: &aad_v2 },
+        ) {
+            let mut pt_z = Zeroizing::new(pt);
+            let res = open_binary_vault_patch(&pt_z, patch);
+            pt_z.zeroize();
+            return res;
+        }
+    }
+
+    // 2) Legacy v1 JSON VaultEntry patch compatibility.
+    let aad = patch_aad_bytes(kdf_salt_b64, patch.variant, patch.index, &patch.lock_args_hex);
     let mut pt_bytes = cipher
         .decrypt(
             Nonce::from_slice(&nonce_raw),
@@ -406,6 +692,8 @@ fn open_vault_patch(
     }
     entry.backup_confirmed = true;
     entry.pending_backup_patch = None;
+    entry.chain_unverified = false;
+    entry.chain_verified_script_ids.clear();
     Ok(entry)
 }
 
@@ -550,6 +838,7 @@ impl EncryptedEnvelope {
                 entry.wipe_secret();
                 entry.backup_confirmed = true;
                 entry.pending_backup_patch = None;
+                entry.chain_unverified = false;
                 let mut rec = tombstone.burn_record;
                 rec.burn_synced_to_guard = true;
                 rec.broadcast_completed = true;
@@ -578,6 +867,10 @@ impl EncryptedEnvelope {
                     created_at_unix: tombstone.created_at_unix,
                     backup_confirmed: true,
                     pending_backup_patch: None,
+                    chain_unverified: false,
+                    restored_from_backup: false,
+                    chain_verified_script_ids: Vec::new(),
+                    chain_confirmed_script_ids: Vec::new(),
                 });
                 list.sort_by_key(|e| e.index);
             }
@@ -607,6 +900,20 @@ pub struct VaultEntry {
     pub backup_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_backup_patch: Option<EncryptedVaultPatch>,
+    /// Fail-closed quarantine flag for secrets restored from a backup/import: signing is
+    /// blocked until an online chain-spend check clears or wipes this key.
+    #[serde(default)]
+    pub chain_unverified: bool,
+    /// True only for vaults whose secrets were restored from an imported `.woov` backup.
+    /// Distinguishes native local vaults (never quarantined / script-scoped) from restored ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored_from_backup: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_verified_script_ids: Vec<String>,
+    /// Scripts on which the user has EXPLICITLY confirmed restored chain status. Signing on a
+    /// restored vault requires current script to be in BOTH verified and confirmed lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_confirmed_script_ids: Vec<String>,
 }
 
 impl VaultEntry {
@@ -627,6 +934,10 @@ impl VaultEntry {
             has_secret_key: self.sk_seed_hex.is_some(),
             backup_confirmed: self.backup_confirmed,
             burn_record: self.burn_record.clone(),
+            chain_unverified: self.chain_unverified,
+            restored_from_backup: self.restored_from_backup,
+            chain_verified_script_ids: self.chain_verified_script_ids.clone(),
+            chain_confirmed_script_ids: self.chain_confirmed_script_ids.clone(),
         }
     }
 }
@@ -729,6 +1040,10 @@ fn create_vault_entry(
                 created_at_unix: now_unix,
                 backup_confirmed,
                 pending_backup_patch: None,
+                chain_unverified: false,
+                restored_from_backup: false,
+                chain_verified_script_ids: Vec::new(),
+                chain_confirmed_script_ids: Vec::new(),
             }
         }
         VaultVariant::WotsPlus => {
@@ -750,6 +1065,10 @@ fn create_vault_entry(
                 created_at_unix: now_unix,
                 backup_confirmed,
                 pending_backup_patch: None,
+                chain_unverified: false,
+                restored_from_backup: false,
+                chain_verified_script_ids: Vec::new(),
+                chain_confirmed_script_ids: Vec::new(),
             }
         }
     }
@@ -916,11 +1235,20 @@ impl UnlockedKeystore {
         meta: Option<EnvelopeMetadata>,
     ) -> Result<EncryptedEnvelope, String> {
         if !path.exists() {
-            self.save_durable_with_meta(path, meta)?;
+            self.save_durable_with_meta(path, meta.clone())?;
         }
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading keystore envelope: {e}"))?;
-        serde_json::from_str(&raw).map_err(|e| format!("invalid keystore envelope: {e}"))
+        let mut env: EncryptedEnvelope = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid keystore envelope: {e}"))?;
+        // Backfill / refresh non-secret outer metadata header without re-encrypting ciphertext.
+        if meta.is_some() && env.meta != meta {
+            env.meta = meta;
+            let json = serde_json::to_vec_pretty(&env)
+                .map_err(|e| format!("failed serializing envelope meta: {e}"))?;
+            write_atomic_secure(path, &json)?;
+        }
+        Ok(env)
     }
 
     pub fn kdf_salt_b64(&self) -> &str {
@@ -1016,6 +1344,8 @@ impl UnlockedKeystore {
             entry.pending_backup_patch.clone()
         };
         if let Some(patch) = existing {
+            // Preserve pending patch identity (nonce/cipher/content hash): phone may already
+            // have stored this exact patch before app upgrade — resealing would conflict.
             return Ok(patch);
         }
         let patch = {
@@ -1061,6 +1391,11 @@ impl UnlockedKeystore {
             .as_mut()
             .ok_or_else(|| format!("vault #{index} ({variant:?}) has no burn record"))?;
         record.burn_synced_to_guard = true;
+        // Once broadcast has completed and the phone has archived the burn receipt, the frozen
+        // unsigned tx JSON is no longer needed for rebroadcast — drop it to curb .woov growth.
+        if record.broadcast_completed {
+            record.prepared_tx_json = None;
+        }
         let updated = record.clone();
         self.save_durable_with_meta(path, meta)?;
         Ok(updated)
@@ -1217,6 +1552,13 @@ impl UnlockedKeystore {
                 return Err(format!(
                     "Vault #{} ({:?}) is permanently burned — its secret key has been cryptographically erased!",
                     req.index, req.variant
+                ));
+            }
+
+            if entry.chain_unverified {
+                return Err(format!(
+                    "Vault #{} secret key is quarantined pending online chain-spend verification after restore — connect to a CKB RPC node and complete chain sync before signing (prevents WOTS double-sign from a resurrected key).",
+                    req.index
                 ));
             }
 
@@ -1416,14 +1758,277 @@ impl UnlockedKeystore {
             .map_err(|e| format!("invalid .woov backup JSON: {e}"))?;
         let imported_meta = env.meta.clone();
         let (plaintext, enc_key) = env.open(passphrase)?;
-        let store = Self {
+        let mut store = Self {
             plaintext,
             enc_key,
             kdf: env.kdf,
         };
-        store.save_durable_with_meta(path, imported_meta.clone())?;
+        // Fail-closed BEFORE the first durable write: a crash, process kill, or subsequent
+        // Guard-state write failure must never leave an unquarantined restored keystore on disk.
+        store.quarantine_restored_secrets_for_chain_check();
+        let disk_meta = imported_meta.clone().unwrap_or_else(|| EnvelopeMetadata {
+            revision: store.plaintext.guard_revision.max(1),
+            updated_at_unix: store
+                .plaintext
+                .entries_c
+                .iter()
+                .chain(store.plaintext.entries_plus.iter())
+                .map(|e| e.created_at_unix)
+                .max()
+                .unwrap_or(0),
+            last_device_id: store.plaintext.bound_device_id.clone().unwrap_or_default(),
+            last_device_name: String::new(),
+            vault_count: store.total_vault_count(),
+            guard_enabled: store.plaintext.guard_enabled,
+        });
+        store.save_durable_with_meta(path, Some(disk_meta))?;
         Ok((store, imported_meta))
     }
+
+    /// Marks every unburned secret-bearing entry as quarantined until verified against the chain.
+    /// Returns the number of quarantined vaults.
+    pub fn quarantine_restored_secrets_for_chain_check(&mut self) -> usize {
+        let mut count = 0usize;
+        for entry in self
+            .plaintext
+            .entries_c
+            .iter_mut()
+            .chain(self.plaintext.entries_plus.iter_mut())
+        {
+            if entry.sk_seed_hex.is_some() && entry.burn_record.is_none() {
+                entry.restored_from_backup = true;
+                entry.chain_unverified = true;
+                entry.chain_verified_script_ids.clear();
+                entry.chain_confirmed_script_ids.clear();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn quarantined_secret_count(&self) -> usize {
+        self.plaintext
+            .entries_c
+            .iter()
+            .chain(self.plaintext.entries_plus.iter())
+            .filter(|e| e.chain_unverified && e.sk_seed_hex.is_some() && e.burn_record.is_none())
+            .count()
+    }
+
+    /// Applies chain observations produced by the RPC layer (`ckb.ts`) to restored secrets:
+    /// - positive on-chain spend proof (`spend_tx_count > 0` with valid 32-byte spend tx hash):
+    ///   wipes `sk_seed` and records a `burn_record` carrying that real spend tx hash;
+    /// - online-verified unspent on a specific `script_id`: records that script in
+    ///   `chain_verified_script_ids` but **keeps `chain_unverified` unchanged** — chain absence of
+    ///   spend never auto-releases a restored key (unbroadcast prior signatures cannot be ruled
+    ///   out by chain queries alone). Explicit confirmation via
+    ///   `confirm_restored_vaults_chain_status` is required to clear `chain_unverified`;
+    /// - offline / ambiguous / unbound: leaves quarantine and verified-script records untouched.
+    pub fn apply_chain_safety_observations(
+        &mut self,
+        path: &Path,
+        observations: &[VaultChainObservation],
+        meta: Option<EnvelopeMetadata>,
+    ) -> Result<ChainSafetyReport, String> {
+        // Group per (lock_args, script_id) so each script is judged only by its own chain evidence.
+        let mut by_lock_script: std::collections::HashMap<(String, String), Vec<&VaultChainObservation>> =
+            std::collections::HashMap::new();
+        for obs in observations {
+            if obs.script_id.trim().is_empty() {
+                continue; // unbound observations are ignored completely
+            }
+            by_lock_script
+                .entry((
+                    obs.lock_args_hex.trim().to_lowercase(),
+                    obs.script_id.trim().to_string(),
+                ))
+                .or_default()
+                .push(obs);
+        }
+
+        let mut wiped_on_chain_lock_args = Vec::new();
+        let mut verified_active_count = 0usize;
+
+        for entry in self
+            .plaintext
+            .entries_c
+            .iter_mut()
+            .chain(self.plaintext.entries_plus.iter_mut())
+        {
+            if !entry.restored_from_backup {
+                continue; // never modify native local vaults
+            }
+            if entry.sk_seed_hex.is_none() || entry.burn_record.is_some() {
+                entry.chain_unverified = false;
+                continue;
+            }
+            let la_key = entry.lock_args_hex.trim().to_lowercase();
+
+            let matching_groups: Vec<_> = by_lock_script
+                .iter()
+                .filter(|((la, _), _)| la == &la_key)
+                .collect();
+            if matching_groups.is_empty() {
+                continue;
+            }
+
+            let mut any_wipe = false;
+            let mut all_clean_for_at_least_one_script = false;
+            for ((_, script_id), group) in &matching_groups {
+                let verdicts: Vec<ChainSafetyVerdict> = group
+                    .iter()
+                    .map(|obs| evaluate_vault_chain_safety(entry, Some(obs)))
+                    .collect();
+                if verdicts.contains(&ChainSafetyVerdict::WipeSpentOnChain) {
+                    any_wipe = true;
+                    break;
+                }
+                if !verdicts.is_empty() && verdicts.iter().all(|v| *v == ChainSafetyVerdict::KeepActive) {
+                    let sid = script_id.clone();
+                    if !entry.chain_verified_script_ids.contains(&sid) {
+                        entry.chain_verified_script_ids.push(sid);
+                    }
+                    all_clean_for_at_least_one_script = true;
+                }
+            }
+
+            if any_wipe {
+                // Find real spend tx hash from the wiping observation.
+                let tx_hash = matching_groups
+                    .iter()
+                    .flat_map(|(_, group)| group.iter())
+                    .filter(|obs| evaluate_vault_chain_safety(entry, Some(obs)) == ChainSafetyVerdict::WipeSpentOnChain)
+                    .find_map(|obs| {
+                        obs.first_spend_tx_hash
+                            .as_deref()
+                            .and_then(|h| decode_hex_32(h).ok())
+                            .map(|b| encode_0x(&b))
+                    });
+                let Some(tx_hash) = tx_hash else {
+                    continue; // defensive: WipeSpentOnChain requires a valid hash
+                };
+                entry.wipe_secret();
+                entry.pending_backup_patch = None;
+                entry.chain_unverified = false;
+                entry.chain_verified_script_ids.clear();
+                entry.chain_confirmed_script_ids.clear();
+                entry.burn_record = Some(BurnRecord {
+                    index: entry.index,
+                    message_digest_hex: tx_hash.clone(),
+                    tx_hash,
+                    destination: String::new(),
+                    cycles: None,
+                    witness_bytes: match entry.variant {
+                        VaultVariant::WotsC => 292,
+                        VaultVariant::WotsPlus => 2176,
+                    },
+                    signed_at_unix: entry.created_at_unix,
+                    variant: entry.variant,
+                    sighash_mode: SighashModeArg::All,
+                    witness_lock_hex: None,
+                    ctr: None,
+                    bump_count: 0,
+                    last_fee_shannons: None,
+                    partial_inputs: vec![],
+                    partial_output_shannons: None,
+                    burn_synced_to_guard: false,
+                    prepared_tx_json: None,
+                    broadcast_completed: true,
+                });
+                wiped_on_chain_lock_args.push(entry.lock_args_hex.to_lowercase());
+            } else if all_clean_for_at_least_one_script {
+                verified_active_count += 1;
+            }
+        }
+
+        let quarantined_count = self.quarantined_secret_count();
+        self.save_durable_with_meta(path, meta)?;
+        Ok(ChainSafetyReport {
+            wiped_on_chain_lock_args,
+            verified_active_count,
+            quarantined_count,
+        })
+    }
+
+    /// Explicitly confirms `(vault, script_id)` for restored vaults that ALREADY passed online
+    /// unspent verification on that exact `script_id` (present in `chain_verified_script_ids`).
+    /// Adds `script_id` to `chain_confirmed_script_ids` and persists. Confirming script A never
+    /// adds script B; later online verification of B never auto-adds B to confirmed list.
+    pub fn confirm_restored_vaults_chain_status(
+        &mut self,
+        path: &Path,
+        lock_args_hexes: &[String],
+        script_id: &str,
+        meta: Option<EnvelopeMetadata>,
+    ) -> Result<usize, String> {
+        if script_id.trim().is_empty() {
+            return Err("script_id must be non-empty to confirm restored chain status".into());
+        }
+        let target: std::collections::HashSet<String> = lock_args_hexes
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .collect();
+        let sid = script_id.trim().to_string();
+        let mut confirmed = 0usize;
+        for entry in self
+            .plaintext
+            .entries_c
+            .iter_mut()
+            .chain(self.plaintext.entries_plus.iter_mut())
+        {
+            if !entry.restored_from_backup
+                || entry.burn_record.is_some()
+                || entry.sk_seed_hex.is_none()
+            {
+                continue;
+            }
+            if target.contains(&entry.lock_args_hex.trim().to_lowercase())
+                && entry.chain_verified_script_ids.contains(&sid)
+                && !entry.chain_confirmed_script_ids.contains(&sid)
+            {
+                entry.chain_confirmed_script_ids.push(sid.clone());
+                confirmed += 1;
+            }
+            entry.chain_unverified = entry.chain_confirmed_script_ids.is_empty();
+        }
+        if confirmed > 0 {
+            self.save_durable_with_meta(path, meta)?;
+        }
+        Ok(confirmed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainSafetyVerdict {
+    KeepActive,
+    WipeSpentOnChain,
+    KeepQuarantinedOffline,
+}
+
+/// Pure decision function for anti-resurrection chain verification of a vault entry.
+pub fn evaluate_vault_chain_safety(
+    entry: &VaultEntry,
+    obs: Option<&VaultChainObservation>,
+) -> ChainSafetyVerdict {
+    if entry.sk_seed_hex.is_none() || entry.burn_record.is_some() {
+        return ChainSafetyVerdict::KeepActive;
+    }
+    let Some(obs) = obs else {
+        return ChainSafetyVerdict::KeepQuarantinedOffline;
+    };
+    if !obs.chain_checked || obs.script_id.trim().is_empty() {
+        return ChainSafetyVerdict::KeepQuarantinedOffline;
+    }
+    if obs.spend_tx_count > 0 {
+        return match obs.first_spend_tx_hash.as_deref().and_then(|h| decode_hex_32(h).ok()) {
+            Some(_) => ChainSafetyVerdict::WipeSpentOnChain,
+            None => ChainSafetyVerdict::KeepQuarantinedOffline,
+        };
+    }
+    if obs.live_cell_count == 0 && obs.history_tx_count > 0 {
+        return ChainSafetyVerdict::KeepQuarantinedOffline;
+    }
+    ChainSafetyVerdict::KeepActive
 }
 
 #[cfg(test)]
@@ -1579,17 +2184,19 @@ mod tests {
         let mut guard_a =
             DeviceGuardState::load_or_init(&dev_a_path, 1_700_000_000).expect("init guard_a");
 
-        // 2. PAIR flow: fresh 2-vault envelope fits inline (<= 1600 bytes).
+        // 2. PAIR flow: PAIR QR is lightweight and phone attaches exported .woov base envelope.
         let base_env_a = ks_a
             .read_or_seal_envelope(&path_a, Some(guard_a.build_envelope_meta(ks_a.total_vault_count(), 1_700_000_001)))
             .expect("read env");
+        assert!(base_env_a.meta.is_some());
         let pair_session = guard_a
             .begin_pairing(&dev_a_path, &base_env_a, 1_700_000_001)
             .expect("begin pairing");
-        assert!(pair_session.inline_envelope_included);
+        assert!(!pair_session.inline_envelope_included);
+        assert!(pair_session.uri.len() < 1000);
         let pair_payload: GuardPairPayload =
             decode_guard_uri(&pair_session.uri, "pair").expect("decode pair uri");
-        assert!(pair_payload.inline_envelope.is_some());
+        assert!(pair_payload.inline_envelope.is_none());
 
         // Wrong code must fail without activating guard.
         assert!(
@@ -1761,7 +2368,7 @@ mod tests {
 
         // 5. Simulate Phone assembling a shadow backup `.woov` from original base_env_a
         //    + incremental patch for Vault #1 + public burn receipt for Vault #0!
-        let mut phone_assembled = pair_payload.inline_envelope.expect("inline base env");
+        let mut phone_assembled = base_env_a.clone();
         phone_assembled.meta = Some(EnvelopeMetadata {
             revision: 5,
             updated_at_unix: 1_700_000_030,
@@ -1954,7 +2561,7 @@ mod tests {
 
         // 4. Phone drops Vault #1's patch from incremental_patches and stores only its authenticated
         //    PublicBurnReceipt, keeping Vault #2's encrypted patch.
-        let mut phone_env = pair_payload.inline_envelope.expect("inline base");
+        let mut phone_env = base_env_a.clone();
         phone_env.incremental_patches.push(patch_v2.clone());
         phone_env.public_burn_receipts.push(PublicBurnReceipt {
             variant: burn_payload.variant,
@@ -1991,7 +2598,32 @@ mod tests {
             .expect("public inspect on reconstructed burned vault #1");
         assert_eq!(dual_v1.v2.constant_sum, 2040);
 
-        // Signing Vault #2 (index: 2) succeeds cleanly!
+        // Signing Vault #2 (index: 2) requires online chain clearance first (import quarantined it),
+        // then succeeds cleanly!
+        assert!(ks_b.get_entry_summary(VaultVariant::WotsC, 2).unwrap().chain_unverified);
+        ks_b.apply_chain_safety_observations(
+            &path_b,
+            &[obs_for(&patch_v2.lock_args_hex, SID, true, 1, 1, 0, None)],
+            None,
+        )
+        .unwrap();
+        // Online check alone never auto-releases quarantine:
+        assert!(ks_b.get_entry_summary(VaultVariant::WotsC, 2).unwrap().chain_unverified);
+        // Confirmation for wrong script cannot release it:
+        assert_eq!(
+            ks_b.confirm_restored_vaults_chain_status(
+                &path_b, std::slice::from_ref(&patch_v2.lock_args_hex), "other-script", None,
+            ).unwrap(),
+            0
+        );
+        // Explicit confirmation for the verified script releases Vault #2:
+        assert_eq!(
+            ks_b.confirm_restored_vaults_chain_status(
+                &path_b, std::slice::from_ref(&patch_v2.lock_args_hex), SID, None,
+            ).unwrap(),
+            1
+        );
+        assert!(!ks_b.get_entry_summary(VaultVariant::WotsC, 2).unwrap().chain_unverified);
         let sign_v2 = ks_b
             .sign_once_and_burn(
                 &path_b,
@@ -2335,5 +2967,586 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&dev_path);
+    }
+
+    fn phone_receipt_from_v2_burn(p: &crate::guard::GuardBurnPayload) -> PublicBurnReceipt {
+        // Mirrors `MobileGuardApp.handleConfirmBurn` v2 branch.
+        PublicBurnReceipt {
+            variant: p.variant,
+            index: p.index,
+            lock_args_hex: p.lock_args_hex.to_lowercase(),
+            pk_root_hex: String::new(),
+            pub_seed_hex: String::new(),
+            randomizer_hex: None,
+            created_at_unix: p.created_at_unix,
+            tombstone_nonce_b64: p.tombstone_nonce_b64.clone(),
+            tombstone_cipher_b64: p.tombstone_cipher_b64.clone(),
+            burn_record: BurnRecord {
+                index: p.index,
+                message_digest_hex: p.burn_record.tx_hash.clone(),
+                tx_hash: p.burn_record.tx_hash.to_lowercase(),
+                destination: String::new(),
+                cycles: None,
+                witness_bytes: p.burn_record.witness_bytes,
+                signed_at_unix: p.burn_record.signed_at_unix,
+                variant: p.variant,
+                sighash_mode: p.burn_record.sighash_mode,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: None,
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed: true,
+            },
+        }
+    }
+
+    #[test]
+    fn test_recovery_anti_resurrection_abc_and_offline_quarantine() {
+        use crate::guard::{DeviceGuardState, GuardBurnPayload, GuardPairPayload, decode_guard_uri};
+
+        let dir = std::env::temp_dir().join(format!(
+            "woov_abc_restore_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("pc_a.enc");
+        let dev_a = dir.join("dev_a.json");
+        let path_b = dir.join("pc_b_restored.enc");
+        let pass = "abc-restore-pass-123";
+        let now = 1_700_000_000u64;
+
+        // 1. PC-A: create keystore with meta header, pair phone.
+        let mut ks = UnlockedKeystore::create_new(&path_a, pass, now).unwrap();
+        let mut guard = DeviceGuardState::load_or_init(&dev_a, now).unwrap();
+        guard.revision = 1;
+        ks.save_durable_with_meta(&path_a, Some(guard.build_envelope_meta(2, now))).unwrap();
+        let base_env = ks.read_or_seal_envelope(&path_a, Some(guard.build_envelope_meta(2, now))).unwrap();
+        let pair_sess = guard.begin_pairing(&dev_a, &base_env, now).unwrap();
+        let pair_p: GuardPairPayload = decode_guard_uri(&pair_sess.uri, "pair").unwrap();
+        let pair_code = crate::guard::compute_guard_code6(
+            &pair_p.pairing_secret_hex, "PAIR", &pair_p.device_id, "pair", &pair_p.keystore_digest_hex,
+        ).unwrap();
+        guard.confirm_pairing(&dev_a, &pair_code, ks.kdf_salt_b64(), now).unwrap();
+
+        // 2. Create A (unspent), B (burned + BURN synced to phone), C (burned on PC, BURN NOT synced),
+        //    plus D (burned on chain then someone re-funded the same address — spend_tx_count > 0 with live cells).
+        let mut patches = std::collections::HashMap::new();
+        for (label, offset) in [("A", 100u64), ("B", 200), ("C", 300), ("D", 400)] {
+            guard.revision += 1;
+            let meta = guard.build_envelope_meta(ks.total_vault_count() + 1, now + offset);
+            ks.create_next_vault_with_options(&path_a, VaultVariant::WotsC, now + offset, false, Some(meta.clone())).unwrap();
+            let snap = ks.snapshot(VaultVariant::WotsC);
+            let idx = snap.vaults.last().unwrap().index;
+            let patch = ks.get_or_create_backup_patch(&path_a, VaultVariant::WotsC, idx, Some(meta.clone())).unwrap();
+            assert_eq!(B64.decode(&patch.patch_cipher_b64).unwrap().len(), COMPACT_PATCH_CT_LEN);
+            let b_sess = guard.build_backup_qr_session(ks.kdf_salt_b64(), &patch).unwrap();
+            let bp: crate::guard::GuardBackupPayload = decode_guard_uri(&b_sess.uri, "backup").unwrap();
+            assert_eq!(bp.content_hash_hex, patch.content_hash_hex);
+            let code = crate::guard::compute_guard_code6(
+                guard.active_pairing_secret_hex.as_deref().unwrap(),
+                "BACKUP", &bp.device_id, &bp.lock_args_hex, &bp.content_hash_hex,
+            ).unwrap();
+            guard.verify_backup_code(&bp.lock_args_hex, &bp.content_hash_hex, &code).unwrap();
+            ks.confirm_vault_backup_entry(&path_a, VaultVariant::WotsC, idx, Some(meta)).unwrap();
+            patches.insert(label, patch);
+        }
+
+        let la_a = patches["A"].lock_args_hex.clone();
+        let la_b = patches["B"].lock_args_hex.clone();
+        let la_c = patches["C"].lock_args_hex.clone();
+        let la_d = patches["D"].lock_args_hex.clone();
+
+        let burn_on_pc = |ks: &mut UnlockedKeystore, la: &str, tag: u64| -> (String, String) {
+            let entry = ks
+                .plaintext
+                .entries_c
+                .iter()
+                .find(|e| e.lock_args_hex.eq_ignore_ascii_case(la))
+                .unwrap()
+                .clone();
+            let tx_hash = encode_0x(&Sha256::digest(format!("tx-{tag}")));
+            ks.sign_once_and_burn(
+                &path_a,
+                SignRequest {
+                    variant: VaultVariant::WotsC,
+                    sighash_mode: SighashModeArg::All,
+                    index: entry.index,
+                    msg_hex: encode_0x(&[tag as u8; 32]),
+                    tx_hash: tx_hash.clone(),
+                    destination: "ckt1dest_abc".into(),
+                    partial_inputs: vec![],
+                    partial_output_shannons: None,
+                    fee_shannons: Some(1200),
+                    prepared_tx_json: Some("{\"mode\":\"all\"}".into()),
+                },
+                now + 1000 + tag,
+            ).unwrap();
+            let updated = ks.update_burn_receipt(
+                &path_a, VaultVariant::WotsC, entry.index,
+                BurnReceiptUpdate {
+                    tx_hash: tx_hash.clone(), cycles: Some(9_800_000), fee_shannons: Some(1200),
+                    increment_bump: false, mark_broadcast_completed: Some(true),
+                },
+            ).unwrap();
+            let (tn, tc) = ks.seal_entry_burn_tombstone(VaultVariant::WotsC, entry.index).unwrap();
+            let entry_after = ks.get_entry_summary(VaultVariant::WotsC, entry.index).unwrap().clone();
+            let sess = guard.build_burn_qr_session(&entry_after, &updated, tn, tc).unwrap();
+            assert!(sess.uri.len() < 300, "burn uri len = {}", sess.uri.len());
+            let bp: GuardBurnPayload = decode_guard_uri(&sess.uri, "burn").unwrap();
+            assert!(bp.burn_record.broadcast_completed);
+            assert_eq!(bp.burn_record.tx_hash, tx_hash);
+            // Verify BURN 6-digit code round-trip from phone fields.
+            let burn_code = crate::guard::compute_guard_code6(
+                guard.active_pairing_secret_hex.as_deref().unwrap(),
+                "BURN", &bp.device_id, &bp.lock_args_hex, &bp.burn_record.tx_hash,
+            ).unwrap();
+            guard.verify_burn_code(&bp.lock_args_hex, &bp.burn_record.tx_hash, &burn_code).unwrap();
+            (tx_hash, serde_json::to_string(&phone_receipt_from_v2_burn(&bp)).unwrap())
+        };
+
+        let orig_sk_c = ks.get_entry_summary(VaultVariant::WotsC, patches["C"].index).unwrap().sk_seed_hex.clone().unwrap();
+        let (_tx_b, receipt_b_json) = burn_on_pc(&mut ks, &la_b, 11);
+        let (tx_c, _receipt_c_not_on_phone) = burn_on_pc(&mut ks, &la_c, 22);
+        let (_tx_d, _receipt_d_not_on_phone) = burn_on_pc(&mut ks, &la_d, 33);
+        ks.mark_burn_synced_to_guard(&path_a, VaultVariant::WotsC, patches["B"].index, None).unwrap();
+
+        // Phone assembles shadow .woov: base_envelope + patches for A, C, D + B's compact public burn receipt.
+        let mut phone_env = base_env.clone();
+        phone_env.incremental_patches = vec![patches["A"].clone(), patches["C"].clone(), patches["D"].clone()];
+        phone_env.public_burn_receipts = vec![serde_json::from_str::<PublicBurnReceipt>(&receipt_b_json).unwrap()];
+        let phone_json = serde_json::to_string_pretty(&phone_env).unwrap();
+
+        // 3. Import on fresh PC-B: B wiped by tombstone; C & D secrets resurrected from stale phone patches (the bug!).
+        let (mut store, _meta) = UnlockedKeystore::import_encrypted_backup_with_meta(&path_b, &phone_json, pass).unwrap();
+        let find_idx = |store: &UnlockedKeystore, la: &str| -> u32 {
+            store.plaintext.entries_c.iter().find(|e| e.lock_args_hex.eq_ignore_ascii_case(la)).unwrap().index
+        };
+        let idx_a = find_idx(&store, &la_a);
+        let idx_b = find_idx(&store, &la_b);
+        let idx_c = find_idx(&store, &la_c);
+        let idx_d = find_idx(&store, &la_d);
+
+        assert!(store.get_entry_summary(VaultVariant::WotsC, idx_a).unwrap().sk_seed_hex.is_some());
+        let b_entry = store.get_entry_summary(VaultVariant::WotsC, idx_b).unwrap();
+        assert!(b_entry.sk_seed_hex.is_none(), "B secret must be wiped by BURN tombstone");
+        assert!(b_entry.burn_record.as_ref().unwrap().burn_synced_to_guard);
+        let c_before = store.get_entry_summary(VaultVariant::WotsC, idx_c).unwrap();
+        assert_eq!(c_before.sk_seed_hex.as_deref(), Some(orig_sk_c.as_str()), "C key would resurrect without chain safety net");
+
+        // 4. Import already quarantined before first durable write: reloading from disk right now
+        //    (simulating crash before lib.rs Guard save) MUST already be unquarantined-free.
+        {
+            let disk_store = UnlockedKeystore::unlock(&path_b, pass).unwrap();
+            assert_eq!(disk_store.quarantined_secret_count(), 5);
+        }
+        assert_eq!(store.quarantine_restored_secrets_for_chain_check(), 5);
+        store.save_durable_with_meta(&path_b, Some(EnvelopeMetadata {
+            revision: 5, updated_at_unix: now + 2000, last_device_id: "guard".into(),
+            last_device_name: "Guard".into(), vault_count: store.total_vault_count(), guard_enabled: true,
+        })).unwrap();
+        for idx in [idx_a, idx_c, idx_d] {
+            let err = store.sign_once_and_burn(
+                &path_b,
+                SignRequest {
+                    variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: idx,
+                    msg_hex: encode_0x(&[0x99; 32]), tx_hash: encode_0x(&[0x98; 32]),
+                    destination: "ckt1x".into(), partial_inputs: vec![], partial_output_shannons: None,
+                    fee_shannons: Some(1200), prepared_tx_json: None,
+                },
+                now + 3000,
+            ).unwrap_err();
+            assert!(err.contains("quarantined"), "offline signing must be blocked: {err}");
+        }
+        // Quarantine survives lock/re-unlock from disk.
+        let mut store = UnlockedKeystore::unlock(&path_b, pass).unwrap();
+        assert_eq!(store.quarantined_secret_count(), 5);
+
+        // 5. Offline observations (chain_checked=false): keys stay quarantined, A still cannot sign.
+        let offline_obs = vec![obs_for(&la_a, SID, false, 0, 0, 0, None)];
+        let rep_offline = store.apply_chain_safety_observations(&path_b, &offline_obs, None).unwrap();
+        assert_eq!(rep_offline.quarantined_count, 5);
+        assert_eq!(rep_offline.wiped_on_chain_lock_args.len(), 0);
+
+        // 6. Online mock RPC observations: A unspent (live cell, no spend); C spent (0 live, 1 history, 1 spend);
+        //    D already spent previously + 2 live cells re-funded (spend_tx_count = 1 > 0 -> must still wipe!).
+        //    First pass with partial coverage leaves the 2 unqueried base vaults quarantined.
+        let online_obs_partial = vec![
+            obs_for(&la_a, SID, true, 1, 1, 0, None),
+            obs_for(&la_c, SID, true, 0, 1, 1, Some(tx_c.clone())),
+            obs_for(&la_d, SID, true, 2, 3, 1, Some(encode_0x(&[0xd4; 32]))),
+        ];
+        let partial_report = store.apply_chain_safety_observations(&path_b, &online_obs_partial, None).unwrap();
+        assert_eq!(partial_report.wiped_on_chain_lock_args.len(), 2);
+        // A passed online check (script recorded) but remains quarantined until explicit confirmation;
+        // the 2 unqueried base vaults also remain quarantined -> 3 total quarantined.
+        assert_eq!(partial_report.quarantined_count, 3);
+        assert_eq!(
+            store.confirm_restored_vaults_chain_status(&path_b, std::slice::from_ref(&la_a), SID, None).unwrap(),
+            1
+        );
+
+        // Full online coverage for the remaining base vaults (never used on chain -> safe to keep secret).
+        let base_la_c = store.plaintext.entries_c.iter().find(|e| e.index == 0).unwrap().lock_args_hex.clone();
+        let base_la_plus = store.plaintext.entries_plus[0].lock_args_hex.clone();
+        let base_obs = vec![
+            obs_for(&base_la_c, SID, true, 0, 0, 0, None),
+            obs_for(&base_la_plus, SID, true, 0, 0, 0, None),
+        ];
+        let report = store.apply_chain_safety_observations(&path_b, &base_obs, None).unwrap();
+        assert_eq!(report.wiped_on_chain_lock_args.len(), 0);
+        assert_eq!(report.quarantined_count, 2); // 2 base vaults verified online but not yet confirmed
+        assert_eq!(report.verified_active_count, 2);
+        assert_eq!(
+            store.confirm_restored_vaults_chain_status(&path_b, &[base_la_c, base_la_plus], SID, None).unwrap(),
+            2
+        );
+        assert_eq!(store.quarantined_secret_count(), 0);
+
+        // A: private key preserved, verified for SID, and explicitly confirmed -> signing works.
+        let a_after = store.get_entry_summary(VaultVariant::WotsC, idx_a).unwrap();
+        assert!(a_after.sk_seed_hex.is_some() && !a_after.chain_unverified && a_after.burn_record.is_none());
+        assert!(a_after.chain_verified_script_ids.iter().any(|s| s == SID));
+        let sign_a = store.sign_once_and_burn(
+            &path_b,
+            SignRequest {
+                variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: idx_a,
+                msg_hex: encode_0x(&[0x77; 32]), tx_hash: encode_0x(&[0x76; 32]),
+                destination: "ckt1a".into(), partial_inputs: vec![], partial_output_shannons: None,
+                fee_shannons: Some(1200), prepared_tx_json: None,
+            },
+            now + 4000,
+        );
+        assert!(sign_a.is_ok(), "A must be able to sign after verification: {:?}", sign_a.err());
+
+        // C & D: private key erased on disk and in RAM, burn_record written, signing rejected.
+        let reloaded = UnlockedKeystore::unlock(&path_b, pass).unwrap();
+        for (la, idx) in [(&la_c, idx_c), (&la_d, idx_d)] {
+            let e = reloaded.get_entry_summary(VaultVariant::WotsC, idx).unwrap();
+            assert!(e.sk_seed_hex.is_none() && e.burn_record.is_some() && !e.chain_unverified);
+            assert_eq!(e.lock_args_hex, la.to_lowercase());
+        }
+        assert_eq!(store.get_entry_summary(VaultVariant::WotsC, idx_c).unwrap().burn_record.as_ref().unwrap().tx_hash, tx_c);
+        assert!(store.sign_once_and_burn(
+            &path_b,
+            SignRequest {
+                variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: idx_c,
+                msg_hex: encode_0x(&[0x99; 32]), tx_hash: encode_0x(&[0x98; 32]),
+                destination: "ckt1x".into(), partial_inputs: vec![], partial_output_shannons: None,
+                fee_shannons: Some(1200), prepared_tx_json: None,
+            },
+            now + 5000,
+        ).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compact_tombstone_aad_tamper_rejected_and_legacy_formats_still_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_tomb_compat_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ks.enc");
+        let pass = "compat-passphrase-1";
+        let mut ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+
+        // --- Legacy v1 JSON patch still decrypts, and `get_or_create_backup_patch` upgrades it ---
+        let entry0 = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let mut clean_entry = entry0.clone();
+        clean_entry.pending_backup_patch = None;
+        let json_pt = serde_json::to_vec(&clean_entry).unwrap();
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let aad_v1 = patch_aad_bytes(ks.kdf_salt_b64(), entry0.variant, entry0.index, &entry0.lock_args_hex);
+        let cipher = Aes256Gcm::new_from_slice(&ks.enc_key[..]).unwrap();
+        let ct_v1 = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: &json_pt, aad: &aad_v1 }).unwrap();
+        let nonce_b64 = B64.encode(nonce);
+        let ct_b64 = B64.encode(&ct_v1);
+        let legacy_patch = EncryptedVaultPatch {
+            variant: entry0.variant,
+            index: entry0.index,
+            lock_args_hex: entry0.lock_args_hex.to_lowercase(),
+            created_at_unix: entry0.created_at_unix,
+            nonce_b64,
+            patch_cipher_b64: ct_b64,
+            content_hash_hex: compute_patch_content_hash_hex(entry0.variant, entry0.index, &entry0.lock_args_hex, &B64.encode(nonce), &B64.encode(&ct_v1)),
+        };
+        let restored_legacy = open_vault_patch(&legacy_patch, &ks.enc_key, ks.kdf_salt_b64()).unwrap();
+        assert_eq!(restored_legacy.sk_seed_hex, entry0.sk_seed_hex);
+
+        // Inject legacy pending patch into unburned vault #1 and confirm identity is PRESERVED
+        // (phone may already have stored this exact patch before desktop app upgrade).
+        ks.create_next_vault_with_options(&path, VaultVariant::WotsC, 1_700_000_100, false, None).unwrap();
+        let entry1 = ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        let legacy_v1_for_v1 = seal_legacy_patch_for_entry(&entry1, &ks.enc_key, ks.kdf_salt_b64());
+        ks.plaintext.entries_c.iter_mut().find(|e| e.index == 1).unwrap().pending_backup_patch = Some(legacy_v1_for_v1.clone());
+        let kept = ks.get_or_create_backup_patch(&path, VaultVariant::WotsC, 1, None).unwrap();
+        assert_eq!(kept.content_hash_hex, legacy_v1_for_v1.content_hash_hex, "pending patch identity must not be resealed on upgrade");
+        assert_eq!(kept.patch_cipher_b64, legacy_v1_for_v1.patch_cipher_b64);
+        let opened_v1 = open_vault_patch(&kept, &ks.enc_key, ks.kdf_salt_b64()).unwrap();
+        assert_eq!(opened_v1.sk_seed_hex, entry1.sk_seed_hex);
+
+        // Legacy patch placed in envelope `incremental_patches` also imports with secret intact.
+        let mut env_legacy = ks.read_or_seal_envelope(&path, None).unwrap();
+        env_legacy.meta = None;
+        env_legacy.incremental_patches = vec![legacy_patch];
+        let import_legacy_path = dir.join("import_legacy.enc");
+        let (imported_legacy, ret_meta) = UnlockedKeystore::import_encrypted_backup_with_meta(
+            &import_legacy_path,
+            &serde_json::to_string(&env_legacy).unwrap(),
+            pass,
+        ).unwrap();
+        assert!(ret_meta.is_none(), "returned meta keeps legacy semantics");
+        let disk_env: EncryptedEnvelope = serde_json::from_str(&fs::read_to_string(&import_legacy_path).unwrap()).unwrap();
+        assert!(disk_env.meta.is_some(), "import must backfill outer meta header on disk");
+        assert!(imported_legacy.get_entry_summary(VaultVariant::WotsC, 0).unwrap().sk_seed_hex.is_some());
+
+        // --- Burn vault #1 (Partial) and verify compact tombstone AAD rejects tampering ---
+        ks.confirm_vault_backup_entry(&path, VaultVariant::WotsC, 1, None).unwrap();
+        let _ = ks.sign_once_and_burn(
+            &path,
+            SignRequest {
+                variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::Partial, index: 1,
+                msg_hex: encode_0x(&[0x12; 32]), tx_hash: encode_0x(&[0x34; 32]),
+                destination: "ckt1dest".into(), partial_inputs: vec![], partial_output_shannons: Some("1000".into()),
+                fee_shannons: Some(1000), prepared_tx_json: None,
+            },
+            1_700_000_200,
+        ).unwrap();
+        ks.update_burn_receipt(&path, VaultVariant::WotsC, 1, BurnReceiptUpdate {
+            tx_hash: encode_0x(&[0x34; 32]), cycles: None, fee_shannons: Some(1000),
+            increment_bump: false, mark_broadcast_completed: Some(true),
+        }).unwrap();
+        let (tn, tc) = ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 1).unwrap();
+        assert_eq!(B64.decode(&tc).unwrap().len(), COMPACT_TOMBSTONE_CT_LEN);
+        let v1_entry = ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        let good_receipt = PublicBurnReceipt {
+            variant: v1_entry.variant, index: 1, lock_args_hex: v1_entry.lock_args_hex.clone(),
+            pk_root_hex: String::new(), pub_seed_hex: String::new(), randomizer_hex: None,
+            created_at_unix: v1_entry.created_at_unix, tombstone_nonce_b64: tn, tombstone_cipher_b64: tc,
+            burn_record: ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.clone().unwrap(),
+        };
+        assert!(open_burn_tombstone(&good_receipt, &ks.enc_key, ks.kdf_salt_b64()).is_ok());
+
+        // Tamper with each AAD-bound outer field -> AEAD verification must fail.
+        let mut t1 = good_receipt.clone();
+        t1.burn_record.tx_hash = encode_0x(&[0x99; 32]);
+        assert!(open_burn_tombstone(&t1, &ks.enc_key, ks.kdf_salt_b64()).is_err());
+
+        let mut t2 = good_receipt.clone();
+        t2.created_at_unix += 1;
+        assert!(open_burn_tombstone(&t2, &ks.enc_key, ks.kdf_salt_b64()).is_err());
+
+        let mut t3 = good_receipt.clone();
+        t3.burn_record.sighash_mode = SighashModeArg::All;
+        assert!(open_burn_tombstone(&t3, &ks.enc_key, ks.kdf_salt_b64()).is_err());
+
+        let mut t4 = good_receipt.clone();
+        t4.burn_record.broadcast_completed = false;
+        assert!(open_burn_tombstone(&t4, &ks.enc_key, ks.kdf_salt_b64()).is_err());
+
+        // Unauthenticated forged receipt cannot wipe a fresh vault's secret via envelope import.
+        let mut forged_env = ks.read_or_seal_envelope(&path, None).unwrap();
+        forged_env.public_burn_receipts = vec![PublicBurnReceipt {
+            lock_args_hex: ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().lock_args_hex.clone(),
+            ..t1
+        }];
+        let target_path = dir.join("forged_target.enc");
+        assert!(UnlockedKeystore::import_encrypted_backup_with_meta(
+            &target_path, &serde_json::to_string(&forged_env).unwrap(), pass,
+        ).is_err());
+        assert!(!target_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const SID: &str = "testnet|0xabcdef|type";
+
+    fn obs_for(
+        la: &str,
+        script_id: &str,
+        checked: bool,
+        live: u64,
+        hist: u64,
+        spend: u64,
+        tx: Option<String>,
+    ) -> VaultChainObservation {
+        VaultChainObservation {
+            lock_args_hex: la.to_string(),
+            script_id: script_id.to_string(),
+            chain_checked: checked,
+            live_cell_count: live,
+            history_tx_count: hist,
+            spend_tx_count: spend,
+            first_spend_tx_hash: tx,
+        }
+    }
+
+    fn seal_legacy_patch_for_entry(
+        entry: &VaultEntry,
+        key: &[u8; 32],
+        salt: &str,
+    ) -> EncryptedVaultPatch {
+        let mut clean = entry.clone();
+        clean.pending_backup_patch = None;
+        let mut json_pt = serde_json::to_vec(&clean).unwrap();
+        clean.wipe_secret();
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let aad = patch_aad_bytes(salt, entry.variant, entry.index, &entry.lock_args_hex);
+        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: &json_pt, aad: &aad })
+            .unwrap();
+        json_pt.zeroize();
+        let nonce_b64 = B64.encode(nonce);
+        let patch_cipher_b64 = B64.encode(ct);
+        let content_hash_hex = compute_patch_content_hash_hex(
+            entry.variant,
+            entry.index,
+            &entry.lock_args_hex,
+            &nonce_b64,
+            &patch_cipher_b64,
+        );
+        EncryptedVaultPatch {
+            variant: entry.variant,
+            index: entry.index,
+            lock_args_hex: entry.lock_args_hex.to_lowercase(),
+            created_at_unix: entry.created_at_unix,
+            nonce_b64,
+            patch_cipher_b64,
+            content_hash_hex,
+        }
+    }
+
+    #[test]
+    fn test_chain_safety_no_false_positive_wipe_on_ambiguous_or_unbound_obs() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_no_false_wipe_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.enc");
+        let path_b = dir.join("b.enc");
+        let pass = "false-wipe-test-pass";
+        let mut ks = UnlockedKeystore::create_new(&path_a, pass, 1_700_000_000).unwrap();
+        ks.create_next_vault(&path_a, VaultVariant::WotsC, 1_700_000_100).unwrap();
+        let backup_json = ks.export_encrypted_backup(&path_a).unwrap();
+
+        // Import quarantines on first write.
+        let (mut store, _) = UnlockedKeystore::import_encrypted_backup_with_meta(&path_b, &backup_json, pass).unwrap();
+        let la1 = store.plaintext.entries_c.iter().find(|e| e.index == 1).unwrap().lock_args_hex.clone();
+        assert!(store.get_entry_summary(VaultVariant::WotsC, 1).unwrap().chain_unverified);
+
+        // 1. Funding race: 0 live cells + output-only history, 0 spend inputs -> stay quarantined, NEVER wipe!
+        let r1 = store.apply_chain_safety_observations(&path_b, &[obs_for(&la1, SID, true, 0, 5, 0, None)], None).unwrap();
+        assert!(r1.wiped_on_chain_lock_args.is_empty());
+        let e1 = store.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        assert!(e1.sk_seed_hex.is_some() && e1.chain_unverified && e1.burn_record.is_none());
+
+        // 2. Spend claimed but missing/invalid tx hash -> stay quarantined, never fabricate 0x00 hash.
+        let r2 = store.apply_chain_safety_observations(
+            &path_b,
+            &[
+                obs_for(&la1, SID, true, 0, 5, 2, None),
+                obs_for(&la1, SID, true, 0, 5, 1, Some("0x1234".into())),
+            ],
+            None,
+        ).unwrap();
+        assert!(r2.wiped_on_chain_lock_args.is_empty());
+        assert!(store.get_entry_summary(VaultVariant::WotsC, 1).unwrap().sk_seed_hex.is_some());
+
+        // 3. Unbound observation (empty script_id) is ignored.
+        let r3 = store.apply_chain_safety_observations(&path_b, &[obs_for(&la1, "", true, 0, 0, 0, None)], None).unwrap();
+        assert!(r3.wiped_on_chain_lock_args.is_empty());
+        assert!(store.get_entry_summary(VaultVariant::WotsC, 1).unwrap().chain_unverified);
+
+        // 4. Offline observation never clears.
+        assert_eq!(
+            evaluate_vault_chain_safety(&e1, Some(&obs_for(&la1, SID, false, 1, 1, 0, None))),
+            ChainSafetyVerdict::KeepQuarantinedOffline
+        );
+
+        // 5. Script-bound unspent verification records ONLY that script and does NOT auto-unquarantine;
+        //    explicit confirmation releases it (and cannot release on another script).
+        store.apply_chain_safety_observations(&path_b, &[obs_for(&la1, "testnet|0xabc|type", true, 1, 1, 0, None)], None).unwrap();
+        let e1b = store.get_entry_summary(VaultVariant::WotsC, 1).unwrap();
+        assert!(e1b.chain_unverified);
+        assert_eq!(e1b.chain_verified_script_ids, vec!["testnet|0xabc|type".to_string()]);
+        assert_eq!(
+            store.confirm_restored_vaults_chain_status(&path_b, std::slice::from_ref(&la1), "wrong-script", None).unwrap(),
+            0
+        );
+        assert_eq!(
+            store.confirm_restored_vaults_chain_status(&path_b, std::slice::from_ref(&la1), "testnet|0xabc|type", None).unwrap(),
+            1
+        );
+        let e2 = store.get_entry_summary(VaultVariant::WotsC, 1).unwrap();
+        assert!(!e2.chain_unverified);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_confirm_only_adds_specific_script_to_confirmed_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_multi_script_confirm_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.enc");
+        let path_b = dir.join("b.enc");
+        let pass = "multi-script-confirm-pass";
+        let mut ks = UnlockedKeystore::create_new(&path_a, pass, 1_700_000_000).unwrap();
+        ks.create_next_vault(&path_a, VaultVariant::WotsC, 1_700_000_100).unwrap();
+        let backup_json = ks.export_encrypted_backup(&path_a).unwrap();
+        let (mut store, _) = UnlockedKeystore::import_encrypted_backup_with_meta(&path_b, &backup_json, pass).unwrap();
+        let la1 = store.plaintext.entries_c.iter().find(|e| e.index == 1).unwrap().lock_args_hex.clone();
+        let sid_a = "testnet|0xaaaa|type";
+        let sid_b = "testnet|0xbbbb|type";
+
+        // Verify BOTH scripts A and B online in one batch:
+        store.apply_chain_safety_observations(
+            &path_b,
+            &[
+                obs_for(&la1, sid_a, true, 1, 1, 0, None),
+                obs_for(&la1, sid_b, true, 0, 0, 0, None),
+            ],
+            None,
+        ).unwrap();
+        let e = store.get_entry_summary(VaultVariant::WotsC, 1).unwrap();
+        assert_eq!(e.chain_verified_script_ids.len(), 2);
+        assert!(e.chain_confirmed_script_ids.is_empty());
+        assert!(e.chain_unverified);
+
+        // Confirm ONLY script A:
+        assert_eq!(
+            store.confirm_restored_vaults_chain_status(&path_b, std::slice::from_ref(&la1), sid_a, None).unwrap(),
+            1
+        );
+        let e2 = store.get_entry_summary(VaultVariant::WotsC, 1).unwrap();
+        assert_eq!(e2.chain_confirmed_script_ids, vec![sid_a.to_string()]);
+        assert!(!e2.chain_unverified);
+        assert!(e2.chain_verified_script_ids.contains(&sid_b.to_string()), "B still verified but NOT confirmed");
+
+        // Later online verification for B must NOT auto-confirm B:
+        store.apply_chain_safety_observations(
+            &path_b,
+            &[obs_for(&la1, sid_b, true, 1, 1, 0, None)],
+            None,
+        ).unwrap();
+        let e3 = store.get_entry_summary(VaultVariant::WotsC, 1).unwrap();
+        assert_eq!(e3.chain_confirmed_script_ids, vec![sid_a.to_string()]);
+
+        // Reload from disk: confirmed list persists only script A.
+        let reloaded = UnlockedKeystore::unlock(&path_b, pass).unwrap();
+        assert_eq!(reloaded.get_entry_summary(VaultVariant::WotsC, 1).unwrap().chain_confirmed_script_ids, vec![sid_a.to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ccc } from "@ckb-ccc/core";
 import {
@@ -30,6 +30,7 @@ import {
   broadcastSponsoredPartialTx,
   buildVaultLockScript,
   createNetworkClient,
+  fetchVaultChainSafetyObservation,
   fetchVaultChainStatus,
   finalizeAndBroadcastSweep,
   formatCkb,
@@ -46,6 +47,7 @@ import { ChainInspector } from "./components/ChainInspector";
 import { CopyButton } from "./components/CopyButton";
 import { HoldToSignButton } from "./components/HoldToSignButton";
 import { QrCodeBox } from "./components/QrCodeBox";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   LOCALE_STORAGE_KEY,
   TRANSLATIONS,
@@ -90,6 +92,8 @@ import type {
   SignVaultResult,
   TxOnChainStatus,
   VaultChainStatus,
+  VaultChainObservation,
+  ChainSafetyReport,
   VaultInfo,
   VaultVariant,
   WalletSnapshot,
@@ -110,6 +114,10 @@ const FALLBACK_SAMPLE_DIGEST =
   "0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427bbc";
 
 const isValidPrivateKeyHex = (raw: string): boolean => /^0x[0-9a-fA-F]{64}$/.test(raw.trim());
+
+function scriptIdOfDeployment(dep: DeploymentConfig): string {
+  return `${dep.network}|${dep.codeHash.toLowerCase()}|${dep.hashType.toLowerCase()}`;
+}
 
 function truncateMiddle(value: string, head = 10, tail = 6): string {
   if (value.length <= head + tail + 3) return value;
@@ -193,6 +201,30 @@ export function App() {
   const [lostPhoneConfirmed, setLostPhoneConfirmed] = useState<boolean>(false);
   const [lostPhoneChainSynced, setLostPhoneChainSynced] = useState<boolean>(false);
   const [lostPhoneSyncedTip, setLostPhoneSyncedTip] = useState<number | null>(null);
+  const chainSafetyRunningRef = useRef<boolean>(false);
+  const selectionRef = useRef<{
+    selectedNetwork: string;
+    selectedVariant: VaultVariant;
+    selectedIndex: number;
+  }>({
+    selectedNetwork,
+    selectedVariant,
+    selectedIndex,
+  });
+  selectionRef.current = { selectedNetwork, selectedVariant, selectedIndex };
+  const [companionUrlInput, setCompanionUrlInput] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem("woov-guard-companion-url");
+      if (saved !== null) return saved;
+      const loc = window.location;
+      const ok = !("__TAURI_INTERNALS__" in window) && (loc.protocol === "http:" || loc.protocol === "https:");
+      return ok ? `${loc.origin}${loc.pathname}?mode=guard` : "";
+    } catch {
+      return "";
+    }
+  });
+  const chainSafetyPendingRef = useRef<boolean>(false);
+  const runChainSafetyRef = useRef<() => Promise<void>>(async () => {});
 
   // Optional user-supplied external Secp256k1 fee payer (strictly empty by default, memory-only)
   const [feePayerPrivKey, setFeePayerPrivKey] = useState<string>("");
@@ -280,6 +312,7 @@ export function App() {
       dep: DeploymentConfig,
       ckbClient: ccc.ClientPublicTestnet,
       feePayerKey: string,
+      shouldCommit?: () => boolean,
     ) => {
       const trimmedKey = feePayerKey.trim();
       const [tip, payer] = await Promise.all([
@@ -288,8 +321,7 @@ export function App() {
           ? getSponsorBalance(ckbClient, trimmedKey).catch(() => null)
           : Promise.resolve(null),
       ]);
-      setTipBlock(tip.toString());
-      setFeePayerInfo(payer);
+      if (shouldCommit && !shouldCommit()) return;
 
       const views = await Promise.all(
         snap.vaults.map(async (v) => {
@@ -308,6 +340,10 @@ export function App() {
           };
         }),
       );
+      // Commit the entire chain view atomically only if still the current selection/request.
+      if (shouldCommit && !shouldCommit()) return;
+      setTipBlock(tip.toString());
+      setFeePayerInfo(payer);
       setVaultViews(views);
     },
     [],
@@ -323,6 +359,169 @@ export function App() {
       // ignore before unlock
     }
   }, [previewMode]);
+
+  // Anti-resurrection post-restore chain verification: queries live cells & spend inputs on CKB
+  // RPC for every quarantined secret and applies the fail-closed Rust state machine.
+  const runChainSafetyCheck = useCallback(async () => {
+    if (previewMode || deployments.length === 0) return;
+    if (chainSafetyRunningRef.current) {
+      chainSafetyPendingRef.current = true;
+      return;
+    }
+    chainSafetyRunningRef.current = true;
+    try {
+      const [snapC, snapPlus] = await Promise.all([
+        invoke<WalletSnapshot>("load_wallet", { variant: "wots-c" }),
+        invoke<WalletSnapshot>("load_wallet", { variant: "wots-plus" }),
+      ]);
+      const targets: { info: VaultInfo; dep: DeploymentConfig }[] = [];
+      for (const info of [...snapC.vaults, ...snapPlus.vaults]) {
+        if (!info.restoredFromBackup || !info.hasSecretKey) continue; // native local vaults never restricted
+        const dep = deployments.find(
+          (d) => d.network === selectedNetwork && (d.variant ?? "wots-c") === info.variant,
+        );
+        if (dep && !info.chainUnverified && (info.chainVerifiedScriptIds ?? []).includes(scriptIdOfDeployment(dep))) {
+          continue; // already online-verified on this exact lock script
+        }
+        // Only verify vaults on the currently selected network; others stay quarantined
+        // (never cleared from an unrelated network's empty chain history) until checked there.
+        if (dep) targets.push({ info, dep });
+      }
+      if (targets.length === 0) return;
+
+      setBusyAction((prev) => prev ?? t.guard.chainSafetyChecking);
+      const clients = new Map<string, ccc.ClientPublicTestnet>();
+      for (const { dep } of targets) {
+        if (!clients.has(dep.network)) {
+          clients.set(dep.network, await createNetworkClient(dep));
+        }
+      }
+
+      const observations: VaultChainObservation[] = new Array(targets.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const idx = cursor++;
+          const { info, dep } = targets[idx];
+          try {
+            const c = clients.get(dep.network)!;
+            const lockScript = buildVaultLockScript(info.lockArgsHex, dep);
+            observations[idx] = await fetchVaultChainSafetyObservation(
+              c,
+              lockScript,
+              info.lockArgsHex,
+              scriptIdOfDeployment(dep),
+            );
+          } catch {
+            // RPC failure / offline: report chainChecked=false so Rust keeps key quarantined.
+            observations[idx] = {
+              lockArgsHex: info.lockArgsHex,
+              scriptId: scriptIdOfDeployment(dep),
+              chainChecked: false,
+              liveCellCount: 0,
+              historyTxCount: 0,
+              spendTxCount: 0,
+              firstSpendTxHash: null,
+            };
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(4, targets.length) }, () => worker()),
+      );
+
+      const report = await invoke<ChainSafetyReport>("apply_chain_safety_observations", {
+        observations,
+      });
+
+      // Guard against publishing stale wallet/notice for a network/variant the user switched away from.
+      if (
+        selectionRef.current.selectedNetwork !== selectedNetwork ||
+        selectionRef.current.selectedVariant !== selectedVariant
+      ) {
+        return;
+      }
+
+      if (
+        selectionRef.current.selectedNetwork !== selectedNetwork ||
+        selectionRef.current.selectedVariant !== selectedVariant
+      ) {
+        return;
+      }
+      const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
+        variant: selectedVariant,
+      });
+      if (
+        selectionRef.current.selectedNetwork !== selectedNetwork ||
+        selectionRef.current.selectedVariant !== selectedVariant
+      ) {
+        return;
+      }
+      setWallet(freshWallet);
+      if (activeDeployment && client) {
+        await syncChain(
+          freshWallet,
+          activeDeployment,
+          client,
+          feePayerPrivKey,
+          () =>
+            selectionRef.current.selectedNetwork === selectedNetwork &&
+            selectionRef.current.selectedVariant === selectedVariant,
+        ).catch(() => {});
+      }
+      await refreshGuardStatus();
+
+      if (report.wipedOnChainLockArgs.length > 0) {
+        setNotice({
+          kind: "err",
+          text: t.guard.chainSafetyWipedWarn(report.wipedOnChainLockArgs.length),
+        });
+      } else if (report.verifiedActiveCount > 0) {
+        setNotice({ kind: "ok", text: t.guard.chainSafetyCheckedOk });
+      } else if (report.quarantinedCount > 0) {
+        setNotice({
+          kind: "err",
+          text: t.guard.chainSafetyQuarantinedWarn(report.quarantinedCount),
+        });
+      }
+    } catch (err) {
+      setNotice({ kind: "err", text: String(err) });
+    } finally {
+      chainSafetyRunningRef.current = false;
+      setBusyAction((prev) => (prev === t.guard.chainSafetyChecking ? null : prev));
+      if (chainSafetyPendingRef.current) {
+        chainSafetyPendingRef.current = false;
+        void runChainSafetyRef.current();
+      }
+    }
+  }, [
+    previewMode,
+    deployments,
+    selectedNetwork,
+    selectedVariant,
+    activeDeployment,
+    client,
+    feePayerPrivKey,
+    syncChain,
+    refreshGuardStatus,
+    t.guard.chainSafetyChecking,
+    t.guard.chainSafetyCheckedOk,
+    t.guard.chainSafetyQuarantinedWarn,
+    t.guard.chainSafetyWipedWarn,
+  ]);
+
+  runChainSafetyRef.current = runChainSafetyCheck;
+
+  useEffect(() => {
+    if (previewMode || !keystoreStatus?.unlocked || deployments.length === 0) return;
+    void runChainSafetyRef.current();
+  }, [
+    previewMode,
+    keystoreStatus?.unlocked,
+    deployments.length,
+    selectedNetwork,
+    activeDeployment?.codeHash,
+  ]);
 
   useEffect(() => {
     if (!previewMode) return;
@@ -397,7 +596,7 @@ export function App() {
         if (cancelled) return;
         setClient(ckbClient);
         setWallet(snap);
-        await syncChain(snap, activeDeployment, ckbClient, feePayerPrivKey);
+        await syncChain(snap, activeDeployment, ckbClient, feePayerPrivKey, () => !cancelled);
         await refreshGuardStatus();
         if (!cancelled) setNotice(null);
       } catch (err) {
@@ -547,17 +746,57 @@ export function App() {
       return;
     }
     if (!activeDeployment || !client) return;
+    const reqNet = selectedNetwork;
+    const reqVar = selectedVariant;
+    const reqIndex = selectedIndex;
+    const stillCurrent = () =>
+      selectionRef.current.selectedNetwork === reqNet &&
+      selectionRef.current.selectedVariant === reqVar;
+    const stillSameVault = () => stillCurrent() && selectionRef.current.selectedIndex === reqIndex;
     try {
       setBusyAction(t.messages.syncingChain);
       const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
-        variant: selectedVariant,
+        variant: reqVar,
       });
+      if (!stillCurrent()) return;
       setWallet(freshWallet);
-      await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
+      await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey, stillCurrent);
       if (selectedVault?.burnRecord?.txHash) {
         const st = await getTxStatus(client, selectedVault.burnRecord.txHash);
-        setBurnedTxStatus(st);
+        if (stillSameVault()) setBurnedTxStatus(st);
       }
+      if (stillCurrent()) await runChainSafetyCheck();
+    } catch (err) {
+      setNotice({ kind: "err", text: String(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Explicit per-vault + per-script confirmation for restored keys after online check passes.
+  const handleConfirmRestoredVaultChainStatus = async () => {
+    if (!selectedVault || !activeDeployment || previewMode) return;
+    const la = selectedVault.lockArgsHex.toLowerCase();
+    const sid = scriptIdOfDeployment(activeDeployment);
+    const reqNet = selectedNetwork;
+    const reqVar = selectedVariant;
+    const stillCurrent = () =>
+      selectionRef.current.selectedNetwork === reqNet &&
+      selectionRef.current.selectedVariant === reqVar;
+    try {
+      setBusyAction(t.messages.syncingChain);
+      await invoke<number>("confirm_restored_vaults_chain_status", {
+        lockArgsHex: [la],
+        scriptId: sid,
+      });
+      const freshWallet = await invoke<WalletSnapshot>("load_wallet", { variant: reqVar });
+      if (!stillCurrent()) return;
+      setWallet(freshWallet);
+      if (client) {
+        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey, stillCurrent).catch(() => {});
+      }
+      setSendApproveSession(null);
+      setNotice({ kind: "ok", text: t.guard.restoredChainConfirmedOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
     } finally {
@@ -1203,6 +1442,7 @@ export function App() {
           destination: destAddress.trim(),
           amountShannons: prep.outputShannons.toString(),
           feeShannons: feeForQr,
+          scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
         });
         setSendApproveSession(approveSession);
       } else {
@@ -1371,6 +1611,7 @@ export function App() {
           prepared.sighashMode === "partial" ? Number(initFee) : Number(prepared.feeShannons),
         guardApprovalCode: guardStatus?.paired ? sendApproveCode : null,
         preparedTxJson,
+        scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
       });
 
       if (prepared.sighashMode === "partial") {
@@ -1636,16 +1877,7 @@ export function App() {
   const handleExportBackup = async () => {
     const filename = `woov-backup-${new Date().toISOString().slice(0, 10)}.woov`;
     const payload = previewMode
-      ? JSON.stringify(
-          {
-            format: "woov-keystore",
-            version: 1,
-            kdf: { algorithm: "argon2id", mCost: 65536, tCost: 3, pCost: 1, saltB64: "preview" },
-            cipher: "aes-256-gcm",
-            nonceB64: "preview",
-            ciphertextB64: "PREVIEW_ENCRYPTED_KEYSTORE_BLOB",
-          },
-          null,
+      ? JSON.stringify(previewGuard.baseEnvelope, null,
           2,
         )
       : await invoke<string>("export_encrypted_backup").catch((err) => {
@@ -1710,6 +1942,7 @@ export function App() {
         }
       }
       await refreshGuardStatus();
+      void runChainSafetyRef.current();
       setNotice({ kind: "ok", text: t.auth.importedOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
@@ -3175,6 +3408,17 @@ export function App() {
                             "noopener,noreferrer",
                           );
                         } else {
+                          const u = window.location;
+                          if (
+                            !previewMode &&
+                            !("__TAURI_INTERNALS__" in window) &&
+                            (u.protocol === "http:" || u.protocol === "https:")
+                          ) {
+                            openExternalUrl(`${u.origin}${u.pathname}?mode=guard`);
+                          }
+                          document
+                            .getElementById("woov-companion-guide")
+                            ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
                           setNotice({ kind: "ok", text: t.guard.companionUrlHint });
                         }
                       }}
@@ -3215,6 +3459,64 @@ export function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Companion phone-page guide: explains system camera limitation, HTTPS, and flow */}
+                {(() => {
+                  const trimmedUrl = companionUrlInput.trim();
+                  const isUsableUrl =
+                    /^https:\/\/.+/i.test(trimmedUrl) ||
+                    /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(trimmedUrl);
+                  return (
+                    <div className="companion-guide-box" id="woov-companion-guide">
+                      <strong>{t.guard.companionGuideTitle}</strong>
+                      <div className="ok-setting-label">
+                        <span>{t.guard.companionUrlLabel}</span>
+                        <div className="companion-url-row">
+                          <input
+                            className="ok-input ok-input-sm mono"
+                            style={{ flex: 1, minWidth: 240 }}
+                            type="text"
+                            placeholder="https://your-host/?mode=guard"
+                            value={companionUrlInput}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setCompanionUrlInput(v);
+                              try {
+                                localStorage.setItem("woov-guard-companion-url", v);
+                              } catch {
+                                // ignore storage failure for non-critical URL pref
+                              }
+                            }}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                          {isUsableUrl && (
+                            <CopyButton
+                              value={trimmedUrl}
+                              label={t.guard.copyCompanionUrlBtn}
+                              copiedLabel={t.common.copied}
+                              compact
+                            />
+                          )}
+                        </div>
+                        {!isUsableUrl && (
+                          <span className="ok-row-sub">{t.guard.companionUrlUnconfiguredHint}</span>
+                        )}
+                      </div>
+                      <div className="ok-inline-info">
+                        <span>{t.guard.companionWhyNotCamera}</span>
+                      </div>
+                      <ul className="companion-guide-steps">
+                        <li>{t.guard.companionStep1}</li>
+                        <li>{t.guard.companionStep2}</li>
+                        <li>{t.guard.companionStep3}</li>
+                        <li>{t.guard.companionStep4}</li>
+                      </ul>
+                      <p className="muted" style={{ margin: 0, fontSize: 11.5, lineHeight: 1.5 }}>
+                        {t.guard.companionHttpsNote}
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 {(guardStatus.paired ||
                   guardStatus.needsHandover ||
@@ -3639,44 +3941,87 @@ export function App() {
 
                   <div className="ok-warn-strip">{t.send.burnWarning(selectedVault.index)}</div>
 
+                  {selectedVault.restoredFromBackup &&
+                    activeDeployment &&
+                    !(selectedVault.chainVerifiedScriptIds ?? []).includes(scriptIdOfDeployment(activeDeployment)) && (
+                    <div className="ok-inline-info" role="alert">
+                      <span>{t.guard.chainUnverifiedWarn}</span>
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-secondary"
+                        disabled={!!busyAction}
+                        onClick={() => void handleRefresh()}
+                      >
+                        {t.guard.lostPhoneVerifyChainBtn}
+                      </button>
+                    </div>
+                  )}
+
+                  {selectedVault.restoredFromBackup &&
+                    activeDeployment &&
+                    (selectedVault.chainVerifiedScriptIds ?? []).includes(scriptIdOfDeployment(activeDeployment)) &&
+                    !(selectedVault.chainConfirmedScriptIds ?? []).includes(scriptIdOfDeployment(activeDeployment)) && (
+                    <div className="ok-inline-info" style={{ borderColor: "rgba(245, 165, 36, 0.6)" }}>
+                      <span>{t.guard.restoredChainConfirmHint}</span>
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-amber"
+                        disabled={!!busyAction}
+                        onClick={() => void handleConfirmRestoredVaultChainStatus()}
+                      >
+                        {t.guard.restoredChainConfirmBtn}
+                      </button>
+                    </div>
+                  )}
+
                   {guardStatus?.paired && sendApproveSession && (
-                    <div className="guard-send-box">
-                      <div className="guard-send-head">
-                        <span className="ok-badge ok-badge-funded">
-                          <Smartphone size={11} />
-                          {t.guard.sendApproveTitle}
-                        </span>
-                        <CopyButton
-                          value={sendApproveSession.uri}
-                          label={t.guard.copyUriBtn}
-                          copiedLabel={t.common.copied}
-                          compact
-                        />
-                      </div>
-                      <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
-                      <div className="guard-send-body">
-                        <QrCodeBox
-                          value={sendApproveSession.uri}
-                          size={156}
-                          label="Mobile Guard Approve QR"
-                        />
-                        <div className="guard-send-input-col">
-                          <label className="ok-label-row">
-                            <span>{t.guard.codeInputLabel}</span>
-                          </label>
-                          <input
-                            className="ok-input mono guard-code-input"
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={9}
-                            placeholder={t.guard.sendApproveInputPlaceholder}
-                            value={sendApproveCode}
-                            onChange={(e) => setSendApproveCode(e.target.value)}
+                    <ErrorBoundary
+                      title={t.guard.qrPanelErrorTitle}
+                      dismissLabel={t.common.close}
+                      onDismiss={() => setSendApproveSession(null)}
+                    >
+                      <div className="guard-send-box">
+                        <div className="guard-send-head">
+                          <span className="ok-badge ok-badge-funded">
+                            <Smartphone size={11} />
+                            {t.guard.sendApproveTitle}
+                          </span>
+                          <CopyButton
+                            value={sendApproveSession.uri}
+                            label={t.guard.copyUriBtn}
+                            copiedLabel={t.common.copied}
+                            compact
                           />
-                          <span className="ok-row-sub">{t.guard.sendApproveRequiredHint}</span>
+                        </div>
+                        <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
+                        <div className="guard-send-body">
+                          <QrCodeBox
+                            value={sendApproveSession.uri}
+                            size={336}
+                            label="Mobile Guard Approve QR"
+                            copyLabel={t.guard.copyUriBtn}
+                            copiedLabel={t.common.copied}
+                            errorTitle={t.guard.qrTooBigTitle}
+                            errorHint={t.guard.qrTooBigHint}
+                          />
+                          <div className="guard-send-input-col">
+                            <label className="ok-label-row">
+                              <span>{t.guard.codeInputLabel}</span>
+                            </label>
+                            <input
+                              className="ok-input mono guard-code-input"
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={9}
+                              placeholder={t.guard.sendApproveInputPlaceholder}
+                              value={sendApproveCode}
+                              onChange={(e) => setSendApproveCode(e.target.value)}
+                            />
+                            <span className="ok-row-sub">{t.guard.sendApproveRequiredHint}</span>
+                          </div>
                         </div>
                       </div>
-                    </div>
+                    </ErrorBoundary>
                   )}
 
                   <HoldToSignButton
@@ -3897,6 +4242,12 @@ export function App() {
           aria-label="Mobile Guard QR"
         >
           <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
+            <ErrorBoundary
+              resetKey={guardModal.session.uri}
+              title={t.guard.qrPanelErrorTitle}
+              dismissLabel={t.common.close}
+              onDismiss={() => setGuardModal(null)}
+            >
             <div className="ok-sheet-head">
               <h2 className="ok-sheet-title">
                 {guardModal.kind === "pair" && t.guard.modalPairTitle}
@@ -3941,8 +4292,12 @@ export function App() {
             <div className="ok-qr-center">
               <QrCodeBox
                 value={guardModal.session.uri}
-                size={220}
+                size={356}
                 label={`Mobile Guard ${guardModal.kind.toUpperCase()} QR`}
+                copyLabel={t.guard.copyUriBtn}
+                copiedLabel={t.common.copied}
+                errorTitle={t.guard.qrTooBigTitle}
+                errorHint={t.guard.qrTooBigHint}
               />
               <div className="ok-row-right">
                 <span className="ok-badge ok-badge-muted num-tabular">
@@ -3999,6 +4354,7 @@ export function App() {
                 </button>
               )}
             </form>
+            </ErrorBoundary>
           </div>
         </div>
       )}

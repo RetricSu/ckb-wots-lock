@@ -1,42 +1,56 @@
 import { useMemo } from "react";
-import QRCode from "qrcode";
+import { AlertTriangle } from "lucide-react";
+import { buildQrSvgPath } from "../qrUtils";
+import { CopyButton } from "./CopyButton";
 
 interface QrCodeBoxProps {
   value: string;
   size?: number;
   label?: string;
+  copyLabel?: string;
+  copiedLabel?: string;
+  errorTitle?: string;
+  errorHint?: string;
 }
 
 export function QrCodeBox({
   value,
   size = 176,
   label = "Vault Address QR Code",
+  copyLabel = "Copy URI",
+  copiedLabel = "Copied",
+  errorTitle = "QR code exceeds single-image capacity",
+  errorHint = "Use Copy URI and paste it into Mobile Guard's manual URI box instead.",
 }: QrCodeBoxProps) {
-  const qr = useMemo(() => {
-    const model = QRCode.create(value || "ckb", { errorCorrectionLevel: "M" });
-    const count = model.modules.size;
-    const data = model.modules.data;
-    const segments: string[] = [];
+  const qr = useMemo(() => buildQrSvgPath(value), [value]);
+  const quiet = 2;
+  const viewSize = qr.ok ? qr.count + quiet * 2 : 0;
 
-    for (let r = 0; r < count; r++) {
-      for (let c = 0; c < count; c++) {
-        if (data[r * count + c]) {
-          segments.push(`M${c},${r}h1v1h-1z`);
-        }
-      }
-    }
-
-    return {
-      count,
-      path: segments.join(""),
-    };
-  }, [value]);
-
-  const quiet = 1;
-  const viewSize = qr.count + quiet * 2;
+  if (!qr.ok) {
+    return (
+      <div
+        className="qr-frame qr-frame-error"
+        style={{ width: size, maxWidth: "100%", minHeight: Math.min(size, 240) }}
+        role="alert"
+      >
+        <AlertTriangle size={24} />
+        <strong>{errorTitle}</strong>
+        <span className="qr-frame-error-hint">{errorHint}</span>
+        <span className="qr-frame-error-detail mono">{qr.error}</span>
+        <CopyButton
+          value={value}
+          label={copyLabel}
+          copiedLabel={copiedLabel}
+        />
+      </div>
+    );
+  }
 
   return (
-    <div className="qr-frame" style={{ width: size, height: size }}>
+    <div
+      className="qr-frame"
+      style={{ width: size, maxWidth: "100%", aspectRatio: "1 / 1" }}
+    >
       <svg
         width="100%"
         height="100%"

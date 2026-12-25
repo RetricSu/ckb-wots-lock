@@ -9,6 +9,7 @@ import type {
   WalletSnapshot,
 } from "./types";
 import {
+  GUARD_PROTOCOL_VERSION,
   buildApproveQrAuthMessage,
   buildBackupQrAuthMessage,
   buildBurnQrAuthMessage,
@@ -445,14 +446,13 @@ export async function previewBeginPairing(
   const digestHex = await computeKeystoreDigestHex(st.baseEnvelope);
   const rev = Math.max(st.revision, 1);
   const uri = encodeGuardUri("pair", {
-    v: 1,
+    v: GUARD_PROTOCOL_VERSION,
     deviceId: st.deviceId,
     deviceName: st.deviceName,
     pairingSecretHex: secretHex,
     rev,
     kdfSaltB64: st.kdfSaltB64,
     keystoreDigestHex: digestHex,
-    inlineEnvelope: st.baseEnvelope,
   });
   const nextState: PreviewGuardInternalState = {
     ...st,
@@ -468,7 +468,7 @@ export async function previewBeginPairing(
       uri,
       revision: rev,
       digestHex,
-      inlineEnvelopeIncluded: true,
+      inlineEnvelopeIncluded: false,
     },
   };
 }
@@ -514,7 +514,7 @@ export async function previewGetBackupQr(
   let patch = st.pendingPatches[key];
   if (!patch) {
     const nonce = new Uint8Array(12);
-    const cipher = new Uint8Array(96);
+    const cipher = new Uint8Array(81);
     globalThis.crypto.getRandomValues(nonce);
     globalThis.crypto.getRandomValues(cipher);
     const nonceB64 = bytesToBase64(nonce);
@@ -537,12 +537,16 @@ export async function previewGetBackupQr(
     };
   }
   const basePayload: GuardBackupPayload = {
-    v: 1,
+    v: GUARD_PROTOCOL_VERSION,
     deviceId: st.deviceId,
-    deviceName: st.deviceName,
     rev: st.revision,
-    kdfSaltB64: st.kdfSaltB64,
-    ...patch,
+    variant: patch.variant,
+    index: patch.index,
+    lockArgsHex: patch.lockArgsHex,
+    createdAtUnix: patch.createdAtUnix,
+    nonceB64: patch.nonceB64,
+    patchCipherB64: patch.patchCipherB64,
+    contentHashHex: patch.contentHashHex,
   };
   const authTagHex = await computeQrAuthTagHex(
     st.activePairingSecretHex,
@@ -609,9 +613,8 @@ export async function previewBuildApproveQr(
     throw new Error("Mobile Guard is not paired");
   }
   const basePayload: GuardApprovePayload = {
-    v: 1,
+    v: GUARD_PROTOCOL_VERSION,
     deviceId: st.deviceId,
-    deviceName: st.deviceName,
     rev: st.revision,
     variant: vault.variant,
     index: vault.index,
@@ -648,20 +651,18 @@ export async function previewBuildBurnQr(
     throw new Error("Cannot sync burn receipt before transaction broadcast completes");
   }
   const tombNonce = new Uint8Array(12);
-  const tombCipher = new Uint8Array(48);
+  const tombCipher = new Uint8Array(21);
   globalThis.crypto.getRandomValues(tombNonce);
   globalThis.crypto.getRandomValues(tombCipher);
   const tombstoneNonceB64 = bytesToBase64(tombNonce);
   const tombstoneCipherB64 = bytesToBase64(tombCipher);
   const basePayload: GuardBurnPayload = {
-    v: 1,
+    v: GUARD_PROTOCOL_VERSION,
     deviceId: st.deviceId,
     rev: st.revision,
     variant: vault.variant,
     index: vault.index,
     lockArgsHex: vault.lockArgsHex.toLowerCase(),
-    pkRootHex: vault.pkRootHex,
-    pubSeedHex: vault.pubSeedHex,
     createdAtUnix: vault.burnRecord.signedAtUnix,
     tombstoneNonceB64,
     tombstoneCipherB64,
@@ -692,7 +693,7 @@ export async function previewBeginHandover(
   const secretHex = randomHexBytes(32);
   const digestHex = await computeKeystoreDigestHex(st.baseEnvelope);
   const uri = encodeGuardUri("handover", {
-    v: 1,
+    v: GUARD_PROTOCOL_VERSION,
     newDeviceId: st.deviceId,
     newDeviceName: st.deviceName,
     newPairingSecretHex: secretHex,
