@@ -164,3 +164,4 @@ git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0
 - Mobile Guard Architecture & Protocol: [`docs/mobile-guard.md`](docs/mobile-guard.md)
 - Block Capacity, Cycles & Mobile Guard Backup Benchmark (实测报告): [`docs/capacity-benchmark.md`](docs/capacity-benchmark.md)
 - Plain-Language Block Capacity Summary (人话版链上容量报告): [`docs/block-benchmark-plain.md`](docs/block-benchmark-plain.md)
+- Product & Security Design Review (产品与安全设计评审报告): [`docs/product-security-review.md`](docs/product-security-review.md)
