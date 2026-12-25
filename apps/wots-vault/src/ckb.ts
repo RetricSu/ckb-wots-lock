@@ -6,6 +6,7 @@ import type {
   FrozenInputRef,
   SighashMode,
   TxOnChainStatus,
+  VaultChainObservation,
   VaultChainStatus,
   VaultVariant,
 } from "./types";
@@ -130,6 +131,51 @@ export async function fetchVaultChainStatus(
       historyTxHashes,
     },
     liveCells,
+  };
+}
+
+export async function fetchVaultChainSafetyObservation(
+  client: ccc.Client,
+  lockScript: ccc.Script,
+  lockArgsHex: string,
+  scriptId: string,
+): Promise<VaultChainObservation> {
+  let historyTxCount = 0;
+  let spendTxCount = 0;
+  let firstSpendTxHash: string | null = null;
+  for await (const txRec of client.findTransactionsByLock(
+    lockScript,
+    null,
+    true,
+    "desc",
+    50,
+  )) {
+    historyTxCount++;
+    const cells = (txRec as { cells?: { isInput: boolean }[] }).cells;
+    const validHash = /^0x[0-9a-fA-F]{64}$/.test(String(txRec.txHash));
+    const spentByLock =
+      validHash && Array.isArray(cells) && cells.some((c) => Boolean(c.isInput));
+    if (spentByLock) {
+      spendTxCount++;
+      if (!firstSpendTxHash) firstSpendTxHash = String(txRec.txHash);
+    }
+  }
+
+  // Query live cells after history; positive spend input proof (not absence of live cells)
+  // is the ONLY trigger for secret erasure in keystore, so read-order races cannot wipe keys.
+  let liveCellCount = 0;
+  for await (const _cell of client.findCellsByLock(lockScript, null, true)) {
+    liveCellCount++;
+  }
+
+  return {
+    lockArgsHex,
+    scriptId,
+    chainChecked: true,
+    liveCellCount,
+    historyTxCount,
+    spendTxCount,
+    firstSpendTxHash,
   };
 }
 

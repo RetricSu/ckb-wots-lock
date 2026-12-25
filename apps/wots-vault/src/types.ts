@@ -45,6 +45,26 @@ export interface VaultInfo {
   hasSecretKey: boolean;
   backupConfirmed?: boolean;
   burnRecord: BurnRecord | null;
+  chainUnverified?: boolean;
+  restoredFromBackup?: boolean;
+  chainVerifiedScriptIds?: string[];
+  chainConfirmedScriptIds?: string[];
+}
+
+export interface VaultChainObservation {
+  lockArgsHex: string;
+  scriptId: string;
+  chainChecked: boolean;
+  liveCellCount: number;
+  historyTxCount: number;
+  spendTxCount: number;
+  firstSpendTxHash: string | null;
+}
+
+export interface ChainSafetyReport {
+  wipedOnChainLockArgs: string[];
+  verifiedActiveCount: number;
+  quarantinedCount: number;
 }
 
 export interface WalletSnapshot {

@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { MobileGuardApp } from "./components/MobileGuardApp";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./styles.css";
 
 function isMobileGuardMode(): boolean {
@@ -15,6 +16,8 @@ function isMobileGuardMode(): boolean {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    {isMobileGuardMode() ? <MobileGuardApp /> : <App />}
+    <ErrorBoundary title="WOOV UI recovered from an unexpected error">
+      {isMobileGuardMode() ? <MobileGuardApp /> : <App />}
+    </ErrorBoundary>
   </StrictMode>,
 );

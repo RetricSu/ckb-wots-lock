@@ -10,9 +10,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 use vault::{
-    BurnReceiptUpdate, BurnRecord, ChainInspection, DualChainInspection, FrozenInputRef,
-    SighashModeArg, SignRequest, SignVaultResult, VaultVariant, WalletSnapshot, decode_hex_32,
-    encode_0x, inspect_message,
+    BurnReceiptUpdate, BurnRecord, ChainInspection, ChainSafetyReport, DualChainInspection,
+    FrozenInputRef, SighashModeArg, SignRequest, SignVaultResult, VaultChainObservation,
+    VaultVariant, WalletSnapshot, decode_hex_32, encode_0x, inspect_message,
 };
 
 struct AppState {
@@ -137,6 +137,37 @@ fn parse_variant_opt(variant: Option<String>) -> Result<VaultVariant, String> {
     }
 }
 
+/// Enforces fail-closed post-restore rules for restored secrets (`restored_from_backup == true`).
+/// Native local vaults (`restored_from_backup == false`) are never restricted by this guard.
+///
+/// A restored secret signs on `script_id` ONLY when that EXACT script is BOTH online-verified
+/// (`chain_verified_script_ids`) AND explicitly confirmed by the user (`chain_confirmed_script_ids`).
+/// Confirming script A never authorizes script B, and confirming vault A never authorizes vault B.
+fn ensure_entry_chain_cleared(
+    entry: &keystore::VaultEntry,
+    script_id: Option<&str>,
+) -> Result<(), String> {
+    if !entry.restored_from_backup {
+        return Ok(());
+    }
+    let s = script_id.unwrap_or("");
+    if entry.chain_unverified || s.is_empty() {
+        return Err(format!(
+            "Vault #{} restored secret key is isolated pending online chain check and explicit per-vault confirmation on this network — connect to CKB RPC, run chain sync, and confirm chain status before signing.",
+            entry.index
+        ));
+    }
+    let verified = entry.chain_verified_script_ids.iter().any(|v| v == s);
+    let confirmed = entry.chain_confirmed_script_ids.iter().any(|v| v == s);
+    if !verified || !confirmed {
+        return Err(format!(
+            "Vault #{} restored key is not explicitly confirmed for this network/script (verified={}, confirmed={}) — verify and confirm chain status on this network before signing.",
+            entry.index, verified, confirmed
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_deployments() -> Result<Vec<DeploymentConfig>, String> {
     read_all_deployments()
@@ -197,12 +228,18 @@ fn unlock_keystore(
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let (store, env_meta) = UnlockedKeystore::unlock_with_meta(&state.keystore_path, &passphrase)?;
+    let now = now_unix();
     guard_st.reconcile_with_unlocked_keystore(
         &state.device_state_path,
         &store,
         env_meta.as_ref(),
-        now_unix(),
+        now,
     )?;
+    // Legacy keystores (e.g. upgraded from v0.2.2) may lack the outer `meta` header — backfill it.
+    if env_meta.is_none() {
+        let meta = guard_st.build_envelope_meta(store.total_vault_count(), now);
+        store.save_durable_with_meta(&state.keystore_path, Some(meta))?;
+    }
     *ks_guard = Some(store);
     Ok(KeystoreStatus {
         initialized: true,
@@ -294,6 +331,9 @@ fn import_encrypted_backup(
             store.bound_device_id().map(ToString::to_string),
         );
     }
+    // Fail-closed anti-resurrection quarantine: any secret key restored from a backup must pass
+    // an online on-chain spend check (apply_chain_safety_observations) before it can sign.
+    store.quarantine_restored_secrets_for_chain_check();
     store.save_durable_with_meta(&state.keystore_path, Some(meta))?;
     *ks_guard = Some(store);
     Ok(KeystoreStatus {
@@ -381,6 +421,7 @@ fn sign_vault_tx(
     fee_shannons: Option<u64>,
     guard_approval_code: Option<String>,
     prepared_tx_json: Option<String>,
+    script_id: Option<String>,
 ) -> Result<SignVaultResult, String> {
     let parsed_variant = parse_variant_opt(variant)?;
     let parsed_mode = match sighash_mode {
@@ -401,6 +442,7 @@ fn sign_vault_tx(
             "Vault #{index} shadow backup is not confirmed by Mobile Guard yet — complete Backup QR first."
         ));
     }
+    ensure_entry_chain_cleared(entry_summary, script_id.as_deref())?;
     if guard_st.paired {
         let code = guard_approval_code
             .as_deref()
@@ -608,6 +650,7 @@ fn get_sign_approval_qr(
     destination: String,
     amount_shannons: String,
     fee_shannons: String,
+    script_id: Option<String>,
 ) -> Result<GuardQrSession, String> {
     let parsed_variant = parse_variant_opt(variant)?;
     let parsed_mode = match sighash_mode {
@@ -626,6 +669,7 @@ fn get_sign_approval_qr(
     if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
         return Err(format!("Vault #{index} is already burned."));
     }
+    ensure_entry_chain_cleared(entry, script_id.as_deref())?;
     guard_st.build_approve_qr_session(
         parsed_variant,
         index,
@@ -771,6 +815,31 @@ fn reset_guard_for_lost_phone(
     guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)
 }
 
+#[tauri::command]
+fn confirm_restored_vaults_chain_status(
+    state: State<'_, AppState>,
+    lock_args_hex: Vec<String>,
+    script_id: String,
+) -> Result<usize, String> {
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
+    ks.confirm_restored_vaults_chain_status(&state.keystore_path, &lock_args_hex, &script_id, Some(meta))
+}
+
+#[tauri::command]
+fn apply_chain_safety_observations(
+    state: State<'_, AppState>,
+    observations: Vec<VaultChainObservation>,
+) -> Result<ChainSafetyReport, String> {
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
+    ks.apply_chain_safety_observations(&state.keystore_path, &observations, Some(meta))
+}
+
 fn resolve_keystore_path() -> PathBuf {
     if let Ok(custom) = std::env::var("WOOV_KEYSTORE_PATH") {
         return PathBuf::from(custom);
@@ -860,6 +929,8 @@ pub fn run() {
             begin_guard_handover,
             confirm_guard_handover,
             reset_guard_for_lost_phone,
+            apply_chain_safety_observations,
+            confirm_restored_vaults_chain_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -890,5 +961,54 @@ mod tests {
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("https://a\nb").is_err());
+    }
+
+    #[test]
+    fn test_chain_clearance_requires_both_verified_and_confirmed_for_exact_script() {
+        let entry = keystore::VaultEntry {
+            index: 0,
+            variant: VaultVariant::WotsC,
+            lock_args_hex: encode_0x(&[1u8; 32]),
+            pk_root_hex: encode_0x(&[2u8; 16]),
+            pub_seed_hex: encode_0x(&[3u8; 16]),
+            randomizer_hex: None,
+            sk_seed_hex: Some(encode_0x(&[4u8; 16])),
+            burn_record: None,
+            created_at_unix: 1,
+            backup_confirmed: true,
+            pending_backup_patch: None,
+            chain_unverified: true,
+            restored_from_backup: true,
+            chain_verified_script_ids: vec![],
+            chain_confirmed_script_ids: vec![],
+        };
+        assert!(ensure_entry_chain_cleared(&entry, Some("testnet|0xabc|type")).is_err());
+
+        // Native local vault (restored_from_backup == false) is NEVER restricted.
+        let native = keystore::VaultEntry {
+            chain_unverified: false,
+            restored_from_backup: false,
+            ..entry
+        };
+        assert!(ensure_entry_chain_cleared(&native, None).is_ok());
+
+        // Multi-script case: BOTH scripts A and B verified online, but ONLY A explicitly confirmed!
+        let restored = keystore::VaultEntry {
+            chain_unverified: false,
+            restored_from_backup: true,
+            chain_verified_script_ids: vec![
+                "testnet|0xabc|type".to_string(),
+                "testnet|0xdef|type".to_string(),
+            ],
+            chain_confirmed_script_ids: vec!["testnet|0xabc|type".to_string()],
+            ..native
+        };
+        assert!(ensure_entry_chain_cleared(&restored, Some("testnet|0xabc|type")).is_ok());
+        assert!(ensure_entry_chain_cleared(&restored, Some("testnet|0xdef|type")).is_err());
+        assert!(ensure_entry_chain_cleared(&restored, Some("devnet|0xabc|type")).is_err());
+        assert!(ensure_entry_chain_cleared(&restored, None).is_err());
+        // Even if both verified+confirmed flags set on A, a lingering chain_unverified blocks:
+        let still_quarantined = keystore::VaultEntry { chain_unverified: true, ..restored };
+        assert!(ensure_entry_chain_cleared(&still_quarantined, Some("testnet|0xabc|type")).is_err());
     }
 }

@@ -2,8 +2,10 @@ use crate::keystore::{
     EncryptedEnvelope, EncryptedVaultPatch, EnvelopeMetadata, UnlockedKeystore, VaultEntry,
     compact_burn_record_for_sync, write_atomic_secure,
 };
-use crate::vault::{BurnRecord, SighashModeArg, VaultVariant, decode_hex_32, encode_0x};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use crate::vault::{
+    BurnRecord, SighashModeArg, VaultVariant, decode_hex_32, encode_0x,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -13,8 +15,19 @@ use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const GUARD_URI_PREFIX: &str = "woov://guard/";
-pub const GUARD_PROTOCOL_VERSION: u32 = 1;
-pub const MAX_INLINE_ENVELOPE_BYTES: usize = 1600;
+pub const GUARD_PROTOCOL_VERSION: u32 = 2;
+/// Hard ceiling on generated `v: 2` guard URI byte length (far below EC-M 2,331B byte cap).
+pub const MAX_V2_GUARD_URI_BYTES: usize = 2200;
+
+const ACTION_CODE_PAIR: u8 = 1;
+const ACTION_CODE_BACKUP: u8 = 2;
+const ACTION_CODE_APPROVE: u8 = 3;
+const ACTION_CODE_BURN: u8 = 4;
+const ACTION_CODE_HANDOVER: u8 = 5;
+
+const AUTH_LABEL_BACKUP_V2: &[u8] = b"WOOV2_QR_BACKUP\0";
+const AUTH_LABEL_APPROVE_V2: &[u8] = b"WOOV2_QR_APPROVE\0";
+const AUTH_LABEL_BURN_V2: &[u8] = b"WOOV2_QR_BURN\0";
 
 /// RFC 2104 HMAC-SHA256 implemented directly over `sha2::Sha256`.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -135,31 +148,46 @@ pub fn sighash_mode_wire_str(mode: SighashModeArg) -> &'static str {
 
 /// Computes a full 256-bit HMAC-SHA256 origin authentication tag (`0x` + 64 lowercase hex chars)
 /// for PC -> Phone QR payloads (`BACKUP`, `APPROVE`, `BURN`).
-pub fn compute_qr_auth_tag_hex(
+pub fn compute_qr_auth_tag_bytes(
     pairing_secret_hex: &str,
-    canonical_msg: &str,
+    canonical_msg: &[u8],
 ) -> Result<String, String> {
     let secret = Zeroizing::new(decode_hex_32(pairing_secret_hex)?);
-    let tag = hmac_sha256(&*secret, canonical_msg.as_bytes());
+    let tag = hmac_sha256(&*secret, canonical_msg);
     Ok(encode_0x(&tag))
 }
 
 /// Constant-time verification of a 256-bit HMAC-SHA256 QR origin authentication tag.
-pub fn verify_qr_auth_tag_hex(
+pub fn verify_qr_auth_tag_bytes(
     pairing_secret_hex: &str,
-    canonical_msg: &str,
+    canonical_msg: &[u8],
     provided_tag_hex: &str,
 ) -> Result<bool, String> {
     let Ok(provided) = decode_hex_32(provided_tag_hex) else {
         return Ok(false);
     };
     let secret = Zeroizing::new(decode_hex_32(pairing_secret_hex)?);
-    let expected = hmac_sha256(&*secret, canonical_msg.as_bytes());
+    let expected = hmac_sha256(&*secret, canonical_msg);
     let mut diff = 0u8;
     for (a, b) in provided.iter().zip(expected.iter()) {
         diff |= a ^ b;
     }
     Ok(diff == 0)
+}
+
+pub fn compute_qr_auth_tag_hex(
+    pairing_secret_hex: &str,
+    canonical_msg: &str,
+) -> Result<String, String> {
+    compute_qr_auth_tag_bytes(pairing_secret_hex, canonical_msg.as_bytes())
+}
+
+pub fn verify_qr_auth_tag_hex(
+    pairing_secret_hex: &str,
+    canonical_msg: &str,
+    provided_tag_hex: &str,
+) -> Result<bool, String> {
+    verify_qr_auth_tag_bytes(pairing_secret_hex, canonical_msg.as_bytes(), provided_tag_hex)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,14 +313,309 @@ pub fn default_device_name() -> String {
     "WOOV Desktop".to_string()
 }
 
-pub fn encode_guard_uri<T: Serialize>(action: &str, payload: &T) -> Result<String, String> {
-    let json = serde_json::to_vec(payload)
-        .map_err(|e| format!("failed serializing guard payload: {e}"))?;
-    let encoded = URL_SAFE_NO_PAD.encode(json);
-    Ok(format!("{GUARD_URI_PREFIX}{action}?p={encoded}"))
+// ---------------------------------------------------------------------------
+// Compact canonical binary primitives for WOOV Guard protocol v2
+// ---------------------------------------------------------------------------
+
+fn put_u16le(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
 }
 
-pub fn decode_guard_uri<T: for<'de> Deserialize<'de>>(
+fn put_u32le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64le(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bytes_u8(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let len = u8::try_from(bytes.len()).map_err(|_| "byte slice exceeds u8 length".to_string())?;
+    out.push(len);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_bytes_u16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let len = u16::try_from(bytes.len()).map_err(|_| "byte slice exceeds u16 length".to_string())?;
+    put_u16le(out, len);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_str16(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    put_bytes_u16(out, s.as_bytes())
+}
+
+fn put_device_id(out: &mut Vec<u8>, device_id: &str) -> Result<(), String> {
+    if device_id.is_empty() {
+        return Err("device_id cannot be empty".into());
+    }
+    if device_id.len() == 36
+        && device_id.starts_with("dev_")
+        && let Ok(raw) = hex::decode(&device_id[4..])
+        && raw.len() == 16
+    {
+        out.push(0x00);
+        out.extend_from_slice(&raw);
+        return Ok(());
+    }
+    out.push(0x01);
+    put_str16(out, device_id)
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "guard binary offset overflow".to_string())?;
+        if end > self.buf.len() {
+            return Err("truncated WOOV Guard v2 binary payload".into());
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16le(&mut self) -> Result<u16, String> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn u32le(&mut self) -> Result<u32, String> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn u64le(&mut self) -> Result<u64, String> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn str16(&mut self) -> Result<String, String> {
+        let len = usize::from(self.u16le()?);
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(|s| s.to_string())
+            .map_err(|_| "invalid UTF-8 string in guard binary payload".to_string())
+    }
+
+    fn bytes_u8(&mut self) -> Result<&'a [u8], String> {
+        let len = usize::from(self.u8()?);
+        self.take(len)
+    }
+
+    fn bytes_u16(&mut self) -> Result<&'a [u8], String> {
+        let len = usize::from(self.u16le()?);
+        self.take(len)
+    }
+
+    fn device_id(&mut self) -> Result<String, String> {
+        match self.u8()? {
+            0x00 => Ok(format!("dev_{}", hex::encode(self.take(16)?))),
+            0x01 => {
+                let s = self.str16()?;
+                if s.is_empty() {
+                    return Err("device_id cannot be empty".into());
+                }
+                Ok(s)
+            }
+            tag => Err(format!("invalid device_id encoding tag: {tag}")),
+        }
+    }
+
+    fn bytes32_hex(&mut self) -> Result<String, String> {
+        Ok(encode_0x(self.take(32)?))
+    }
+
+    fn decimal_str(&mut self) -> Result<String, String> {
+        let raw = self.bytes_u8()?;
+        if raw.len() > 32 || (!raw.is_empty() && raw[0] == 0) {
+            return Err("non-canonical decimal byte encoding in guard payload".into());
+        }
+        Ok(be_bytes_to_decimal_str(raw))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.pos != self.buf.len() {
+            return Err(format!(
+                "trailing bytes in WOOV Guard v2 binary payload ({} extra bytes)",
+                self.buf.len() - self.pos
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn decimal_str_to_be_bytes(s: &str) -> Result<Vec<u8>, String> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid non-negative decimal integer: '{s}'"));
+    }
+    let mut digits: Vec<u8> = t.trim_start_matches('0').bytes().map(|b| b - b'0').collect();
+    if digits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out_le = Vec::new();
+    while !digits.is_empty() {
+        let mut rem = 0u32;
+        let mut next: Vec<u8> = Vec::with_capacity(digits.len());
+        for d in digits {
+            let cur = rem * 10 + u32::from(d);
+            let q = cur / 256;
+            rem = cur % 256;
+            if q > 0 || !next.is_empty() {
+                next.push(q as u8);
+            }
+        }
+        out_le.push(rem as u8);
+        digits = next;
+    }
+    out_le.reverse();
+    if out_le.len() > 32 {
+        return Err("decimal value exceeds 256-bit range".into());
+    }
+    Ok(out_le)
+}
+
+fn be_bytes_to_decimal_str(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "0".to_string();
+    }
+    let mut digits: Vec<u8> = vec![0];
+    for &b in bytes {
+        let mut carry = u32::from(b);
+        for d in digits.iter_mut().rev() {
+            let v = u32::from(*d) * 256 + carry;
+            *d = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            digits.insert(0, (carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    while digits.len() > 1 && digits[0] == 0 {
+        digits.remove(0);
+    }
+    digits.iter().map(|d| char::from(b'0' + *d)).collect()
+}
+
+fn put_decimal(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let be = decimal_str_to_be_bytes(s)?;
+    put_bytes_u8(out, &be)
+}
+
+fn put_b64_raw_u8(out: &mut Vec<u8>, b64: &str, label: &str) -> Result<(), String> {
+    let raw = B64
+        .decode(b64.trim())
+        .map_err(|e| format!("invalid base64 for {label}: {e}"))?;
+    put_bytes_u8(out, &raw)
+}
+
+fn put_b64_raw_u16(out: &mut Vec<u8>, b64: &str, label: &str) -> Result<(), String> {
+    let raw = B64
+        .decode(b64.trim())
+        .map_err(|e| format!("invalid base64 for {label}: {e}"))?;
+    put_bytes_u16(out, &raw)
+}
+
+fn variant_code(variant: VaultVariant) -> u8 {
+    match variant {
+        VaultVariant::WotsC => 0,
+        VaultVariant::WotsPlus => 1,
+    }
+}
+
+fn variant_from_code(code: u8) -> Result<VaultVariant, String> {
+    match code {
+        0 => Ok(VaultVariant::WotsC),
+        1 => Ok(VaultVariant::WotsPlus),
+        _ => Err(format!("invalid vault variant code: {code}")),
+    }
+}
+
+fn concat_auth_msg(label: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(label.len() + body.len());
+    out.extend_from_slice(label);
+    out.extend_from_slice(body);
+    out
+}
+
+fn check_v2_packet_header(raw: &[u8], expected_code: u8) -> Result<(), String> {
+    if raw.len() < 2 || raw[0] != GUARD_PROTOCOL_VERSION as u8 || raw[1] != expected_code {
+        return Err("WOOV Guard v2 binary header/action mismatch".into());
+    }
+    Ok(())
+}
+
+pub trait GuardUriWire: Serialize + for<'de> Deserialize<'de> {
+    const ACTION: &'static str;
+    const ACTION_CODE: u8;
+
+    fn protocol_version(&self) -> u32;
+    fn encode_v2_body(&self) -> Result<Vec<u8>, String>;
+    fn decode_v2_packet(raw: &[u8]) -> Result<Self, String>;
+
+    fn auth_tag_hex_for_wire(&self) -> Option<&str> {
+        None
+    }
+
+    fn encode_v2_packet(&self) -> Result<Vec<u8>, String> {
+        let mut body = self.encode_v2_body()?;
+        if let Some(tag_hex) = self.auth_tag_hex_for_wire() {
+            let tag = decode_hex_32(tag_hex)?;
+            body.extend_from_slice(&tag);
+        }
+        Ok(body)
+    }
+}
+
+pub fn encode_guard_uri<T: GuardUriWire>(
+    action: &str,
+    payload: &T,
+) -> Result<String, String> {
+    if action != T::ACTION {
+        return Err(format!(
+            "guard payload action mismatch: expected '{}', got '{action}'",
+            T::ACTION
+        ));
+    }
+    let raw = match payload.protocol_version() {
+        GUARD_PROTOCOL_VERSION => payload.encode_v2_packet()?,
+        1 => serde_json::to_vec(payload)
+            .map_err(|e| format!("failed serializing legacy v1 guard payload: {e}"))?,
+        other => return Err(format!("unsupported WOOV Guard protocol version: {other}")),
+    };
+    let encoded = URL_SAFE_NO_PAD.encode(raw);
+    let uri = format!("{GUARD_URI_PREFIX}{action}?p={encoded}");
+    if payload.protocol_version() == GUARD_PROTOCOL_VERSION && uri.len() > MAX_V2_GUARD_URI_BYTES {
+        return Err(format!(
+            "guard URI exceeds safe QR capacity ({} B > {} B limit)",
+            uri.len(),
+            MAX_V2_GUARD_URI_BYTES
+        ));
+    }
+    Ok(uri)
+}
+
+pub fn decode_guard_uri<T: GuardUriWire>(
     uri: &str,
     expected_action: &str,
 ) -> Result<T, String> {
@@ -308,10 +631,41 @@ pub fn decode_guard_uri<T: for<'de> Deserialize<'de>>(
             "unexpected guard action: expected '{expected_action}', got '{action}'"
         ));
     }
+    if action != T::ACTION {
+        return Err(format!(
+            "guard payload type mismatch: URI action '{action}' cannot be decoded as '{}'",
+            T::ACTION
+        ));
+    }
+    let query_clean = query.split('&').next().unwrap_or(query);
     let raw = URL_SAFE_NO_PAD
-        .decode(query)
+        .decode(query_clean)
         .map_err(|e| format!("invalid base64url guard payload: {e}"))?;
-    serde_json::from_slice(&raw).map_err(|e| format!("invalid guard payload JSON: {e}"))
+
+    if raw.first().copied() == Some(GUARD_PROTOCOL_VERSION as u8) {
+        return T::decode_v2_packet(&raw);
+    }
+    if let Some(&b) = raw.first()
+        && (3..=64).contains(&b)
+        && b != b'{'
+        && b != b'['
+    {
+        return Err(format!(
+            "unsupported WOOV Guard protocol version: {b} (supported: 1, {GUARD_PROTOCOL_VERSION})"
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| "invalid or unsupported WOOV Guard payload encoding".to_string())?;
+    let v = val
+        .get("v")
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| "guard payload is missing numeric 'v' version field".to_string())?;
+    if v != 1 {
+        return Err(format!(
+            "unsupported WOOV Guard protocol version: {v} (supported: 1, {GUARD_PROTOCOL_VERSION})"
+        ));
+    }
+    serde_json::from_value(val).map_err(|e| format!("invalid v1 guard payload JSON: {e}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,8 +687,10 @@ pub struct GuardPairPayload {
 pub struct GuardBackupPayload {
     pub v: u32,
     pub device_id: String,
+    #[serde(default)]
     pub device_name: String,
     pub rev: u64,
+    #[serde(default)]
     pub kdf_salt_b64: String,
     pub variant: VaultVariant,
     pub index: u32,
@@ -402,6 +758,384 @@ pub struct GuardHandoverPayload {
     pub rev: u64,
     pub kdf_salt_b64: String,
     pub keystore_digest_hex: String,
+}
+
+impl GuardBackupPayload {
+    pub fn v2_auth_message(&self) -> Result<Vec<u8>, String> {
+        Ok(concat_auth_msg(AUTH_LABEL_BACKUP_V2, &self.encode_v2_body()?))
+    }
+}
+
+impl GuardApprovePayload {
+    pub fn v2_auth_message(&self) -> Result<Vec<u8>, String> {
+        Ok(concat_auth_msg(AUTH_LABEL_APPROVE_V2, &self.encode_v2_body()?))
+    }
+}
+
+impl GuardBurnPayload {
+    pub fn v2_auth_message(&self) -> Result<Vec<u8>, String> {
+        Ok(concat_auth_msg(AUTH_LABEL_BURN_V2, &self.encode_v2_body()?))
+    }
+}
+
+impl GuardUriWire for GuardPairPayload {
+    const ACTION: &'static str = "pair";
+    const ACTION_CODE: u8 = ACTION_CODE_PAIR;
+
+    fn protocol_version(&self) -> u32 {
+        self.v
+    }
+
+    fn encode_v2_body(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(160);
+        out.push(GUARD_PROTOCOL_VERSION as u8);
+        out.push(Self::ACTION_CODE);
+        put_device_id(&mut out, &self.device_id)?;
+        put_str16(&mut out, &self.device_name)?;
+        out.extend_from_slice(&decode_hex_32(&self.pairing_secret_hex)?);
+        put_u64le(&mut out, self.rev);
+        put_b64_raw_u8(&mut out, &self.kdf_salt_b64, "kdf_salt_b64")?;
+        out.extend_from_slice(&decode_hex_32(&self.keystore_digest_hex)?);
+        match &self.inline_envelope {
+            None => out.push(0),
+            Some(env) => {
+                out.push(1);
+                let json = serde_json::to_vec(env)
+                    .map_err(|e| format!("failed serializing inline envelope: {e}"))?;
+                let len = u32::try_from(json.len())
+                    .map_err(|_| "inline envelope JSON too large".to_string())?;
+                put_u32le(&mut out, len);
+                out.extend_from_slice(&json);
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_v2_packet(raw: &[u8]) -> Result<Self, String> {
+        check_v2_packet_header(raw, Self::ACTION_CODE)?;
+        let mut r = BinReader::new(&raw[2..]);
+        let device_id = r.device_id()?;
+        let device_name = r.str16()?;
+        let pairing_secret_hex = r.bytes32_hex()?;
+        let rev = r.u64le()?;
+        let salt = r.bytes_u8()?;
+        let kdf_salt_b64 = B64.encode(salt);
+        let keystore_digest_hex = r.bytes32_hex()?;
+        let inline_envelope = match r.u8()? {
+            0 => None,
+            1 => {
+                let len = usize::try_from(r.u32le()?)
+                    .map_err(|_| "inline envelope length overflow".to_string())?;
+                let bytes = r.take(len)?;
+                Some(
+                    serde_json::from_slice::<EncryptedEnvelope>(bytes)
+                        .map_err(|e| format!("invalid inline envelope JSON: {e}"))?,
+                )
+            }
+            tag => return Err(format!("invalid inline envelope flag: {tag}")),
+        };
+        r.finish()?;
+        Ok(Self {
+            v: GUARD_PROTOCOL_VERSION,
+            device_id,
+            device_name,
+            pairing_secret_hex,
+            rev,
+            kdf_salt_b64,
+            keystore_digest_hex,
+            inline_envelope,
+        })
+    }
+}
+
+impl GuardUriWire for GuardBackupPayload {
+    const ACTION: &'static str = "backup";
+    const ACTION_CODE: u8 = ACTION_CODE_BACKUP;
+
+    fn protocol_version(&self) -> u32 {
+        self.v
+    }
+
+    fn encode_v2_body(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(160);
+        out.push(GUARD_PROTOCOL_VERSION as u8);
+        out.push(Self::ACTION_CODE);
+        put_device_id(&mut out, &self.device_id)?;
+        put_u64le(&mut out, self.rev);
+        out.push(variant_code(self.variant));
+        put_u32le(&mut out, self.index);
+        put_u32le(
+            &mut out,
+            u32::try_from(self.created_at_unix)
+                .map_err(|_| "created_at_unix exceeds u32 compact range".to_string())?,
+        );
+        out.extend_from_slice(&decode_hex_32(&self.lock_args_hex)?);
+        put_b64_raw_u8(&mut out, &self.nonce_b64, "nonce_b64")?;
+        put_b64_raw_u16(&mut out, &self.patch_cipher_b64, "patch_cipher_b64")?;
+        Ok(out)
+    }
+
+    fn auth_tag_hex_for_wire(&self) -> Option<&str> {
+        Some(&self.auth_tag_hex)
+    }
+
+    fn decode_v2_packet(raw: &[u8]) -> Result<Self, String> {
+        check_v2_packet_header(raw, Self::ACTION_CODE)?;
+        let mut r = BinReader::new(&raw[2..]);
+        let device_id = r.device_id()?;
+        let rev = r.u64le()?;
+        let variant = variant_from_code(r.u8()?)?;
+        let index = r.u32le()?;
+        let created_at_unix = u64::from(r.u32le()?);
+        let lock_args_hex = r.bytes32_hex()?;
+        let nonce_b64 = B64.encode(r.bytes_u8()?);
+        let patch_cipher_b64 = B64.encode(r.bytes_u16()?);
+        let auth_tag_hex = r.bytes32_hex()?;
+        r.finish()?;
+        let content_hash_hex = compute_patch_content_hash_hex(
+            variant,
+            index,
+            &lock_args_hex,
+            &nonce_b64,
+            &patch_cipher_b64,
+        );
+        Ok(Self {
+            v: GUARD_PROTOCOL_VERSION,
+            device_id,
+            device_name: String::new(),
+            rev,
+            kdf_salt_b64: String::new(),
+            variant,
+            index,
+            lock_args_hex,
+            created_at_unix,
+            nonce_b64,
+            patch_cipher_b64,
+            content_hash_hex,
+            auth_tag_hex,
+        })
+    }
+}
+
+impl GuardUriWire for GuardApprovePayload {
+    const ACTION: &'static str = "approve";
+    const ACTION_CODE: u8 = ACTION_CODE_APPROVE;
+
+    fn protocol_version(&self) -> u32 {
+        self.v
+    }
+
+    fn encode_v2_body(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(260);
+        out.push(GUARD_PROTOCOL_VERSION as u8);
+        out.push(Self::ACTION_CODE);
+        put_device_id(&mut out, &self.device_id)?;
+        put_u64le(&mut out, self.rev);
+        let mut flags = variant_code(self.variant);
+        if self.sighash_mode == SighashModeArg::Partial {
+            flags |= 0x02;
+        }
+        out.push(flags);
+        put_u32le(&mut out, self.index);
+        out.extend_from_slice(&decode_hex_32(&self.lock_args_hex)?);
+        out.extend_from_slice(&decode_hex_32(&self.sighash_digest_hex)?);
+        put_decimal(&mut out, &self.amount_shannons)?;
+        put_decimal(&mut out, &self.fee_shannons)?;
+        put_str16(&mut out, &self.destination)?;
+        Ok(out)
+    }
+
+    fn auth_tag_hex_for_wire(&self) -> Option<&str> {
+        Some(&self.auth_tag_hex)
+    }
+
+    fn decode_v2_packet(raw: &[u8]) -> Result<Self, String> {
+        check_v2_packet_header(raw, Self::ACTION_CODE)?;
+        let mut r = BinReader::new(&raw[2..]);
+        let device_id = r.device_id()?;
+        let rev = r.u64le()?;
+        let flags = r.u8()?;
+        if flags & !0x03 != 0 {
+            return Err("non-zero reserved flag bits in APPROVE payload".into());
+        }
+        let variant = variant_from_code(flags & 0x01)?;
+        let sighash_mode = if flags & 0x02 != 0 {
+            SighashModeArg::Partial
+        } else {
+            SighashModeArg::All
+        };
+        let index = r.u32le()?;
+        let lock_args_hex = r.bytes32_hex()?;
+        let sighash_digest_hex = r.bytes32_hex()?;
+        let amount_shannons = r.decimal_str()?;
+        let fee_shannons = r.decimal_str()?;
+        let destination = r.str16()?;
+        let auth_tag_hex = r.bytes32_hex()?;
+        r.finish()?;
+        Ok(Self {
+            v: GUARD_PROTOCOL_VERSION,
+            device_id,
+            device_name: String::new(),
+            rev,
+            variant,
+            index,
+            lock_args_hex,
+            sighash_digest_hex,
+            sighash_mode,
+            destination,
+            amount_shannons,
+            fee_shannons,
+            auth_tag_hex,
+        })
+    }
+}
+
+impl GuardUriWire for GuardBurnPayload {
+    const ACTION: &'static str = "burn";
+    const ACTION_CODE: u8 = ACTION_CODE_BURN;
+
+    fn protocol_version(&self) -> u32 {
+        self.v
+    }
+
+    fn encode_v2_body(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(170);
+        out.push(GUARD_PROTOCOL_VERSION as u8);
+        out.push(Self::ACTION_CODE);
+        put_device_id(&mut out, &self.device_id)?;
+        put_u64le(&mut out, self.rev);
+        let mut flags = variant_code(self.variant);
+        if self.burn_record.sighash_mode == SighashModeArg::Partial {
+            flags |= 0x02;
+        }
+        if self.burn_record.broadcast_completed {
+            flags |= 0x04;
+        }
+        out.push(flags);
+        put_u32le(&mut out, self.index);
+        put_u32le(
+            &mut out,
+            u32::try_from(self.created_at_unix)
+                .map_err(|_| "created_at_unix exceeds u32 compact range".to_string())?,
+        );
+        out.extend_from_slice(&decode_hex_32(&self.lock_args_hex)?);
+        out.extend_from_slice(&decode_hex_32(&self.burn_record.tx_hash)?);
+        put_b64_raw_u8(&mut out, &self.tombstone_nonce_b64, "tombstone_nonce_b64")?;
+        put_b64_raw_u16(&mut out, &self.tombstone_cipher_b64, "tombstone_cipher_b64")?;
+        Ok(out)
+    }
+
+    fn auth_tag_hex_for_wire(&self) -> Option<&str> {
+        Some(&self.auth_tag_hex)
+    }
+
+    fn decode_v2_packet(raw: &[u8]) -> Result<Self, String> {
+        check_v2_packet_header(raw, Self::ACTION_CODE)?;
+        let mut r = BinReader::new(&raw[2..]);
+        let device_id = r.device_id()?;
+        let rev = r.u64le()?;
+        let flags = r.u8()?;
+        if flags & !0x07 != 0 {
+            return Err("non-zero reserved flag bits in BURN payload".into());
+        }
+        let variant = variant_from_code(flags & 0x01)?;
+        let sighash_mode = if flags & 0x02 != 0 {
+            SighashModeArg::Partial
+        } else {
+            SighashModeArg::All
+        };
+        let broadcast_completed = flags & 0x04 != 0;
+        let index = r.u32le()?;
+        let created_at_unix = u64::from(r.u32le()?);
+        let lock_args_hex = r.bytes32_hex()?;
+        let tx_hash = r.bytes32_hex()?;
+        let tombstone_nonce_b64 = B64.encode(r.bytes_u8()?);
+        let tombstone_cipher_b64 = B64.encode(r.bytes_u16()?);
+        let auth_tag_hex = r.bytes32_hex()?;
+        r.finish()?;
+        let witness_bytes = match variant {
+            VaultVariant::WotsC => 292,
+            VaultVariant::WotsPlus => 2176,
+        } + usize::from(sighash_mode.is_partial());
+        Ok(Self {
+            v: GUARD_PROTOCOL_VERSION,
+            device_id,
+            rev,
+            variant,
+            index,
+            lock_args_hex,
+            pk_root_hex: String::new(),
+            pub_seed_hex: String::new(),
+            randomizer_hex: None,
+            created_at_unix,
+            tombstone_nonce_b64,
+            tombstone_cipher_b64,
+            auth_tag_hex,
+            burn_record: BurnRecord {
+                index,
+                message_digest_hex: tx_hash.clone(),
+                tx_hash,
+                destination: String::new(),
+                cycles: None,
+                witness_bytes,
+                signed_at_unix: created_at_unix,
+                variant,
+                sighash_mode,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: None,
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed,
+            },
+        })
+    }
+}
+
+impl GuardUriWire for GuardHandoverPayload {
+    const ACTION: &'static str = "handover";
+    const ACTION_CODE: u8 = ACTION_CODE_HANDOVER;
+
+    fn protocol_version(&self) -> u32 {
+        self.v
+    }
+
+    fn encode_v2_body(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(160);
+        out.push(GUARD_PROTOCOL_VERSION as u8);
+        out.push(Self::ACTION_CODE);
+        put_device_id(&mut out, &self.new_device_id)?;
+        put_str16(&mut out, &self.new_device_name)?;
+        out.extend_from_slice(&decode_hex_32(&self.new_pairing_secret_hex)?);
+        put_u64le(&mut out, self.rev);
+        put_b64_raw_u8(&mut out, &self.kdf_salt_b64, "kdf_salt_b64")?;
+        out.extend_from_slice(&decode_hex_32(&self.keystore_digest_hex)?);
+        Ok(out)
+    }
+
+    fn decode_v2_packet(raw: &[u8]) -> Result<Self, String> {
+        check_v2_packet_header(raw, Self::ACTION_CODE)?;
+        let mut r = BinReader::new(&raw[2..]);
+        let new_device_id = r.device_id()?;
+        let new_device_name = r.str16()?;
+        let new_pairing_secret_hex = r.bytes32_hex()?;
+        let rev = r.u64le()?;
+        let kdf_salt_b64 = B64.encode(r.bytes_u8()?);
+        let keystore_digest_hex = r.bytes32_hex()?;
+        r.finish()?;
+        Ok(Self {
+            v: GUARD_PROTOCOL_VERSION,
+            new_device_id,
+            new_device_name,
+            new_pairing_secret_hex,
+            rev,
+            kdf_salt_b64,
+            keystore_digest_hex,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,14 +1423,11 @@ impl DeviceGuardState {
         }
         let secret_hex = generate_pairing_secret_hex();
         let digest_hex = compute_keystore_digest_hex(base_envelope);
-        let compact_env_json = serde_json::to_string(base_envelope)
-            .map_err(|e| format!("failed serializing base envelope: {e}"))?;
-        let inline_envelope = if compact_env_json.len() <= MAX_INLINE_ENVELOPE_BYTES {
-            Some(base_envelope.clone())
-        } else {
-            None
-        };
-        let inline_included = inline_envelope.is_some();
+        // Unified pairing flow: PAIR QR is always lightweight; phone attaches the exported
+        // `.woov` base envelope file (digest-verified locally). Never inline large envelopes
+        // into PAIR QRs, which previously produced 2,438B overflow URIs.
+        let inline_envelope = None;
+        let inline_included = false;
 
         let rev = self.revision.max(1);
         let payload = GuardPairPayload {
@@ -845,7 +1576,7 @@ impl DeviceGuardState {
 
     pub fn build_backup_qr_session(
         &self,
-        kdf_salt_b64: &str,
+        _kdf_salt_b64: &str,
         patch: &EncryptedVaultPatch,
     ) -> Result<GuardQrSession, String> {
         self.ensure_operational()?;
@@ -854,37 +1585,41 @@ impl DeviceGuardState {
             .as_deref()
             .filter(|_| self.paired)
             .ok_or_else(|| "Mobile Guard is not paired on this PC".to_string())?;
-        let lock_args_lower = patch.lock_args_hex.to_lowercase();
-        let content_hash_lower = patch.content_hash_hex.to_lowercase();
-        let auth_msg = build_backup_qr_auth_msg(
-            GUARD_PROTOCOL_VERSION,
-            &self.device_id,
-            self.revision,
-            kdf_salt_b64,
+        let lock_args_lower = patch.lock_args_hex.trim().to_lowercase();
+        // Recompute canonical content hash from encoded binary fields so phone's locally
+        // computed `compute_patch_content_hash_hex` matches byte-for-byte.
+        let nonce_canon = B64.encode(
+            B64.decode(patch.nonce_b64.trim())
+                .map_err(|e| format!("invalid patch nonce base64: {e}"))?,
+        );
+        let cipher_canon = B64.encode(
+            B64.decode(patch.patch_cipher_b64.trim())
+                .map_err(|e| format!("invalid patch cipher base64: {e}"))?,
+        );
+        let content_hash_lower = compute_patch_content_hash_hex(
             patch.variant,
             patch.index,
             &lock_args_lower,
-            patch.created_at_unix,
-            &patch.nonce_b64,
-            &patch.patch_cipher_b64,
-            &content_hash_lower,
+            &nonce_canon,
+            &cipher_canon,
         );
-        let auth_tag_hex = compute_qr_auth_tag_hex(secret, &auth_msg)?;
-        let payload = GuardBackupPayload {
+        let mut payload = GuardBackupPayload {
             v: GUARD_PROTOCOL_VERSION,
             device_id: self.device_id.clone(),
-            device_name: self.device_name.clone(),
+            device_name: String::new(),
             rev: self.revision,
-            kdf_salt_b64: kdf_salt_b64.to_string(),
+            kdf_salt_b64: String::new(),
             variant: patch.variant,
             index: patch.index,
             lock_args_hex: lock_args_lower,
             created_at_unix: patch.created_at_unix,
-            nonce_b64: patch.nonce_b64.clone(),
-            patch_cipher_b64: patch.patch_cipher_b64.clone(),
+            nonce_b64: nonce_canon,
+            patch_cipher_b64: cipher_canon,
             content_hash_hex: content_hash_lower.clone(),
-            auth_tag_hex,
+            auth_tag_hex: String::new(),
         };
+        let auth_msg = payload.v2_auth_message()?;
+        payload.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg)?;
         let uri = encode_guard_uri("backup", &payload)?;
         Ok(GuardQrSession {
             action: "backup".into(),
@@ -940,25 +1675,11 @@ impl DeviceGuardState {
             .ok_or_else(|| "Mobile Guard is not paired on this PC".to_string())?;
         let digest_bytes = decode_hex_32(sighash_digest_hex)?;
         let normalized_digest = encode_0x(&digest_bytes);
-        let lock_args_lower = lock_args_hex.to_lowercase();
-        let auth_msg = build_approve_qr_auth_msg(
-            GUARD_PROTOCOL_VERSION,
-            &self.device_id,
-            self.revision,
-            variant,
-            index,
-            &lock_args_lower,
-            &normalized_digest,
-            sighash_mode,
-            &destination,
-            &amount_shannons,
-            &fee_shannons,
-        );
-        let auth_tag_hex = compute_qr_auth_tag_hex(secret, &auth_msg)?;
-        let payload = GuardApprovePayload {
+        let lock_args_lower = encode_0x(&decode_hex_32(lock_args_hex)?);
+        let mut payload = GuardApprovePayload {
             v: GUARD_PROTOCOL_VERSION,
             device_id: self.device_id.clone(),
-            device_name: self.device_name.clone(),
+            device_name: String::new(),
             rev: self.revision,
             variant,
             index,
@@ -968,8 +1689,10 @@ impl DeviceGuardState {
             destination,
             amount_shannons,
             fee_shannons,
-            auth_tag_hex,
+            auth_tag_hex: String::new(),
         };
+        let auth_msg = payload.v2_auth_message()?;
+        payload.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg)?;
         let uri = encode_guard_uri("approve", &payload)?;
         Ok(GuardQrSession {
             action: "approve".into(),
@@ -1027,37 +1750,30 @@ impl DeviceGuardState {
         if tombstone_nonce_b64.trim().is_empty() || tombstone_cipher_b64.trim().is_empty() {
             return Err("missing AEAD burn tombstone payload".into());
         }
-        let compact_record = compact_burn_record_for_sync(burn_record);
-        let tx_hash_norm = compact_record.tx_hash.trim().to_lowercase();
-        let lock_args_lower = entry.lock_args_hex.to_lowercase();
-        let auth_msg = build_burn_qr_auth_msg(
-            GUARD_PROTOCOL_VERSION,
-            &self.device_id,
-            self.revision,
-            entry.variant,
-            entry.index,
-            &lock_args_lower,
-            &tx_hash_norm,
-            &tombstone_nonce_b64,
-            &tombstone_cipher_b64,
-        );
-        let auth_tag_hex = compute_qr_auth_tag_hex(secret, &auth_msg)?;
-        let payload = GuardBurnPayload {
+        let compact_record = BurnRecord {
+            tx_hash: encode_0x(&decode_hex_32(&burn_record.tx_hash)?),
+            ..compact_burn_record_for_sync(burn_record)
+        };
+        let tx_hash_norm = compact_record.tx_hash.clone();
+        let lock_args_lower = entry.lock_args_hex.trim().to_lowercase();
+        let mut payload = GuardBurnPayload {
             v: GUARD_PROTOCOL_VERSION,
             device_id: self.device_id.clone(),
             rev: self.revision,
             variant: entry.variant,
             index: entry.index,
             lock_args_hex: lock_args_lower,
-            pk_root_hex: entry.pk_root_hex.clone(),
-            pub_seed_hex: entry.pub_seed_hex.clone(),
-            randomizer_hex: entry.randomizer_hex.clone(),
+            pk_root_hex: String::new(),
+            pub_seed_hex: String::new(),
+            randomizer_hex: None,
             created_at_unix: entry.created_at_unix,
             tombstone_nonce_b64,
             tombstone_cipher_b64,
-            auth_tag_hex,
+            auth_tag_hex: String::new(),
             burn_record: compact_record,
         };
+        let auth_msg = payload.v2_auth_message()?;
+        payload.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg)?;
         let uri = encode_guard_uri("burn", &payload)?;
         Ok(GuardQrSession {
             action: "burn".into(),
@@ -1391,5 +2107,393 @@ mod tests {
         assert!(!verify_qr_auth_tag_hex(secret, &approve_msg, &backup_tag).unwrap());
         assert!(!verify_qr_auth_tag_hex(secret, &approve_msg, "").unwrap());
         assert!(!verify_qr_auth_tag_hex(secret, &approve_msg, "0xdeadbeef").unwrap());
+    }
+
+    #[test]
+    fn test_guard_v2_pinned_cross_language_vectors() {
+        let secret = "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let device_id = "dev_00112233445566778899aabbccddeeff";
+        let device_name = "MacBook-Pro 测试 64";
+        let lock_args = "0x9e348a10c4f82e71b30562d917440bc1f02a63d8e71a99c3810644a9c2817f04";
+        let digest = "0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427bbc";
+        let keystore_digest = "0x332d536919cd863d4b3ef76783bb0cfc79f5f9c1b615b6e60c24b04c7279a593";
+        let salt_b64 = "AQIDBAUGBwgJCgsMDQ4PEA==";
+        let nonce_b64 = "MTIzNDU2Nzg5MDEy";
+        let cipher_bytes: Vec<u8> = (0u8..81).collect();
+        let cipher_b64 = B64.encode(&cipher_bytes);
+
+        // PAIR
+        let pair = GuardPairPayload {
+            v: 2,
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            pairing_secret_hex: secret.into(),
+            rev: 42,
+            kdf_salt_b64: salt_b64.into(),
+            keystore_digest_hex: keystore_digest.into(),
+            inline_envelope: None,
+        };
+        let pair_uri = encode_guard_uri("pair", &pair).unwrap();
+        assert_eq!(
+            pair_uri,
+            "woov://guard/pair?p=AgEAABEiM0RVZneImaq7zN3u_xUATWFjQm9vay1Qcm8g5rWL6K-VIDY0AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAqAAAAAAAAABABAgMEBQYHCAkKCwwNDg8QMy1TaRnNhj1LPvdng7sM_Hn1-cG2FbbmDCSwTHJ5pZMA"
+        );
+        assert_eq!(
+            compute_guard_code6(secret, "PAIR", device_id, "pair", keystore_digest).unwrap(),
+            "634346"
+        );
+
+        // BACKUP (v2 binary compact patch)
+        let mut backup = GuardBackupPayload {
+            v: 2,
+            device_id: device_id.into(),
+            device_name: String::new(),
+            rev: 42,
+            kdf_salt_b64: String::new(),
+            variant: VaultVariant::WotsC,
+            index: 7,
+            lock_args_hex: lock_args.into(),
+            created_at_unix: 1_700_000_001,
+            nonce_b64: nonce_b64.into(),
+            patch_cipher_b64: cipher_b64,
+            content_hash_hex: String::new(),
+            auth_tag_hex: String::new(),
+        };
+        let body = backup.encode_v2_body().unwrap();
+        let auth_msg = backup.v2_auth_message().unwrap();
+        assert!(auth_msg.ends_with(&body));
+        backup.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg).unwrap();
+        assert_eq!(
+            backup.auth_tag_hex,
+            "0x91cc148aa8688ffb0db8003fce697a165770aa7e4e4a4700f72ba27274a015a5"
+        );
+        let backup_uri = encode_guard_uri("backup", &backup).unwrap();
+        assert_eq!(
+            backup_uri,
+            "woov://guard/backup?p=AgIAABEiM0RVZneImaq7zN3u_yoAAAAAAAAAAAcAAAAB8VNlnjSKEMT4LnGzBWLZF0QLwfAqY9jnGpnDgQZEqcKBfwQMMTIzNDU2Nzg5MDEyUQAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1CRzBSKqGiP-w24AD_OaXoWV3Cqfk5KRwD3K6JydKAVpQ"
+        );
+        let dec_backup: GuardBackupPayload = decode_guard_uri(&backup_uri, "backup").unwrap();
+        assert_eq!(dec_backup.content_hash_hex, "0x5b49ea61abb3292fb5615ba28b26d2d6bbfc3eaf281d0aea1b348064643a5584");
+        assert_eq!(
+            compute_guard_code6(secret, "BACKUP", device_id, &dec_backup.lock_args_hex, &dec_backup.content_hash_hex).unwrap(),
+            "302637"
+        );
+        assert!(verify_qr_auth_tag_bytes(secret, &backup.v2_auth_message().unwrap(), &backup.auth_tag_hex).unwrap());
+
+        // APPROVE (Partial mode flag = bit1)
+        let mut approve = GuardApprovePayload {
+            v: 2,
+            device_id: device_id.into(),
+            device_name: String::new(),
+            rev: 42,
+            variant: VaultVariant::WotsC,
+            index: 7,
+            lock_args_hex: lock_args.into(),
+            sighash_digest_hex: digest.into(),
+            sighash_mode: SighashModeArg::Partial,
+            destination: "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqt435c3epyrupszm7khk6weq5lrlyt52lg48ucew".into(),
+            amount_shannons: "15000000000".into(),
+            fee_shannons: "1164".into(),
+            auth_tag_hex: String::new(),
+        };
+        let auth_msg = approve.v2_auth_message().unwrap();
+        approve.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg).unwrap();
+        assert_eq!(
+            approve.auth_tag_hex,
+            "0x33cf0d87bf11aa7c982be735b3f68a8042c2ed95043b4b5d6e7d36a33932f0e6"
+        );
+        let approve_uri = encode_guard_uri("approve", &approve).unwrap();
+        assert_eq!(
+            approve_uri,
+            "woov://guard/approve?p=AgMAABEiM0RVZneImaq7zN3u_yoAAAAAAAAAAgcAAACeNIoQxPgucbMFYtkXRAvB8Cpj2OcamcOBBkSpwoF_BC4RDWru_GCXMSAQhy4XZ01vZCUnf4Mzx9Bg4PvTQnu8BQN-EdYAAgSMYQBja3QxcXpkYTBjcjA4bTg1aGM4amxuZnAzemVyN3h1bGVqeXd0NDlrdDJycjB2dGh5d2FhNTB4d3NxdDQzNWMzZXB5cnVwc3ptN2toazZ3ZXE1bHJseXQ1MmxnNDh1Y2V3M88Nh78RqnyYK-c1s_aKgELC7ZUEO0tdbn02ozky8OY"
+        );
+        assert_eq!(
+            compute_guard_code6(secret, "APPROVE", device_id, lock_args, digest).unwrap(),
+            "564955"
+        );
+
+        // BURN
+        let mut burn = GuardBurnPayload {
+            v: 2,
+            device_id: device_id.into(),
+            rev: 42,
+            variant: VaultVariant::WotsC,
+            index: 7,
+            lock_args_hex: lock_args.into(),
+            pk_root_hex: String::new(),
+            pub_seed_hex: String::new(),
+            randomizer_hex: None,
+            created_at_unix: 1_700_000_001,
+            tombstone_nonce_b64: "8PHy8/T19vf4+fr7".into(),
+            tombstone_cipher_b64: "AAMGCQwPEhUYGx4hJCcqLTAzNjk8".into(),
+            auth_tag_hex: String::new(),
+            burn_record: BurnRecord {
+                index: 7,
+                message_digest_hex: String::new(),
+                tx_hash: format!("0x{}", "ab".repeat(32)),
+                destination: String::new(),
+                cycles: None,
+                witness_bytes: 293,
+                signed_at_unix: 1_700_000_001,
+                variant: VaultVariant::WotsC,
+                sighash_mode: SighashModeArg::Partial,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: None,
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed: true,
+            },
+        };
+        let auth_msg = burn.v2_auth_message().unwrap();
+        burn.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg).unwrap();
+        assert_eq!(
+            burn.auth_tag_hex,
+            "0xcf1235324c404efd52ce70086253608f96ce73ec3287e2d826829cc14eabf497"
+        );
+        let burn_uri = encode_guard_uri("burn", &burn).unwrap();
+        assert_eq!(
+            burn_uri,
+            "woov://guard/burn?p=AgQAABEiM0RVZneImaq7zN3u_yoAAAAAAAAABgcAAAAB8VNlnjSKEMT4LnGzBWLZF0QLwfAqY9jnGpnDgQZEqcKBfwSrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqwzw8fLz9PX29_j5-vsVAAADBgkMDxIVGBseISQnKi0wMzY5PM8SNTJMQE79Us5wCGJTYI-WznPsMofi2CaCnMFOq_SX"
+        );
+        assert_eq!(
+            compute_guard_code6(secret, "BURN", device_id, lock_args, &burn.burn_record.tx_hash).unwrap(),
+            "123428"
+        );
+
+        // HANDOVER
+        let handover = GuardHandoverPayload {
+            v: 2,
+            new_device_id: device_id.into(),
+            new_device_name: device_name.into(),
+            new_pairing_secret_hex: format!("0x{}", "11".repeat(32)),
+            rev: 42,
+            kdf_salt_b64: salt_b64.into(),
+            keystore_digest_hex: keystore_digest.into(),
+        };
+        let handover_uri = encode_guard_uri("handover", &handover).unwrap();
+        assert_eq!(
+            handover_uri,
+            "woov://guard/handover?p=AgUAABEiM0RVZneImaq7zN3u_xUATWFjQm9vay1Qcm8g5rWL6K-VIDY0EREREREREREREREREREREREREREREREREREREREREREqAAAAAAAAABABAgMEBQYHCAkKCwwNDg8QMy1TaRnNhj1LPvdng7sM_Hn1-cG2FbbmDCSwTHJ5pZM"
+        );
+        assert_eq!(
+            compute_guard_code6(
+                &handover.new_pairing_secret_hex,
+                "HANDOVER",
+                device_id,
+                "handover",
+                keystore_digest
+            )
+            .unwrap(),
+            "907623"
+        );
+    }
+
+    #[test]
+    fn test_guard_v2_round_trip_extremes_and_error_handling() {
+        // Non-standard device_id + 64-char CJK device_name + inline envelope round trip
+        let env = EncryptedEnvelope {
+            format: "woov-keystore".into(),
+            version: 1,
+            kdf: crate::keystore::KdfParams {
+                algorithm: "argon2id".into(),
+                m_cost: 4096,
+                t_cost: 1,
+                p_cost: 1,
+                salt_b64: "c2FsdA==".into(),
+            },
+            cipher: "aes-256-gcm".into(),
+            nonce_b64: "bm9uY2U=".into(),
+            ciphertext_b64: "Y2lwaGVy".into(),
+            meta: None,
+            incremental_patches: vec![],
+            public_burn_receipts: vec![],
+        };
+        let pair = GuardPairPayload {
+            v: 2,
+            device_id: "custom-device-id".into(),
+            device_name: "长".repeat(64),
+            pairing_secret_hex: encode_0x(&[0x11; 32]),
+            rev: u64::from(u32::MAX) + 999,
+            kdf_salt_b64: "c2FsdA==".into(),
+            keystore_digest_hex: encode_0x(&[0x22; 32]),
+            inline_envelope: Some(env.clone()),
+        };
+        let uri = encode_guard_uri("pair", &pair).unwrap();
+        let dec: GuardPairPayload = decode_guard_uri(&uri, "pair").unwrap();
+        assert_eq!(dec.device_id, pair.device_id);
+        assert_eq!(dec.device_name, pair.device_name);
+        assert_eq!(dec.rev, pair.rev);
+        assert_eq!(dec.kdf_salt_b64, "c2FsdA==");
+        assert_eq!(dec.inline_envelope.unwrap().ciphertext_b64, env.ciphertext_b64);
+
+        // Production `begin_pairing` never inlines even tiny envelopes -> always lightweight
+        let dir = std::env::temp_dir().join(format!("woov_guard_pair_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).ok();
+        let dev_path = dir.join("device.json");
+        let mut st = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).unwrap();
+        st.device_name = "x".repeat(64);
+        let sess = st.begin_pairing(&dev_path, &env, 1_700_000_001).unwrap();
+        assert!(!sess.inline_envelope_included);
+        assert!(sess.uri.len() < 600, "pair uri len = {}", sess.uri.len());
+        let _ = fs::remove_dir_all(&dir);
+
+        // BACKUP for v1 (wots-plus) and large indices
+        for (variant, idx) in [
+            (VaultVariant::WotsC, 0u32),
+            (VaultVariant::WotsPlus, 1),
+            (VaultVariant::WotsC, 123_456_789),
+            (VaultVariant::WotsPlus, u32::MAX),
+        ] {
+            let b = GuardBackupPayload {
+                v: 2,
+                device_id: "dev_00112233445566778899aabbccddeeff".into(),
+                device_name: String::new(),
+                rev: 99,
+                kdf_salt_b64: String::new(),
+                variant,
+                index: idx,
+                lock_args_hex: encode_0x(&[0x33; 32]),
+                created_at_unix: 1_700_000_000,
+                nonce_b64: B64.encode([7u8; 12]),
+                patch_cipher_b64: B64.encode([8u8; 81]),
+                content_hash_hex: String::new(),
+                auth_tag_hex: encode_0x(&[0x99; 32]),
+            };
+            let uri = encode_guard_uri("backup", &b).unwrap();
+            let dec: GuardBackupPayload = decode_guard_uri(&uri, "backup").unwrap();
+            assert_eq!(dec.variant, variant);
+            assert_eq!(dec.index, idx);
+            assert_eq!(dec.patch_cipher_b64, b.patch_cipher_b64);
+        }
+
+        // APPROVE huge amount (30 digits > u64::MAX) and tiny amount "0"
+        for (amt, fee) in [("0", "0"), ("123456789012345678901234567890", "999999999999999999")] {
+            let a = GuardApprovePayload {
+                v: 2,
+                device_id: "dev_00112233445566778899aabbccddeeff".into(),
+                device_name: String::new(),
+                rev: 10,
+                variant: VaultVariant::WotsPlus,
+                index: 5,
+                lock_args_hex: encode_0x(&[0x44; 32]),
+                sighash_digest_hex: encode_0x(&[0x55; 32]),
+                sighash_mode: SighashModeArg::Partial,
+                destination: "ckt1qshort".into(),
+                amount_shannons: amt.into(),
+                fee_shannons: fee.into(),
+                auth_tag_hex: encode_0x(&[0x98; 32]),
+            };
+            let uri = encode_guard_uri("approve", &a).unwrap();
+            let dec: GuardApprovePayload = decode_guard_uri(&uri, "approve").unwrap();
+            assert_eq!(dec.amount_shannons, amt);
+            assert_eq!(dec.fee_shannons, fee);
+            assert_eq!(dec.sighash_mode, SighashModeArg::Partial);
+        }
+        assert!(encode_guard_uri("approve", &GuardApprovePayload {
+            amount_shannons: "not-a-number".into(),
+            ..GuardApprovePayload {
+                v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
+                rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
+                sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
+                destination: "d".into(), amount_shannons: "1".into(), fee_shannons: "1".into(),
+                auth_tag_hex: encode_0x(&[0x98; 32]),
+            }
+        }).is_err());
+
+        // Error cases: unsupported JSON version, unsupported binary version byte, wrong action, truncation, trailing garbage
+        let unsupported_json = format!(
+            "woov://guard/pair?p={}",
+            URL_SAFE_NO_PAD.encode(br#"{"v":99,"deviceId":"x"}"#)
+        );
+        let err = decode_guard_uri::<GuardPairPayload>(&unsupported_json, "pair").unwrap_err();
+        assert!(err.contains("99"), "unexpected error: {err}");
+
+        let unsupported_bin = format!(
+            "woov://guard/pair?p={}",
+            URL_SAFE_NO_PAD.encode([3u8, 1, 0, 0])
+        );
+        let err = decode_guard_uri::<GuardPairPayload>(&unsupported_bin, "pair").unwrap_err();
+        assert!(err.contains("3"), "unexpected error: {err}");
+
+        assert!(decode_guard_uri::<GuardPairPayload>(&unsupported_bin, "backup").is_err());
+
+        // Truncated / trailing garbage on a valid v2 backup packet must fail cleanly (no panic)
+        let raw_valid = URL_SAFE_NO_PAD.decode(
+            encode_guard_uri("approve", &GuardApprovePayload {
+                v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
+                rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
+                sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
+                destination: "ckt1dest".into(), amount_shannons: "100".into(), fee_shannons: "10".into(),
+                auth_tag_hex: encode_0x(&[0x98; 32]),
+            }).unwrap().split("?p=").nth(1).unwrap()
+        ).unwrap();
+        for cut in [2, 5, 20, raw_valid.len() - 1] {
+            let bad = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&raw_valid[..cut]));
+            assert!(decode_guard_uri::<GuardApprovePayload>(&bad, "approve").is_err());
+        }
+        let mut extended = raw_valid.clone();
+        extended.push(0);
+        let bad_ext = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&extended));
+        assert!(decode_guard_uri::<GuardApprovePayload>(&bad_ext, "approve").is_err());
+
+        // Cross-type decode: backup URI cannot decode as approve struct even with expected_action="approve" spoofed? Action check catches.
+        let pair_uri = encode_guard_uri("pair", &GuardPairPayload {
+            v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: "n".into(),
+            pairing_secret_hex: encode_0x(&[0x11; 32]), rev: 1, kdf_salt_b64: "c2FsdA==".into(),
+            keystore_digest_hex: encode_0x(&[0x22; 32]), inline_envelope: None,
+        }).unwrap();
+        assert!(decode_guard_uri::<GuardApprovePayload>(&pair_uri, "pair").is_err());
+
+        // Ambiguity check: canonical binary auth messages never collide across shifted field boundaries
+        let base_a = GuardApprovePayload {
+            v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
+            rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
+            sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
+            destination: "ab".into(), amount_shannons: "12".into(), fee_shannons: "3".into(),
+            auth_tag_hex: String::new(),
+        };
+        let base_b = GuardApprovePayload {
+            destination: "b".into(),
+            ..base_a.clone()
+        };
+        assert_ne!(base_a.v2_auth_message().unwrap(), base_b.v2_auth_message().unwrap());
+    }
+
+    #[test]
+    fn test_v2_bom_and_reserved_flag_canonicality() {
+        // Leading U+FEFF must be preserved verbatim (Rust str::from_utf8 behavior).
+        let bom_name = "\u{feff}MacBook\u{feff}";
+        let p = GuardPairPayload {
+            v: 2,
+            device_id: "dev_00112233445566778899aabbccddeeff".into(),
+            device_name: bom_name.into(),
+            pairing_secret_hex: encode_0x(&[0x11; 32]),
+            rev: 1,
+            kdf_salt_b64: "c2FsdA==".into(),
+            keystore_digest_hex: encode_0x(&[0x22; 32]),
+            inline_envelope: None,
+        };
+        let uri = encode_guard_uri("pair", &p).unwrap();
+        let dec: GuardPairPayload = decode_guard_uri(&uri, "pair").unwrap();
+        assert_eq!(dec.device_name, bom_name);
+
+        // Reserved flag bits must be rejected, not ignored.
+        let a = GuardApprovePayload {
+            v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
+            rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
+            sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
+            destination: "ckt1dest".into(), amount_shannons: "100".into(), fee_shannons: "10".into(),
+            auth_tag_hex: encode_0x(&[0x98; 32]),
+        };
+        let uri_a = encode_guard_uri("approve", &a).unwrap();
+        let mut raw_a = URL_SAFE_NO_PAD.decode(uri_a.split("?p=").nth(1).unwrap()).unwrap();
+        // flags offset: 2 (hdr) + 17 (device_id) + 8 (rev) = 27
+        raw_a[27] |= 0x40;
+        let bad = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&raw_a));
+        assert!(decode_guard_uri::<GuardApprovePayload>(&bad, "approve").is_err());
     }
 }

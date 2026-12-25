@@ -379,6 +379,27 @@ export interface Translations {
     deviceNameSavedOk: string;
     retryBroadcastOk: (status: string, hash: string) => string;
     exportBaseFirstBtn: string;
+    companionGuideTitle: string;
+    companionUrlLabel: string;
+    copyCompanionUrlBtn: string;
+    companionWhyNotCamera: string;
+    companionStep1: string;
+    companionStep2: string;
+    companionStep3: string;
+    companionStep4: string;
+    companionHttpsNote: string;
+    qrTooBigTitle: string;
+    qrTooBigHint: string;
+    qrPanelErrorTitle: string;
+    chainSafetyChecking: string;
+    chainSafetyWipedWarn: (count: number) => string;
+    chainSafetyQuarantinedWarn: (count: number) => string;
+    chainSafetyCheckedOk: string;
+    chainUnverifiedWarn: string;
+    companionUrlUnconfiguredHint: string;
+    restoredChainConfirmBtn: string;
+    restoredChainConfirmHint: string;
+    restoredChainConfirmedOk: string;
   };
   mobile: {
     title: string;
@@ -456,6 +477,19 @@ export interface Translations {
     stateExportedOk: string;
     guardResetOk: string;
     baseAttachedOk: string;
+    storageQuotaFullErr: string;
+    storageSaveErr: (detail: string) => string;
+    storageQuotaWarn: (usedMb: string, quotaMb: string) => string;
+    storageUsageLabel: (usedMb: string) => string;
+    storageSelfRescueHint: string;
+    insecureContextWarn: string;
+    howToUseTitle: string;
+    howToUseStep1: string;
+    howToUseStep2: string;
+    howToUseStep3: string;
+    howToUseStep4: string;
+    handoverRevAlignNote: (incomingRev: number, nextRev: number) => string;
+    undoHandoverBtn: string;
   };
 }
 
@@ -799,7 +833,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       resyncBtn: "Resync Guard",
       openCompanionBtn: "Open Mobile Guard",
       lostPhoneBtn: "Lost Phone Recovery",
-      companionUrlHint: "Open ?mode=guard on your phone or browser tab",
+      companionUrlHint: "Open this Guide to copy the Mobile Guard page URL for your phone (HTTPS hosting required on phone)",
       handoverBanner:
         "Mobile Guard Handover required — this PC imported a guarded .woov backup. Scan the Handover QR on your paired phone before creating or signing vaults.",
       resyncBanner:
@@ -821,10 +855,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       modalPairSubInline:
         "Scan this QR with WOOV Mobile Guard (includes compact encrypted base .woov snapshot), then enter the 6-digit PAIR code shown on your phone.",
       modalPairSubExternal:
-        "Your keystore exceeds inline QR capacity. Export your .woov file and attach it on your phone when scanning this QR, then enter the 6-digit PAIR code.",
+        "Lightweight PAIR QR (compact v2). Pair in 3 steps: (1) Export .woov on PC and send the file to your phone (AirDrop / Files). (2) Scan this PAIR QR in Mobile Guard on your phone and tap Attach Base .woov to pick that file. (3) Tap Confirm on phone and enter the 6-digit PAIR code here.",
       modalBackupTitle: (i) => `Mandatory Shadow Backup · Vault #${i}`,
       modalBackupSub:
-        "Scan with Mobile Guard to store this vault's ~180 B encrypted backup patch, then enter the 6-digit BACKUP code to unlock Receive.",
+        "Scan with Mobile Guard to store this vault's compact encrypted backup patch (~120B ciphertext in a low-density QR), then enter the 6-digit BACKUP code to unlock Receive.",
       modalBurnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
       modalBurnSub:
         "Scan on Mobile Guard to wipe this burned vault's shadow ciphertext and archive its public burn receipt, then enter the 6-digit BURN code.",
@@ -861,6 +895,37 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       deviceNameSavedOk: "Device name updated",
       retryBroadcastOk: (st, hash) => `Frozen signed tx rebroadcast (${st}): ${hash}`,
       exportBaseFirstBtn: "Export .woov File",
+      companionGuideTitle: "How to use WOOV Mobile Guard on your phone",
+      companionUrlLabel: "Mobile Guard page address (open ?mode=guard on phone)",
+      copyCompanionUrlBtn: "Copy Address",
+      companionWhyNotCamera:
+        "Why not use the phone's built-in Camera app directly? WOOV QRs contain woov://guard/... custom URIs. iOS/Android Camera apps have no native app registered for woov:// — they only show plain text or fail to open it, and cannot run the single-active arbiter or compute the 6-digit HMAC code. You MUST scan inside the WOOV Mobile Guard page (Open Camera / Scan Photo / paste URI), then type the 6-digit code it shows back into this PC.",
+      companionStep1:
+        "1. Put this web app on your phone over HTTPS: deploy apps/wots-vault (pnpm build -> dist/) to any static HTTPS host (GitHub Pages, Cloudflare Pages, Vercel, etc. — purely client-side, zero server code receives keys), then open https://<your-host>/?mode=guard in Safari/Chrome. Add to Home Screen (PWA) for best storage retention. (On the same computer, http://localhost:1420/?mode=guard also works in a desktop browser tab.)",
+      companionStep2:
+        "2. Pair once: click Pair Mobile Guard above and follow the 3 steps in the PAIR dialog (export .woov to phone, scan PAIR QR inside Mobile Guard, attach the .woov file, tap Confirm).",
+      companionStep3:
+        "3. Daily flow: BACKUP (new vault), APPROVE (send confirmation), BURN (burn receipt) and HANDOVER all show a single static QR on this PC. Scan it inside the phone's WOOV Mobile Guard page, tap Confirm, and type the 6-digit code back on PC.",
+      companionStep4:
+        "4. Fallback without camera: click Copy Guard URI on any QR card, send the text to your phone (AirDrop / Messages / clipboard), and paste it into Mobile Guard's URI box at the bottom.",
+      companionHttpsNote:
+        "HTTPS (or localhost) is REQUIRED on the phone: browsers only expose camera (getUserMedia) and WebCrypto (crypto.subtle) in secure contexts. Plain http://192.168.x.x LAN URLs will fail to open the camera and HMAC codes. Regularly use Save .woov Shadow Backup and Export Guard State on the phone (iOS ITP may clear site data after 7 days).",
+      qrTooBigTitle: "QR code exceeds single-image capacity",
+      qrTooBigHint: "Use Copy Guard URI and paste it into Mobile Guard's manual URI input box.",
+      qrPanelErrorTitle: "Guard panel error",
+      chainSafetyChecking: "Verifying restored vault keys against on-chain spend history...",
+      chainSafetyWipedWarn: (count) =>
+        `Anti-double-sign protection: ${count} restored vault key(s) were already spent on-chain and have been cryptographically erased with burn records.`,
+      chainSafetyQuarantinedWarn: (count) =>
+        `${count} restored vault key(s) remain quarantined from signing because chain status could not be verified online. Connect to CKB RPC and sync chain status before using them.`,
+      chainSafetyCheckedOk: "Online chain check passed on this network. Restored vaults still require your explicit confirmation button below before signing.",
+      chainUnverifiedWarn:
+        "This vault's key was restored from a backup and is quarantined until an online chain-spend check confirms it has not been spent on this exact network script. Connect to CKB RPC and sync chain status (or click Refresh).",
+      companionUrlUnconfiguredHint: "No phone-reachable HTTPS Guard page URL configured yet. Paste your deployed https://.../?mode=guard address into the field above to enable copying it for your phone (or open it via localhost on this machine).",
+      restoredChainConfirmBtn: "Confirm Chain Status & Unlock This Vault (This Network Only)",
+      restoredChainConfirmHint:
+        "Online check found no spend for this vault on the current network script, but chain queries cannot prove it was never signed in an unbroadcast transaction elsewhere. Only click to confirm after checking on-chain history and your records — unlock applies ONLY to this vault and this network script.",
+      restoredChainConfirmedOk: "Confirmed chain status for this vault on current network — local signing unlocked for it.",
     },
     mobile: {
       title: "WOOV Mobile Guard",
@@ -920,7 +985,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `Incoming PC revision (v${inc}) is older than this phone's revision (v${ph}). Export the latest .woov from this phone first.`,
       blockHandoverRevWindowTitle: "FORGED HANDOVER REVISION BLOCKED",
       blockHandoverRevWindowDesc: (inc, ph) =>
-        `Incoming PC revision (v${inc}) exceeds the permitted handover window above phone revision (v${ph}). Refusing handover.`,
+        `Incoming PC revision (v${inc}) exceeds the safe handover alignment window above phone revision (v${ph}, max jump +10,000). Export the latest .woov from this phone and re-import on PC, or re-pair/resync before handover.`,
       blockHandoverSamePcTitle: "HANDOVER REQUIRES A DIFFERENT PC",
       blockHandoverSamePcDesc:
         "Incoming machine ID matches the already-active PC. Handover is only for migrating to a replacement PC.",
@@ -956,6 +1021,28 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       stateExportedOk: "Exported Mobile Guard state JSON",
       guardResetOk: "Mobile Guard state cleared",
       baseAttachedOk: "Base .woov envelope attached",
+      storageQuotaFullErr:
+        "Phone browser localStorage is FULL (5 MiB quota) — this change was NOT saved. Do NOT enter codes from unsaved screens. Immediately export Guard State JSON and save the .woov shadow backup below, then free space or import into a fresh browser/PWA profile.",
+      storageSaveErr: (d) =>
+        `Failed to persist Mobile Guard state to browser storage (change NOT saved, no code issued): ${d}. Export Guard State JSON now to protect your data.`,
+      storageQuotaWarn: (used, quota) =>
+        `Phone storage is approaching its limit (~${used} MiB used of ${quota} MiB localStorage quota). Regularly Save .woov Shadow Backup and Export Guard State to Files / iCloud so you never lose backups or approvals.`,
+      storageUsageLabel: (used) => `Storage ~${used} / 5.00 MiB`,
+      storageSelfRescueHint: "Unsaved changes are not shown as codes. Export Guard State JSON below for self-rescue:",
+      insecureContextWarn:
+        "Insecure context detected (not HTTPS or localhost): browser camera (getUserMedia) and WebCrypto (crypto.subtle) are disabled by the browser. Open this page via an https:// URL (or http://localhost on the same machine) to scan and compute 6-digit codes.",
+      howToUseTitle: "How to use (why not the phone's built-in Camera app?)",
+      howToUseStep1:
+        "Cannot scan with iPhone/Android Camera directly: WOOV QR codes are woov://guard/... URIs. Your system camera has no app to handle woov:// — it only displays text. Scanning here runs the single-active WOTS arbiter and computes your 6-digit code.",
+      howToUseStep2:
+        "Open this Guard page via HTTPS (or localhost) — add to Home Screen as a PWA so iOS keeps storage longer. Plain http://192.168.x.x addresses disable camera and WebCrypto.",
+      howToUseStep3:
+        "Tap 'Open Camera' below (or 'Scan Photo' / paste URI if QR couldn't be scanned on PC) to scan the desktop's QR, review the vault/amount/revision, then tap Confirm.",
+      howToUseStep4:
+        "A 6-digit code appears — type it into the matching dialog on your computer to finish. Keep browser tabs on the same site URL; regularly Save .woov Shadow Backup and Export Guard State.",
+      handoverRevAlignNote: (inc, next) =>
+        `Revision alignment: new PC is at v${inc} (ahead of phone). Confirming this handover automatically aligns phone to v${next}. Previous binding is kept so you can undo if needed.`,
+      undoHandoverBtn: "Undo Last Handover (Restore Previous PC)",
     },
   },
   zh: {
@@ -1293,7 +1380,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       resyncBtn: "重新同步手机",
       openCompanionBtn: "打开手机裁判端",
       lostPhoneBtn: "手机丢失灾难恢复",
-      companionUrlHint: "在手机或新标签页打开 ?mode=guard",
+      companionUrlHint: "打开此说明查看并复制手机端 Guard 网页地址（手机端需 HTTPS 访问）",
       handoverBanner:
         "需要完成 Mobile Guard 换机交接：本机导入了受护的 .woov 备份，请先用已配对手机扫描「交接二维码」激活本机，再新建或签发交易。",
       resyncBanner:
@@ -1314,10 +1401,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       modalPairSubInline:
         "用手机裁判端扫描下方二维码（已内嵌精简加密 .woov 底座），再输入手机显示的 6 位 PAIR 确认码。",
       modalPairSubExternal:
-        "当前密钥库超出单张二维码内嵌上限，请先导出 .woov 文件并在手机扫码时附加该文件，然后输入 6 位 PAIR 确认码。",
+        "轻量配对二维码（v2 紧凑格式）。三步完成配对：(1) 电脑端导出 .woov 文件并传到手机（AirDrop / 文件 App）；(2) 手机在 WOOV Mobile Guard 网页内扫此配对码，点击「附加基础 .woov」选择刚传过去的文件；(3) 点击手机确认按钮后，把显示的 6 位 PAIR 码输入电脑。",
       modalBackupTitle: (i) => `强制影子备份 · 保险库 #${i}`,
       modalBackupSub:
-        "用 Mobile Guard 扫描此二维码保存约 180 B 的单库加密增量备份，输入手机显示的 6 位 BACKUP 确认码后自动解锁收款。",
+        "用手机 Mobile Guard 网页扫描此二维码保存紧凑加密的增量备份（约 120B 密文、低密度大格子二维码），输入手机显示的 6 位 BACKUP 确认码后解锁收款。",
       modalBurnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
       modalBurnSub:
         "用 Mobile Guard 扫描以抹除手机端影子密文并归档公开烧毁回执，输入 6 位 BURN 确认码完成同步。",
@@ -1352,6 +1439,37 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       deviceNameSavedOk: "本机名称已更新",
       retryBroadcastOk: (st, hash) => `已使用冻结签名重推广播 (${st})：${hash}`,
       exportBaseFirstBtn: "导出 .woov 文件",
+      companionGuideTitle: "手机端怎么用？（为什么不能用自带相机直接扫）",
+      companionUrlLabel: "手机 Guard 网页地址（在手机浏览器打开 ?mode=guard）",
+      copyCompanionUrlBtn: "复制地址",
+      companionWhyNotCamera:
+        "为什么不能直接用手机自带「相机」App 扫？WOOV 二维码内容是 woov://guard/... 自定义协议。iOS/安卓系统相机没有注册处理 woov:// 的原生 App，扫出来只是一段文字或提示无法打开，既不会执行单活防双签裁判逻辑，也不会算出 6 位确认码。必须在手机的 WOOV Mobile Guard 网页内扫码（打开摄像头 / 相册识别 / 粘贴 URI），再把网页显示的 6 位码敲回电脑。",
+      companionStep1:
+        "1. 让手机通过 HTTPS 打开这个网页：把前端静态产物部署到任意 HTTPS 静态托管（如 GitHub Pages / Cloudflare Pages / Vercel；本应用纯前端本地运行，不把任何密钥发给服务器），然后在手机浏览器打开 https://<你的域名>/?mode=guard，建议「添加到主屏幕」作为 PWA 使用。（在同一台电脑上测试也可用 http://localhost:1420/?mode=guard。）",
+      companionStep2:
+        "2. 首次配对：点击上方「配对 Mobile Guard」，按弹窗里的三步指引操作（导出 .woov 发到手机 → 手机网页内扫 PAIR 码并附加该 .woov 文件 → 手机确认后把 6 位码输入电脑）。",
+      companionStep3:
+        "3. 日常使用：新建备份（BACKUP）、转账签发（APPROVE）、烧毁回执（BURN）、换机交接（HANDOVER）都会在电脑弹出单张低密度二维码。在手机 Guard 网页内扫码、点确认，再把 6 位码敲回电脑即可。",
+      companionStep4:
+        "4. 没摄像头也能兜底：点击二维码卡片上的「复制 Guard URI」，通过 AirDrop / 微信文件助手 / 剪贴板把文本发到手机，粘贴到手机 Guard 页面底部的 URI 输入框。",
+      companionHttpsNote:
+        "手机端必须 HTTPS（或 localhost）：浏览器只在安全上下文开放摄像头（getUserMedia）和 WebCrypto（crypto.subtle）。用普通 http://192.168.x.x 局域网地址打开会导致打不开摄像头、算不出 6 位码。请定期在手机上点击「保存 .woov 影子备份」和「导出裁判状态」留存到文件/iCloud（iOS ITP 可能 7 天清理网页存储）。",
+      qrTooBigTitle: "二维码内容超出单码容量上限",
+      qrTooBigHint: "请点击「复制 Guard URI」，将文本粘贴到手机 Mobile Guard 底部手动 URI 输入框处理。",
+      qrPanelErrorTitle: "手机裁判面板出现异常",
+      chainSafetyChecking: "正在联网核对恢复出的私钥是否已在链上花费...",
+      chainSafetyWipedWarn: (count) =>
+        `防双签保护已触发：${count} 个恢复出的保险库私钥在链上早已被花费，已执行私钥擦除并写入烧毁记录。`,
+      chainSafetyQuarantinedWarn: (count) =>
+        `有 ${count} 个恢复出的保险库私钥仍处于隔离保护状态（无法联网核实链上花费状态，已禁止本地签名）。请连接 CKB RPC 节点并同步链上状态后再使用。`,
+      chainSafetyCheckedOk: "已通过当前网络在线链上核对。恢复出的保险库仍需点击对应确认按钮后才能签发。",
+      chainUnverifiedWarn:
+        "该保险库私钥刚从备份恢复，尚未在当前网络脚本上完成链上已花费核对（隔离保护中，禁止签名以防 WOTS 双签）。请联网并点击「刷新」完成链上同步。",
+      companionUrlUnconfiguredHint: "尚未配置手机可访问的 HTTPS Guard 页面地址。请在上方输入框粘贴您已部署的 https://.../?mode=guard 地址后即可复制给手机（本机测试也可用 localhost）。",
+      restoredChainConfirmBtn: "确认链上状态并解锁本保险库（仅限当前网络）",
+      restoredChainConfirmHint:
+        "在线核对在当前网络脚本上未发现该库被花费，但链上查询无法证明它未在其他电脑签署过未广播交易。请先核对链上历史与你的记录再点击确认——解锁仅对这一个保险库和当前网络脚本生效并落盘持久化。",
+      restoredChainConfirmedOk: "已确认本保险库在当前网络的链上状态，本地签名已解锁（仅限当前网络）。",
     },
     mobile: {
       title: "WOOV Mobile Guard",
@@ -1410,7 +1528,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `新电脑版本 (v${inc}) 低于手机端记录版本 (v${ph})，请先从手机导出最新 .woov 备份给新电脑。`,
       blockHandoverRevWindowTitle: "已拦截异常版本号交接",
       blockHandoverRevWindowDesc: (inc, ph) =>
-        `新电脑版本 (v${inc}) 超出手机端当前版本 (v${ph}) 允许的交接窗口，已拒绝交接。`,
+        `新电脑版本 (v${inc}) 超出手机端版本 (v${ph}) 的安全对齐窗口（最大允许领先 +10,000）。请先从手机导出最新 .woov 到新电脑导入，或先重新同步后再交接，拒绝异常版本号投毒。`,
       blockHandoverSamePcTitle: "交接仅限新电脑执行",
       blockHandoverSamePcDesc: "新电脑 ID 与当前已活跃主机相同，无需执行换机交接。",
       blockHandoverUnpairedTitle: "当前尚未配对任何主机",
@@ -1444,6 +1562,28 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       stateExportedOk: "已导出 Mobile Guard 状态 JSON",
       guardResetOk: "Mobile Guard 本地状态已清空",
       baseAttachedOk: "已附加基础 .woov 加密信封",
+      storageQuotaFullErr:
+        "手机浏览器本地存储已满（localStorage 5 MiB 上限）——本次变更未保存！请勿使用未落盘页面显示的确认码。请立即点击下方按钮导出裁判状态 JSON 并保存 .woov 影子备份，然后清理浏览器空间或在新的浏览器/主屏幕 PWA 环境中导入恢复。",
+      storageSaveErr: (d) =>
+        `写入手机浏览器存储失败（变更未保存、不发放确认码）：${d}。请立即导出裁判状态 JSON 备份数据。`,
+      storageQuotaWarn: (used, quota) =>
+        `手机存储空间接近上限（已用约 ${used} MiB / 配额 ${quota} MiB）。请定期「保存 .woov 影子备份」并「导出裁判状态」到「文件 / iCloud」，防止数据丢失或写入失败。`,
+      storageUsageLabel: (used) => `存储占用 约 ${used} / 5.00 MiB`,
+      storageSelfRescueHint: "未落盘的变更不会显示确认码。可先通过下方按钮自救导出当前状态：",
+      insecureContextWarn:
+        "当前页面不是安全上下文（非 HTTPS 也非 localhost）：浏览器禁止访问摄像头（getUserMedia）和加密计算接口（crypto.subtle）。请改用 https:// 地址（或本机 http://localhost）打开此页面后再扫码和生成确认码。",
+      howToUseTitle: "手机端使用说明（为什么不能直接用系统相机扫？）",
+      howToUseStep1:
+        "不能直接用 iPhone/安卓自带相机 App 扫：WOOV 二维码是 woov://guard/... 自定义链接，系统相机没有对应 App 处理它，只会显示一串文本。在本网页内扫码才会执行单活裁判、影子备份逻辑并算出 6 位确认码。",
+      howToUseStep2:
+        "请通过 HTTPS（或 localhost）打开本网页，并「添加到主屏幕」作为 PWA 使用（减少 iOS 存储回收）。普通 http://192.168.x.x 局域网链接会被浏览器禁用摄像头和加密接口。",
+      howToUseStep3:
+        "点击下方「打开摄像头扫码」（或拍照识别 / 手动粘贴 URI）扫描电脑屏幕上的二维码，核对金额、地址或版本号后点击确认按钮。",
+      howToUseStep4:
+        "手机显示 6 位确认码后，把这 6 位数字输入电脑对应弹窗完成确认。建议定期点击上方「保存 .woov 影子备份」和「导出裁判状态」留存文件。",
+      handoverRevAlignNote: (inc, next) =>
+        `版本号自动对齐：新电脑当前版本 v${inc} 领先于手机，确认交接后手机版本将自动对齐至 v${next}（已保留原绑定快照，如需撤回可点击恢复）。`,
+      undoHandoverBtn: "撤回上次交接（恢复原主力电脑）",
     },
   },
 };

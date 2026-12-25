@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import jsQR from "jsqr";
 import {
   AlertTriangle,
@@ -18,9 +18,14 @@ import {
   X,
 } from "lucide-react";
 import { CopyButton } from "./CopyButton";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { LOCALE_STORAGE_KEY, TRANSLATIONS, loadInitialLocale, type Locale } from "../i18n";
 import {
+  GUARD_PROTOCOL_VERSION,
+  MOBILE_GUARD_STORAGE_QUOTA_BYTES,
+  MOBILE_GUARD_STORAGE_WARN_BYTES,
   assemblePhoneShadowBackupEnvelope,
+  backupSaltMatches,
   buildApproveQrAuthMessage,
   buildBackupQrAuthMessage,
   buildBurnQrAuthMessage,
@@ -28,10 +33,14 @@ import {
   computeKeystoreDigestHex,
   computePatchContentHashHex,
   createEmptyMobileGuardState,
+  estimateMobileGuardStateBytes,
   formatGuardCode6,
   loadMobileGuardState,
+  MOBILE_GUARD_STORAGE_KEY,
   parseGuardUri,
-  saveMobileGuardState,
+  tryCommitMobileGuardState,
+  tryPersistMobileGuardState,
+  withMobileGuardStateLock,
   verifyQrAuthTagHex,
   type EncryptedEnvelope,
   type MobileGuardState,
@@ -79,9 +88,23 @@ export function MobileGuardApp() {
   const [pendingScan, setPendingScan] = useState<ParsedGuardUri | null>(null);
   const [scanAuthFailed, setScanAuthFailed] = useState<boolean>(false);
   const [pairAttachedEnv, setPairAttachedEnv] = useState<EncryptedEnvelope | null>(null);
-  const [pairDigestOk, setPairDigestOk] = useState<boolean>(false);
+  const [pairVerifiedDigest, setPairVerifiedDigest] = useState<string | null>(null);
+  const [scanSeq, setScanSeq] = useState<number>(0);
   const [issuedCode, setIssuedCode] = useState<IssuedCodeState | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [howToOpen, setHowToOpen] = useState<boolean>(() => !guardState.paired);
+
+  const storageUsedBytes = useMemo(() => {
+    try {
+      return estimateMobileGuardStateBytes(guardState);
+    } catch {
+      return 0;
+    }
+  }, [guardState]);
+  const isSecureCtx =
+    typeof window === "undefined" ||
+    (window.isSecureContext && Boolean(globalThis.crypto?.subtle));
 
   // Camera scanner refs & state
   const [cameraActive, setCameraActive] = useState<boolean>(false);
@@ -89,6 +112,23 @@ export function MobileGuardApp() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const scanIdRef = useRef<number>(0);
+  const guardStateRef = useRef<MobileGuardState>(guardState);
+  guardStateRef.current = guardState;
+  const pendingScanRef = useRef<ParsedGuardUri | null>(pendingScan);
+  pendingScanRef.current = pendingScan;
+
+  const pairDigestOk = Boolean(
+    pendingScan?.action === "pair" &&
+      pairAttachedEnv &&
+      pairVerifiedDigest === pendingScan.payload.keystoreDigestHex.toLowerCase() &&
+      pairAttachedEnv.kdf.saltB64 === pendingScan.payload.kdfSaltB64,
+  );
+
+  const dismissScan = useCallback(() => {
+    scanIdRef.current += 1;
+    setPendingScan(null);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -127,28 +167,140 @@ export function MobileGuardApp() {
 
   useEffect(() => stopCamera, [stopCamera]);
 
-  const persistState = useCallback((next: MobileGuardState) => {
-    saveMobileGuardState(next);
-    setGuardState(next);
-    void navigator.storage?.persist?.().catch(() => {});
+  // Single writer path for ALL localStorage guard-state mutations. Acquires a true cross-tab
+  // exclusive mutex (`navigator.locks` via `withMobileGuardStateLock`), re-reads latest persisted
+  // state inside the lock, merges via `mutate`, writes atomically, updates React state, and runs
+  // optional `afterCommit` (e.g. computing/showing 6-digit code) INSIDE the same lock.
+  const commitAtomic = useCallback(
+    async (
+      mutate: (current: MobileGuardState) =>
+        | { next: MobileGuardState }
+        | { abortReason: string },
+      afterCommit?: (committed: MobileGuardState) => Promise<void> | void,
+    ): Promise<boolean> => {
+      try {
+        return await withMobileGuardStateLock(async () => {
+        const res = tryCommitMobileGuardState(mutate);
+        if (!res.ok) {
+          if (res.reason.startsWith("ABORT:")) {
+            if (res.current) setGuardState(res.current);
+            const msg = res.reason.slice("ABORT:".length);
+            if (msg) setNotice({ kind: "err", text: msg });
+          } else {
+            setStorageError(
+              res.isQuotaExceeded
+                ? t.mobile.storageQuotaFullErr
+                : t.mobile.storageSaveErr(res.reason),
+            );
+          }
+          return false;
+        }
+        setStorageError(null);
+        setGuardState(res.state);
+        guardStateRef.current = res.state;
+        void navigator.storage?.persist?.().catch(() => {});
+        if (afterCommit) {
+          try {
+            await afterCommit(res.state);
+          } catch (err) {
+            setNotice({ kind: "err", text: String(err) });
+            return false;
+          }
+        }
+          return true;
+        });
+      } catch (err) {
+        // Web Locks unavailable or lock acquisition failed: fail closed, never mutate state,
+        // never call afterCommit (so no 6-digit code is ever shown).
+        setStorageError(t.mobile.storageSaveErr(String(err instanceof Error ? err.message : err)));
+        return false;
+      }
+    },
+    [t.mobile.storageQuotaFullErr, t.mobile.storageSaveErr],
+  );
+
+  // Runs an async critical section inside the exclusive cross-tab Web Lock. On lock failure
+  // (e.g. Web Locks unavailable) fails closed: never executes `task`, sets storageError instead.
+  const runLocked = useCallback(
+    async (task: () => Promise<void> | void): Promise<boolean> => {
+      try {
+        return await withMobileGuardStateLock(async () => {
+          try {
+            await task();
+            return true;
+          } catch (err) {
+            setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+            return false;
+          }
+        });
+      } catch (err) {
+        setStorageError(
+          t.mobile.storageSaveErr(String(err instanceof Error ? err.message : err)),
+        );
+        return false;
+      }
+    },
+    [t.mobile.storageSaveErr],
+  );
+
+  // Synchronous localStorage persist for use ONLY INSIDE an already-held Web Lock (never nests locks).
+  const persistInsideLock = useCallback(
+    (next: MobileGuardState): boolean => {
+      const res = tryPersistMobileGuardState(next);
+      if (!res.ok) {
+        setStorageError(
+          res.isQuotaExceeded
+            ? t.mobile.storageQuotaFullErr
+            : t.mobile.storageSaveErr(res.error),
+        );
+        return false;
+      }
+      setStorageError(null);
+      setGuardState(next);
+      guardStateRef.current = next;
+      void navigator.storage?.persist?.().catch(() => {});
+      return true;
+    },
+    [t.mobile.storageQuotaFullErr, t.mobile.storageSaveErr],
+  );
+
+  // Real-time sync when another browser tab writes guard state on the same origin.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === MOBILE_GUARD_STORAGE_KEY || e.key === null) {
+        const next = loadMobileGuardState();
+        setGuardState(next);
+        guardStateRef.current = next;
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
 
   const handleDecodedUri = useCallback(
     async (rawUri: string) => {
+      scanIdRef.current += 1;
+      const myScanId = scanIdRef.current;
+      setScanSeq(myScanId);
       try {
-        const parsed = parseGuardUri(rawUri);
+        const parsed = await parseGuardUri(rawUri);
+        if (scanIdRef.current !== myScanId) return;
         stopCamera();
         setNotice(null);
         setIssuedCode(null);
         setScanAuthFailed(false);
         setPairAttachedEnv(null);
-        setPairDigestOk(false);
+        setPairVerifiedDigest(null);
 
         if (parsed.action === "pair" && parsed.payload.inlineEnvelope) {
           const calc = await computeKeystoreDigestHex(parsed.payload.inlineEnvelope);
-          if (calc.toLowerCase() === parsed.payload.keystoreDigestHex.toLowerCase()) {
+          if (scanIdRef.current !== myScanId) return;
+          if (
+            calc.toLowerCase() === parsed.payload.keystoreDigestHex.toLowerCase() &&
+            parsed.payload.inlineEnvelope.kdf.saltB64 === parsed.payload.kdfSaltB64
+          ) {
             setPairAttachedEnv(parsed.payload.inlineEnvelope);
-            setPairDigestOk(true);
+            setPairVerifiedDigest(parsed.payload.keystoreDigestHex.toLowerCase());
           } else {
             setNotice({ kind: "err", text: t.mobile.pairBaseMismatch });
             return;
@@ -163,6 +315,7 @@ export function MobileGuardApp() {
             parsed.payload.nonceB64,
             parsed.payload.patchCipherB64,
           );
+          if (scanIdRef.current !== myScanId) return;
           if (calcHash.toLowerCase() !== parsed.payload.contentHashHex.toLowerCase()) {
             setNotice({ kind: "err", text: "Corrupted BACKUP QR: patch content hash mismatch" });
             return;
@@ -171,13 +324,14 @@ export function MobileGuardApp() {
 
         // Verify full 256-bit HMAC origin tag on active-PC BACKUP / APPROVE / BURN QRs
         // BEFORE auto-displaying any idempotent code or enabling confirmation!
+        const latestGuard = loadMobileGuardState();
         if (
           (parsed.action === "backup" ||
             parsed.action === "approve" ||
             parsed.action === "burn") &&
-          guardState.paired &&
-          guardState.pairingSecretHex &&
-          parsed.payload.deviceId === guardState.activeDeviceId
+          latestGuard.paired &&
+          latestGuard.pairingSecretHex &&
+          parsed.payload.deviceId === latestGuard.activeDeviceId
         ) {
           const canonicalMsg =
             parsed.action === "backup"
@@ -186,10 +340,11 @@ export function MobileGuardApp() {
                 ? buildApproveQrAuthMessage(parsed.payload)
                 : buildBurnQrAuthMessage(parsed.payload);
           const authOk = await verifyQrAuthTagHex(
-            guardState.pairingSecretHex,
+            latestGuard.pairingSecretHex!,
             canonicalMsg,
             parsed.payload.authTagHex,
           );
+          if (scanIdRef.current !== myScanId) return;
           if (!authOk) {
             setScanAuthFailed(true);
             setPendingScan(parsed);
@@ -198,79 +353,95 @@ export function MobileGuardApp() {
         }
 
         setPendingScan(parsed);
+        pendingScanRef.current = parsed;
 
-        // Auto-display matching code for idempotent APPROVE retry (identical digest)
-        if (
-          parsed.action === "approve" &&
-          guardState.paired &&
-          guardState.pairingSecretHex &&
-          guardState.activeDeviceId === parsed.payload.deviceId
-        ) {
-          const key = parsed.payload.lockArgsHex.toLowerCase();
-          const prev = guardState.approvedVaults[key];
-          if (
-            prev &&
-            prev.sighashDigestHex.toLowerCase() ===
-              parsed.payload.sighashDigestHex.toLowerCase()
-          ) {
-            const code6 = await computeGuardCode6(
-              guardState.pairingSecretHex,
-              "APPROVE",
-              parsed.payload.deviceId,
-              key,
-              parsed.payload.sighashDigestHex.toLowerCase(),
+        // Idempotent auto-display of already-persisted codes ALSO runs inside the cross-tab
+        // exclusive Web Lock and re-reads localStorage inside the lock. Without Web Locks this
+        // fails closed: no code is displayed and a clear storage error is shown instead.
+        await runLocked(async () => {
+            if (scanIdRef.current !== myScanId) return;
+            if (parsed.action !== "approve" && parsed.action !== "backup") return;
+            const fresh = loadMobileGuardState();
+            if (!fresh.paired || !fresh.pairingSecretHex || fresh.activeDeviceId !== parsed.payload.deviceId) {
+              return;
+            }
+            // Verify HMAC INSIDE the lock with the same `fresh.pairingSecretHex` used for code6.
+            const canonicalMsg =
+              parsed.action === "approve"
+                ? buildApproveQrAuthMessage(parsed.payload)
+                : buildBackupQrAuthMessage(parsed.payload);
+            const authOk = await verifyQrAuthTagHex(
+              fresh.pairingSecretHex,
+              canonicalMsg,
+              parsed.payload.authTagHex,
             );
-            setIssuedCode({
-              domain: "APPROVE",
-              code6,
-              subtitle: `Vault #${parsed.payload.index}`,
-            });
-          }
-        }
+            if (scanIdRef.current !== myScanId || !authOk) return;
 
-        // Auto-display matching code for exact idempotent BACKUP retry (no slot conflicts)
-        if (
-          parsed.action === "backup" &&
-          guardState.paired &&
-          guardState.pairingSecretHex &&
-          guardState.activeDeviceId === parsed.payload.deviceId &&
-          guardState.kdfSaltB64 === parsed.payload.kdfSaltB64
-        ) {
-          const key = parsed.payload.lockArgsHex.toLowerCase();
-          const prevPatch = guardState.incrementalPatches[key];
-          const otherSlotConflict = Object.values(guardState.incrementalPatches).some(
-            (other) =>
-              other.variant === parsed.payload.variant &&
-              other.index === parsed.payload.index &&
-              other.lockArgsHex.toLowerCase() !== key,
-          );
-          if (
-            !otherSlotConflict &&
-            prevPatch &&
-            prevPatch.variant === parsed.payload.variant &&
-            prevPatch.index === parsed.payload.index &&
-            prevPatch.contentHashHex.toLowerCase() ===
-              parsed.payload.contentHashHex.toLowerCase()
-          ) {
-            const code6 = await computeGuardCode6(
-              guardState.pairingSecretHex,
-              "BACKUP",
-              parsed.payload.deviceId,
-              key,
-              parsed.payload.contentHashHex.toLowerCase(),
-            );
-            setIssuedCode({
-              domain: "BACKUP",
-              code6,
-              subtitle: `Vault #${parsed.payload.index}`,
-            });
-          }
-        }
+            if (parsed.action === "approve") {
+              const key = parsed.payload.lockArgsHex.toLowerCase();
+              const prev = fresh.approvedVaults[key];
+              if (
+                prev &&
+                prev.sighashDigestHex.toLowerCase() === parsed.payload.sighashDigestHex.toLowerCase()
+              ) {
+                const code6 = await computeGuardCode6(
+                  fresh.pairingSecretHex,
+                  "APPROVE",
+                  parsed.payload.deviceId,
+                  key,
+                  parsed.payload.sighashDigestHex.toLowerCase(),
+                );
+                if (scanIdRef.current !== myScanId) return;
+                setIssuedCode({
+                  domain: "APPROVE",
+                  code6,
+                  subtitle: `Vault #${parsed.payload.index}`,
+                });
+              }
+              return;
+            }
+
+            if (
+              parsed.action === "backup" &&
+              backupSaltMatches(fresh.kdfSaltB64, parsed.payload)
+            ) {
+              const key = parsed.payload.lockArgsHex.toLowerCase();
+              const prevPatch = fresh.incrementalPatches[key];
+              const otherSlotConflict = Object.values(fresh.incrementalPatches).some(
+                (other) =>
+                  other.variant === parsed.payload.variant &&
+                  other.index === parsed.payload.index &&
+                  other.lockArgsHex.toLowerCase() !== key,
+              );
+              if (
+                !otherSlotConflict &&
+                prevPatch &&
+                prevPatch.variant === parsed.payload.variant &&
+                prevPatch.index === parsed.payload.index &&
+                prevPatch.contentHashHex.toLowerCase() === parsed.payload.contentHashHex.toLowerCase()
+              ) {
+                const code6 = await computeGuardCode6(
+                  fresh.pairingSecretHex,
+                  "BACKUP",
+                  parsed.payload.deviceId,
+                  key,
+                  parsed.payload.contentHashHex.toLowerCase(),
+                );
+                if (scanIdRef.current !== myScanId) return;
+                setIssuedCode({
+                  domain: "BACKUP",
+                  code6,
+                  subtitle: `Vault #${parsed.payload.index}`,
+                });
+              }
+            }
+        });
+
       } catch (err) {
         setNotice({ kind: "err", text: String(err) });
       }
     },
-    [guardState, stopCamera, t.mobile.pairBaseMismatch],
+    [runLocked, stopCamera, t.mobile.pairBaseMismatch],
   );
 
   const startCamera = async () => {
@@ -359,19 +530,27 @@ export function MobileGuardApp() {
   const handleAttachBaseEnvelopeForPair = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || pendingScan?.action !== "pair") return;
+    const curScan = pendingScanRef.current;
+    if (!file || curScan?.action !== "pair") return;
+    const myScanId = scanIdRef.current;
+    const expectedDigest = curScan.payload.keystoreDigestHex.toLowerCase();
+    const expectedSalt = curScan.payload.kdfSaltB64;
     try {
       const parsed = JSON.parse(await file.text()) as EncryptedEnvelope;
       const calc = await computeKeystoreDigestHex(parsed);
-      const matched = calc.toLowerCase() === pendingScan.payload.keystoreDigestHex.toLowerCase();
+      // Ignore stale file verification if user rescanned another PAIR QR meanwhile.
+      if (scanIdRef.current !== myScanId || pendingScanRef.current !== curScan) return;
+      const saltOk = !expectedSalt || parsed.kdf?.saltB64 === expectedSalt;
+      const matched = saltOk && calc.toLowerCase() === expectedDigest;
       setPairAttachedEnv(matched ? parsed : null);
-      setPairDigestOk(matched);
+      setPairVerifiedDigest(matched ? expectedDigest : null);
       if (!matched) {
         setNotice({ kind: "err", text: t.mobile.pairBaseMismatch });
       } else {
         setNotice(null);
       }
     } catch (err) {
+      if (scanIdRef.current !== myScanId) return;
       setNotice({ kind: "err", text: String(err) });
     }
   };
@@ -385,13 +564,23 @@ export function MobileGuardApp() {
       if (parsed.format !== "woov-keystore" || !parsed.kdf?.saltB64) {
         throw new Error("Invalid .woov file format");
       }
-      const next: MobileGuardState = {
-        ...guardState,
-        baseEnvelope: parsed,
-        kdfSaltB64: guardState.kdfSaltB64 ?? parsed.kdf.saltB64,
-        updatedAtUnix: Math.floor(Date.now() / 1000),
-      };
-      persistState(next);
+      const ok = await commitAtomic((cur) => {
+        // Never mix a different-salt base envelope with existing patches/receipts: all patch
+        // and tombstone AEAD keys derive from keystore KDF salt, so mixing salts makes the
+        // entire exported shadow .woov unrecoverable on PC.
+        if (cur.kdfSaltB64 !== null && parsed.kdf.saltB64 !== cur.kdfSaltB64) {
+          return { abortReason: "ABORT:" + t.mobile.blockSaltMismatchDesc };
+        }
+        return {
+          next: {
+            ...cur,
+            baseEnvelope: parsed,
+            kdfSaltB64: cur.kdfSaltB64 ?? parsed.kdf.saltB64,
+            updatedAtUnix: Math.floor(Date.now() / 1000),
+          },
+        };
+      });
+      if (!ok) return;
       setNotice({ kind: "ok", text: t.mobile.baseAttachedOk });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
@@ -401,303 +590,444 @@ export function MobileGuardApp() {
   const handleConfirmPair = async () => {
     if (pendingScan?.action !== "pair") return;
     const p = pendingScan.payload;
-    // Block switching to a different PC via ordinary PAIR on an already-paired phone!
-    if (guardState.paired && guardState.activeDeviceId && p.deviceId !== guardState.activeDeviceId) {
-      return;
-    }
-    if (guardState.paired && p.rev < guardState.revision) {
-      return;
-    }
-    if (!pairAttachedEnv || !pairDigestOk) {
+    const attachedEnv = pairAttachedEnv;
+    if (!attachedEnv || !pairDigestOk) {
       setNotice({ kind: "err", text: t.mobile.pairNeedBase });
       return;
     }
-    const now = Math.floor(Date.now() / 1000);
-    const sameSalt = guardState.kdfSaltB64 === p.kdfSaltB64;
-    const next: MobileGuardState = {
-      version: 1,
-      paired: true,
-      activeDeviceId: p.deviceId,
-      activeDeviceName: p.deviceName,
-      pairingSecretHex: p.pairingSecretHex,
-      revision: Math.max(guardState.revision, p.rev),
-      kdfSaltB64: p.kdfSaltB64,
-      baseEnvelope: pairAttachedEnv,
-      incrementalPatches: sameSalt ? guardState.incrementalPatches : {},
-      everPatchedLockArgs: sameSalt ? (guardState.everPatchedLockArgs ?? {}) : {},
-      approvedVaults: guardState.approvedVaults,
-      publicBurnReceipts: sameSalt ? guardState.publicBurnReceipts : {},
-      unsavedChanges: guardState.unsavedChanges + 1,
-      lastSavedAtUnix: guardState.lastSavedAtUnix,
-      updatedAtUnix: now,
-    };
-    persistState(next);
-    const code6 = await computeGuardCode6(
-      p.pairingSecretHex,
-      "PAIR",
-      p.deviceId,
-      "pair",
-      p.keystoreDigestHex,
-    );
-    setIssuedCode({
-      domain: "PAIR",
-      code6,
-      subtitle: `${p.deviceName} · Rev v${next.revision}`,
+    const myScanId = scanIdRef.current;
+    await runLocked(async () => {
+      if (scanIdRef.current !== myScanId) return;
+      const cur = loadMobileGuardState();
+      const calcDigest = await computeKeystoreDigestHex(attachedEnv);
+      if (scanIdRef.current !== myScanId) return;
+      if (
+        calcDigest.toLowerCase() !== p.keystoreDigestHex.toLowerCase() ||
+        attachedEnv.kdf.saltB64 !== p.kdfSaltB64
+      ) {
+        setNotice({ kind: "err", text: t.mobile.pairBaseMismatch });
+        return;
+      }
+      if (cur.paired && cur.activeDeviceId && p.deviceId !== cur.activeDeviceId) {
+        setGuardState(cur);
+        return;
+      }
+      if (cur.paired && p.rev < cur.revision) {
+        setGuardState(cur);
+        return;
+      }
+      const sameSalt = cur.kdfSaltB64 === p.kdfSaltB64;
+      const next: MobileGuardState = {
+        ...cur,
+        version: 1,
+        paired: true,
+        activeDeviceId: p.deviceId,
+        activeDeviceName: p.deviceName,
+        pairingSecretHex: p.pairingSecretHex,
+        revision: Math.max(cur.revision, p.rev),
+        kdfSaltB64: p.kdfSaltB64,
+        baseEnvelope: attachedEnv,
+        incrementalPatches: sameSalt ? cur.incrementalPatches : {},
+        everPatchedLockArgs: sameSalt ? (cur.everPatchedLockArgs ?? {}) : {},
+        approvedVaults: cur.approvedVaults,
+        publicBurnReceipts: sameSalt ? cur.publicBurnReceipts : {},
+        unsavedChanges: cur.unsavedChanges + 1,
+        lastSavedAtUnix: cur.lastSavedAtUnix,
+        updatedAtUnix: Math.floor(Date.now() / 1000),
+      };
+      if (!persistInsideLock(next)) return;
+      const code6 = await computeGuardCode6(
+        p.pairingSecretHex,
+        "PAIR",
+        p.deviceId,
+        "pair",
+        p.keystoreDigestHex,
+      );
+      if (scanIdRef.current !== myScanId) return;
+      setIssuedCode({
+        domain: "PAIR",
+        code6,
+        subtitle: `${p.deviceName} · Rev v${next.revision}`,
+      });
     });
   };
 
   const handleConfirmBackup = async () => {
-    if (pendingScan?.action !== "backup" || !guardState.pairingSecretHex || scanAuthFailed) return;
+    if (pendingScan?.action !== "backup") return;
     const p = pendingScan.payload;
-    if (!guardState.paired || p.deviceId !== guardState.activeDeviceId) return;
-    if (guardState.kdfSaltB64 !== null && p.kdfSaltB64 !== guardState.kdfSaltB64) return;
-    const authOk = await verifyQrAuthTagHex(
-      guardState.pairingSecretHex,
-      buildBackupQrAuthMessage(p),
-      p.authTagHex,
-    );
-    if (!authOk) {
-      setScanAuthFailed(true);
-      return;
-    }
-
+    if (scanAuthFailed) return;
+    const myScanId = scanIdRef.current;
     const key = p.lockArgsHex.toLowerCase();
-    const existing = guardState.incrementalPatches[key];
-    const sameKeyConflict = Boolean(
-      existing &&
-        (existing.contentHashHex.toLowerCase() !== p.contentHashHex.toLowerCase() ||
-          existing.variant !== p.variant ||
-          existing.index !== p.index),
-    );
-    const otherSlotConflict = Object.values(guardState.incrementalPatches).some(
-      (other) =>
-        other.variant === p.variant &&
-        other.index === p.index &&
-        other.lockArgsHex.toLowerCase() !== key,
-    );
-    if (sameKeyConflict || otherSlotConflict) return;
 
-    const now = Math.floor(Date.now() / 1000);
-    const alreadySame = Boolean(existing);
+    // HMAC verification, binding checks, persistence and code6 computation ALL happen inside
+    // ONE exclusive Web Lock using the SAME `cur.pairingSecretHex` — a concurrent re-pair from
+    // another tab (same deviceId but rotated secret & salt) can never slip in between.
+    await runLocked(async () => {
+      if (scanIdRef.current !== myScanId) return;
+      const cur = loadMobileGuardState();
+      if (!cur.paired || !cur.pairingSecretHex || cur.activeDeviceId !== p.deviceId) {
+        setGuardState(cur);
+        return;
+      }
+      const authOk = await verifyQrAuthTagHex(
+        cur.pairingSecretHex,
+        buildBackupQrAuthMessage(p),
+        p.authTagHex,
+      );
+      if (scanIdRef.current !== myScanId) return;
+      if (!authOk) {
+        setScanAuthFailed(true);
+        return;
+      }
+      if (cur.kdfSaltB64 !== null && !backupSaltMatches(cur.kdfSaltB64, p)) {
+        setGuardState(cur);
+        return;
+      }
 
-    const next: MobileGuardState = {
-      ...guardState,
-      revision: Math.max(guardState.revision, p.rev),
-      incrementalPatches: {
-        ...guardState.incrementalPatches,
-        [key]: {
-          variant: p.variant,
-          index: p.index,
-          lockArgsHex: key,
-          createdAtUnix: p.createdAtUnix,
-          nonceB64: p.nonceB64,
-          patchCipherB64: p.patchCipherB64,
-          contentHashHex: p.contentHashHex.toLowerCase(),
+      const existing = cur.incrementalPatches[key];
+      const sameKeyConflict = Boolean(
+        existing &&
+          (existing.contentHashHex.toLowerCase() !== p.contentHashHex.toLowerCase() ||
+            existing.variant !== p.variant ||
+            existing.index !== p.index),
+      );
+      const otherSlotConflict = Object.values(cur.incrementalPatches).some(
+        (other) =>
+          other.variant === p.variant &&
+          other.index === p.index &&
+          other.lockArgsHex.toLowerCase() !== key,
+      );
+      if (sameKeyConflict || otherSlotConflict) {
+        setGuardState(cur);
+        return;
+      }
+
+      const patchEntry = {
+        variant: p.variant,
+        index: p.index,
+        lockArgsHex: key,
+        createdAtUnix: p.createdAtUnix,
+        nonceB64: p.nonceB64,
+        patchCipherB64: p.patchCipherB64,
+        contentHashHex: p.contentHashHex.toLowerCase(),
+      };
+      const next: MobileGuardState = {
+        ...cur,
+        revision: Math.max(cur.revision, p.rev),
+        incrementalPatches: {
+          ...cur.incrementalPatches,
+          [key]: patchEntry,
         },
-      },
-      everPatchedLockArgs: {
-        ...(guardState.everPatchedLockArgs ?? {}),
-        [key]: true,
-      },
-      unsavedChanges: alreadySame ? guardState.unsavedChanges : guardState.unsavedChanges + 1,
-      updatedAtUnix: now,
-    };
-    persistState(next);
-    const code6 = await computeGuardCode6(
-      guardState.pairingSecretHex,
-      "BACKUP",
-      p.deviceId,
-      key,
-      p.contentHashHex.toLowerCase(),
-    );
-    setIssuedCode({
-      domain: "BACKUP",
-      code6,
-      subtitle: `Vault #${p.index} (${p.variant})`,
+        everPatchedLockArgs: {
+          ...(cur.everPatchedLockArgs ?? {}),
+          [key]: true,
+        },
+        unsavedChanges: existing ? cur.unsavedChanges : cur.unsavedChanges + 1,
+        updatedAtUnix: Math.floor(Date.now() / 1000),
+      };
+      if (!persistInsideLock(next)) return;
+      const code6 = await computeGuardCode6(
+        cur.pairingSecretHex!,
+        "BACKUP",
+        p.deviceId,
+        key,
+        p.contentHashHex.toLowerCase(),
+      );
+      if (scanIdRef.current !== myScanId) return;
+      setIssuedCode({
+        domain: "BACKUP",
+        code6,
+        subtitle: `Vault #${p.index} (${p.variant})`,
+      });
     });
   };
 
   const handleConfirmApprove = async () => {
-    if (pendingScan?.action !== "approve" || !guardState.pairingSecretHex || scanAuthFailed) return;
+    if (pendingScan?.action !== "approve" || scanAuthFailed) return;
     const p = pendingScan.payload;
     const key = p.lockArgsHex.toLowerCase();
     const digestLower = p.sighashDigestHex.toLowerCase();
-    const now = Math.floor(Date.now() / 1000);
+    const myScanId = scanIdRef.current;
 
-    // Double-check invariants & origin HMAC immediately before persisting
-    if (!guardState.paired || p.deviceId !== guardState.activeDeviceId) return;
-    const authOk = await verifyQrAuthTagHex(
-      guardState.pairingSecretHex,
-      buildApproveQrAuthMessage(p),
-      p.authTagHex,
-    );
-    if (!authOk) {
-      setScanAuthFailed(true);
-      return;
-    }
-    const existing = guardState.approvedVaults[key];
-    if (existing && existing.sighashDigestHex.toLowerCase() !== digestLower) return;
+    await runLocked(async () => {
+      if (scanIdRef.current !== myScanId) return;
+      const cur = loadMobileGuardState();
+      if (!cur.paired || !cur.pairingSecretHex || cur.activeDeviceId !== p.deviceId) {
+        setGuardState(cur);
+        return;
+      }
+      const authOk = await verifyQrAuthTagHex(
+        cur.pairingSecretHex,
+        buildApproveQrAuthMessage(p),
+        p.authTagHex,
+      );
+      if (scanIdRef.current !== myScanId) return;
+      if (!authOk) {
+        setScanAuthFailed(true);
+        return;
+      }
+      const existing = cur.approvedVaults[key];
+      if (existing && existing.sighashDigestHex.toLowerCase() !== digestLower) {
+        setGuardState(cur); // red double-sign card renders from current persisted approvals
+        return;
+      }
 
-    // Persist approval lock BEFORE computing/revealing the 6-digit APPROVE code!
-    const next: MobileGuardState = {
-      ...guardState,
-      revision: Math.max(guardState.revision, p.rev),
-      approvedVaults: {
-        ...guardState.approvedVaults,
-        [key]: existing ?? {
-          sighashDigestHex: digestLower,
-          approvedAtUnix: now,
-          destination: p.destination,
-          amountShannons: p.amountShannons,
-          feeShannons: p.feeShannons,
-          variant: p.variant,
-          index: p.index,
-          sighashMode: p.sighashMode,
+      const next: MobileGuardState = {
+        ...cur,
+        revision: Math.max(cur.revision, p.rev),
+        approvedVaults: {
+          ...cur.approvedVaults,
+          [key]: existing ?? {
+            sighashDigestHex: digestLower,
+            approvedAtUnix: Math.floor(Date.now() / 1000),
+            destination: p.destination,
+            amountShannons: p.amountShannons,
+            feeShannons: p.feeShannons,
+            variant: p.variant,
+            index: p.index,
+            sighashMode: p.sighashMode,
+          },
         },
-      },
-      updatedAtUnix: now,
-    };
-    persistState(next);
-
-    const code6 = await computeGuardCode6(
-      guardState.pairingSecretHex,
-      "APPROVE",
-      p.deviceId,
-      key,
-      digestLower,
-    );
-    setIssuedCode({
-      domain: "APPROVE",
-      code6,
-      subtitle: `Vault #${p.index} · ${formatShannonsAsCkb(p.amountShannons)}`,
+        updatedAtUnix: Math.floor(Date.now() / 1000),
+      };
+      // Persist approvedVaults BEFORE computing/showing code6 — all inside one lock & binding.
+      if (!persistInsideLock(next)) return;
+      const code6 = await computeGuardCode6(
+        cur.pairingSecretHex!,
+        "APPROVE",
+        p.deviceId,
+        key,
+        digestLower,
+      );
+      if (scanIdRef.current !== myScanId) return;
+      setIssuedCode({
+        domain: "APPROVE",
+        code6,
+        subtitle: `Vault #${p.index} · ${formatShannonsAsCkb(p.amountShannons)}`,
+      });
     });
   };
 
   const handleConfirmBurn = async () => {
-    if (pendingScan?.action !== "burn" || !guardState.pairingSecretHex || scanAuthFailed) return;
+    if (pendingScan?.action !== "burn" || scanAuthFailed) return;
     const p = pendingScan.payload;
-    if (!guardState.paired || p.deviceId !== guardState.activeDeviceId) return;
-    if (p.burnRecord.broadcastCompleted === false) return;
-    const authOk = await verifyQrAuthTagHex(
-      guardState.pairingSecretHex,
-      buildBurnQrAuthMessage(p),
-      p.authTagHex,
-    );
-    if (!authOk) {
-      setScanAuthFailed(true);
-      return;
-    }
+    if (p.burnRecord.broadcastCompleted !== true) return;
+    const myScanId = scanIdRef.current;
     const key = p.lockArgsHex.toLowerCase();
-    const now = Math.floor(Date.now() / 1000);
 
-    // Drop any incremental secret ciphertext for this burned vault!
-    const nextPatches = { ...guardState.incrementalPatches };
-    delete nextPatches[key];
+    await runLocked(async () => {
+      if (scanIdRef.current !== myScanId) return;
+      const cur = loadMobileGuardState();
+      if (!cur.paired || !cur.pairingSecretHex || cur.activeDeviceId !== p.deviceId) {
+        setGuardState(cur);
+        return;
+      }
+      const authOk = await verifyQrAuthTagHex(
+        cur.pairingSecretHex,
+        buildBurnQrAuthMessage(p),
+        p.authTagHex,
+      );
+      if (scanIdRef.current !== myScanId) return;
+      if (!authOk) {
+        setScanAuthFailed(true);
+        return;
+      }
 
-    const next: MobileGuardState = {
-      ...guardState,
-      revision: Math.max(guardState.revision, p.rev),
-      incrementalPatches: nextPatches,
-      publicBurnReceipts: {
-        ...guardState.publicBurnReceipts,
-        [key]: {
-          variant: p.variant,
-          index: p.index,
-          lockArgsHex: key,
-          ...(p.pkRootHex ? { pkRootHex: p.pkRootHex } : {}),
-          ...(p.pubSeedHex ? { pubSeedHex: p.pubSeedHex } : {}),
-          ...(p.randomizerHex ? { randomizerHex: p.randomizerHex } : {}),
-          ...(p.createdAtUnix != null ? { createdAtUnix: p.createdAtUnix } : {}),
-          ...(p.tombstoneNonceB64 ? { tombstoneNonceB64: p.tombstoneNonceB64 } : {}),
-          ...(p.tombstoneCipherB64 ? { tombstoneCipherB64: p.tombstoneCipherB64 } : {}),
-          burnRecord: {
-            ...p.burnRecord,
-            burnSyncedToGuard: true,
-            broadcastCompleted: true,
-          },
+      const now = Math.floor(Date.now() / 1000);
+      const receiptEntry =
+        p.v === GUARD_PROTOCOL_VERSION
+          ? {
+              variant: p.variant,
+              index: p.index,
+              lockArgsHex: key,
+              createdAtUnix: p.createdAtUnix ?? now,
+              ...(p.tombstoneNonceB64 ? { tombstoneNonceB64: p.tombstoneNonceB64 } : {}),
+              ...(p.tombstoneCipherB64 ? { tombstoneCipherB64: p.tombstoneCipherB64 } : {}),
+              burnRecord: {
+                index: p.index,
+                messageDigestHex: p.burnRecord.txHash.toLowerCase(),
+                txHash: p.burnRecord.txHash.toLowerCase(),
+                destination: p.burnRecord.destination || "",
+                cycles: null,
+                witnessBytes: p.burnRecord.witnessBytes,
+                signedAtUnix: p.burnRecord.signedAtUnix || now,
+                variant: p.variant,
+                sighashMode: p.burnRecord.sighashMode,
+                witnessLockHex: null,
+                ctr: null,
+                bumpCount: 0,
+                lastFeeShannons: null,
+                partialInputs: [],
+                partialOutputShannons: null,
+                burnSyncedToGuard: true,
+                broadcastCompleted: true,
+              },
+            }
+          : {
+              variant: p.variant,
+              index: p.index,
+              lockArgsHex: key,
+              ...(p.pkRootHex ? { pkRootHex: p.pkRootHex } : {}),
+              ...(p.pubSeedHex ? { pubSeedHex: p.pubSeedHex } : {}),
+              ...(p.randomizerHex ? { randomizerHex: p.randomizerHex } : {}),
+              ...(p.createdAtUnix != null ? { createdAtUnix: p.createdAtUnix } : {}),
+              ...(p.tombstoneNonceB64 ? { tombstoneNonceB64: p.tombstoneNonceB64 } : {}),
+              ...(p.tombstoneCipherB64 ? { tombstoneCipherB64: p.tombstoneCipherB64 } : {}),
+              burnRecord: {
+                ...p.burnRecord,
+                burnSyncedToGuard: true,
+                broadcastCompleted: true,
+              },
+            };
+
+      const nextPatches = { ...cur.incrementalPatches };
+      delete nextPatches[key];
+      const next: MobileGuardState = {
+        ...cur,
+        revision: Math.max(cur.revision, p.rev),
+        incrementalPatches: nextPatches,
+        publicBurnReceipts: {
+          ...cur.publicBurnReceipts,
+          [key]: receiptEntry,
         },
-      },
-      unsavedChanges: guardState.unsavedChanges + 1,
-      updatedAtUnix: now,
-    };
-    persistState(next);
-
-    const code6 = await computeGuardCode6(
-      guardState.pairingSecretHex,
-      "BURN",
-      p.deviceId,
-      key,
-      p.burnRecord.txHash.toLowerCase(),
-    );
-    setIssuedCode({
-      domain: "BURN",
-      code6,
-      subtitle: `Vault #${p.index} · Burned & Wiped`,
+        unsavedChanges: cur.unsavedChanges + 1,
+        updatedAtUnix: now,
+      };
+      if (!persistInsideLock(next)) return;
+      const code6 = await computeGuardCode6(
+        cur.pairingSecretHex!,
+        "BURN",
+        p.deviceId,
+        key,
+        p.burnRecord.txHash.toLowerCase(),
+      );
+      if (scanIdRef.current !== myScanId) return;
+      setIssuedCode({
+        domain: "BURN",
+        code6,
+        subtitle: `Vault #${p.index} · Burned & Wiped`,
+      });
     });
   };
+
+  const MAX_HANDOVER_REV_JUMP = 10_000;
 
   const handleConfirmHandover = async () => {
     if (pendingScan?.action !== "handover") return;
     const p = pendingScan.payload;
-    if (!guardState.paired || !guardState.activeDeviceId || !guardState.kdfSaltB64) return;
-    if (p.newDeviceId === guardState.activeDeviceId) return;
-    if (p.kdfSaltB64 !== guardState.kdfSaltB64) return;
-    if (p.rev < guardState.revision || p.rev > guardState.revision + 2) return;
-
-    const now = Math.floor(Date.now() / 1000);
-    const next: MobileGuardState = {
-      ...guardState,
-      paired: true,
-      activeDeviceId: p.newDeviceId,
-      activeDeviceName: p.newDeviceName,
-      pairingSecretHex: p.newPairingSecretHex,
-      revision: Math.max(guardState.revision, p.rev) + 1,
-      kdfSaltB64: guardState.kdfSaltB64,
-      updatedAtUnix: now,
-    };
-    persistState(next);
-
-    const code6 = await computeGuardCode6(
-      p.newPairingSecretHex,
-      "HANDOVER",
-      p.newDeviceId,
-      "handover",
-      p.keystoreDigestHex.toLowerCase(),
+    const myScanId = scanIdRef.current;
+    await commitAtomic(
+      (cur) => {
+        if (
+          !cur.paired ||
+          !cur.activeDeviceId ||
+          !cur.pairingSecretHex ||
+          !cur.kdfSaltB64 ||
+          p.newDeviceId === cur.activeDeviceId ||
+          p.kdfSaltB64 !== cur.kdfSaltB64 ||
+          !Number.isSafeInteger(p.rev) ||
+          p.rev < cur.revision ||
+          p.rev - cur.revision > MAX_HANDOVER_REV_JUMP ||
+          p.rev + 1 >= Number.MAX_SAFE_INTEGER
+        ) {
+          return { abortReason: "ABORT:" };
+        }
+        return {
+          next: {
+            ...cur,
+            paired: true,
+            activeDeviceId: p.newDeviceId,
+            activeDeviceName: p.newDeviceName,
+            pairingSecretHex: p.newPairingSecretHex,
+            revision: Math.max(cur.revision, p.rev) + 1,
+            kdfSaltB64: cur.kdfSaltB64,
+            previousBinding: {
+              activeDeviceId: cur.activeDeviceId,
+              activeDeviceName: cur.activeDeviceName,
+              pairingSecretHex: cur.pairingSecretHex,
+              revision: cur.revision,
+              kdfSaltB64: cur.kdfSaltB64,
+            },
+            updatedAtUnix: Math.floor(Date.now() / 1000),
+          },
+        };
+      },
+      async (committed) => {
+        const code6 = await computeGuardCode6(
+          p.newPairingSecretHex,
+          "HANDOVER",
+          p.newDeviceId,
+          "handover",
+          p.keystoreDigestHex.toLowerCase(),
+        );
+        if (scanIdRef.current !== myScanId) return;
+        setIssuedCode({
+          domain: "HANDOVER",
+          code6,
+          subtitle: `${p.newDeviceName} · Rev v${committed.revision}`,
+        });
+      },
     );
-    setIssuedCode({
-      domain: "HANDOVER",
-      code6,
-      subtitle: `${p.newDeviceName} · Rev v${next.revision}`,
-    });
   };
 
-  const handleSaveShadowBackup = () => {
-    try {
-      const assembled = assemblePhoneShadowBackupEnvelope(guardState);
-      const filename = `woov-shadow-rev${guardState.revision}-${new Date().toISOString().slice(0, 10)}.woov`;
-      const blob = new Blob([JSON.stringify(assembled, null, 2)], {
-        type: "application/json",
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+  const handleUndoHandover = async () => {
+    await commitAtomic(
+      (cur) => {
+        const prev = cur.previousBinding;
+        if (!prev) return { abortReason: "ABORT:" };
+        return {
+          next: {
+            ...cur,
+            paired: true,
+            activeDeviceId: prev.activeDeviceId,
+            activeDeviceName: prev.activeDeviceName,
+            pairingSecretHex: prev.pairingSecretHex,
+            kdfSaltB64: prev.kdfSaltB64,
+            // Restore the exact revision belonging to the saved previous binding tuple so the
+            // original PC's PAIR / HANDOVER (same revision) passes the stale check.
+            revision: prev.revision,
+            previousBinding: null,
+            updatedAtUnix: Math.floor(Date.now() / 1000),
+          },
+        };
+      },
+      async () => {
+        dismissScan();
+        setIssuedCode(null);
+      },
+    );
+  };
 
-      const now = Math.floor(Date.now() / 1000);
-      persistState({
-        ...guardState,
-        unsavedChanges: 0,
-        lastSavedAtUnix: now,
-        updatedAtUnix: now,
-      });
-      setNotice({ kind: "ok", text: t.mobile.savedShadowOk(filename) });
-    } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
-    }
+  const handleSaveShadowBackup = async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await commitAtomic(
+      // Only update save markers on fresh persisted state — never overwrite concurrent
+      // approvedVaults, patches or receipts from another tab with a stale snapshot!
+      (cur) => ({
+        next: {
+          ...cur,
+          unsavedChanges: 0,
+          lastSavedAtUnix: now,
+          updatedAtUnix: now,
+        },
+      }),
+      async (committed) => {
+        const assembled = assemblePhoneShadowBackupEnvelope(committed);
+        const filename = `woov-shadow-rev${committed.revision}-${new Date().toISOString().slice(0, 10)}.woov`;
+        const blob = new Blob([JSON.stringify(assembled, null, 2)], {
+          type: "application/json",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setNotice({ kind: "ok", text: t.mobile.savedShadowOk(filename) });
+      },
+    );
   };
 
   const handleExportGuardState = () => {
@@ -723,11 +1053,14 @@ export function MobileGuardApp() {
     try {
       const parsed = JSON.parse(await file.text()) as MobileGuardState;
       if (parsed.version !== 1) throw new Error("Invalid guard state file");
-      persistState({
-        ...createEmptyMobileGuardState(),
-        ...parsed,
-      });
-      setPendingScan(null);
+      const ok = await commitAtomic(() => ({
+        next: {
+          ...createEmptyMobileGuardState(),
+          ...parsed,
+        },
+      }));
+      if (!ok) return;
+      dismissScan();
       setIssuedCode(null);
       setNotice({ kind: "ok", text: t.mobile.stateImportedOk });
     } catch (err) {
@@ -735,10 +1068,12 @@ export function MobileGuardApp() {
     }
   };
 
-  const handleResetGuard = () => {
-    const empty = createEmptyMobileGuardState();
-    persistState(empty);
-    setPendingScan(null);
+  const handleResetGuard = async () => {
+    const ok = await commitAtomic(() => ({
+      next: createEmptyMobileGuardState(),
+    }));
+    if (!ok) return;
+    dismissScan();
     setIssuedCode(null);
     setUriInput("");
     setNotice({ kind: "ok", text: t.mobile.guardResetOk });
@@ -796,6 +1131,62 @@ export function MobileGuardApp() {
           </div>
         )}
 
+        {/* Persistent storage failure alert — never silently lose arbiter/backup state */}
+        {storageError && (
+          <section className="mg-card mg-alert-card" role="alert" data-testid="mobile-storage-error">
+            <div className="mg-block-head">
+              <ShieldAlert size={20} />
+              <strong>Storage Save Failed</strong>
+            </div>
+            <p>{storageError}</p>
+            <p className="ok-row-sub">{t.mobile.storageSelfRescueHint}</p>
+            <div className="mg-util-row">
+              <button type="button" className="ok-btn ok-btn-sm ok-btn-amber" onClick={handleExportGuardState}>
+                <Download size={12} />
+                <span>{t.mobile.exportStateBtn}</span>
+              </button>
+              {guardState.baseEnvelope && (
+                <button type="button" className="ok-btn ok-btn-sm ok-btn-secondary" onClick={() => void handleSaveShadowBackup()}>
+                  <Download size={12} />
+                  <span>{t.mobile.saveShadowBtn}</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
+        {!isSecureCtx && (
+          <div className="ok-warn-strip" role="alert" data-testid="mobile-insecure-context">
+            {t.mobile.insecureContextWarn}
+          </div>
+        )}
+
+        {storageUsedBytes >= MOBILE_GUARD_STORAGE_WARN_BYTES && !storageError && (
+          <div className="ok-inline-info" role="status">
+            <span>
+              {t.mobile.storageQuotaWarn(
+                (storageUsedBytes / 1048576).toFixed(2),
+                (MOBILE_GUARD_STORAGE_QUOTA_BYTES / 1048576).toFixed(2),
+              )}
+            </span>
+          </div>
+        )}
+
+        {/* How-to-use guide (explains why system Camera app cannot be used directly) */}
+        <details
+          className="mg-card mg-howto-card"
+          open={howToOpen}
+          onToggle={(e) => setHowToOpen(e.currentTarget.open)}
+        >
+          <summary className="mg-howto-summary">{t.mobile.howToUseTitle}</summary>
+          <ol className="mg-howto-list">
+            <li>{t.mobile.howToUseStep1}</li>
+            <li>{t.mobile.howToUseStep2}</li>
+            <li>{t.mobile.howToUseStep3}</li>
+            <li>{t.mobile.howToUseStep4}</li>
+          </ol>
+        </details>
+
         {/* Persistent Status & Shadow Backup Card */}
         <section className="mg-card">
           <div className="mg-status-top">
@@ -830,13 +1221,17 @@ export function MobileGuardApp() {
             </div>
           </div>
 
+          <div className="ok-row-sub num-tabular" style={{ fontSize: 11 }}>
+            {t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
+          </div>
+
           <button
             type="button"
             className={`ok-btn ok-btn-rect ok-btn-full ${
               guardState.unsavedChanges > 0 ? "ok-btn-amber" : "ok-btn-secondary"
             }`}
             disabled={!guardState.baseEnvelope}
-            onClick={handleSaveShadowBackup}
+            onClick={() => void handleSaveShadowBackup()}
           >
             <Download size={15} />
             <span>{t.mobile.saveShadowBtn}</span>
@@ -876,7 +1271,13 @@ export function MobileGuardApp() {
                 onChange={(e) => void handleImportGuardState(e)}
               />
             </label>
-            <button type="button" className="ok-chip" onClick={handleResetGuard}>
+            {guardState.previousBinding && (
+              <button type="button" className="ok-chip" onClick={() => void handleUndoHandover()}>
+                <RotateCcw size={11} style={{ marginRight: 4 }} />
+                {t.mobile.undoHandoverBtn}
+              </button>
+            )}
+            <button type="button" className="ok-chip" onClick={() => void handleResetGuard()}>
               <RotateCcw size={11} style={{ marginRight: 4 }} />
               {t.mobile.resetGuardBtn}
             </button>
@@ -907,7 +1308,7 @@ export function MobileGuardApp() {
                 className="ok-btn ok-btn-sm ok-btn-ghost"
                 onClick={() => {
                   setIssuedCode(null);
-                  setPendingScan(null);
+                  dismissScan();
                 }}
               >
                 {t.mobile.dismissBtn}
@@ -919,6 +1320,12 @@ export function MobileGuardApp() {
         {/* Active Scan Handler Card */}
         {pendingScan && (
           <section className="mg-card">
+            <ErrorBoundary
+              resetKey={scanSeq}
+              title={t.guard.qrPanelErrorTitle}
+              dismissLabel={t.common.close}
+              onDismiss={dismissScan}
+            >
             {/* 1. PAIR */}
             {pendingScan.action === "pair" && (() => {
               const p = pendingScan.payload;
@@ -963,7 +1370,7 @@ export function MobileGuardApp() {
                     <button
                       type="button"
                       className="ok-icon-btn"
-                      onClick={() => setPendingScan(null)}
+                      onClick={dismissScan}
                       aria-label={t.common.close}
                     >
                       <X size={16} />
@@ -1038,8 +1445,7 @@ export function MobileGuardApp() {
               const saltBlock =
                 !inactiveBlock &&
                 !scanAuthFailed &&
-                guardState.kdfSaltB64 !== null &&
-                p.kdfSaltB64 !== guardState.kdfSaltB64;
+                !backupSaltMatches(guardState.kdfSaltB64, p);
               const key = p.lockArgsHex.toLowerCase();
               const existing = guardState.incrementalPatches[key];
               const sameKeyConflict = Boolean(
@@ -1116,7 +1522,7 @@ export function MobileGuardApp() {
                     <button
                       type="button"
                       className="ok-icon-btn"
-                      onClick={() => setPendingScan(null)}
+                      onClick={dismissScan}
                       aria-label={t.common.close}
                     >
                       <X size={16} />
@@ -1240,7 +1646,7 @@ export function MobileGuardApp() {
                     <button
                       type="button"
                       className="ok-icon-btn"
-                      onClick={() => setPendingScan(null)}
+                      onClick={dismissScan}
                       aria-label={t.common.close}
                     >
                       <X size={16} />
@@ -1305,7 +1711,7 @@ export function MobileGuardApp() {
             {pendingScan.action === "burn" && (() => {
               const p = pendingScan.payload;
               const inactiveBlock = !guardState.paired || p.deviceId !== guardState.activeDeviceId;
-              const unbroadcastBlock = !inactiveBlock && !scanAuthFailed && p.burnRecord.broadcastCompleted === false;
+              const unbroadcastBlock = !inactiveBlock && !scanAuthFailed && p.burnRecord.broadcastCompleted !== true;
 
               if (inactiveBlock) {
                 return (
@@ -1354,7 +1760,7 @@ export function MobileGuardApp() {
                     <button
                       type="button"
                       className="ok-icon-btn"
-                      onClick={() => setPendingScan(null)}
+                      onClick={dismissScan}
                       aria-label={t.common.close}
                     >
                       <X size={16} />
@@ -1374,12 +1780,14 @@ export function MobileGuardApp() {
                         {truncateMiddle(p.burnRecord.txHash, 12, 10)}
                       </span>
                     </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.burnRecord.destination, 12, 8)}
-                      </span>
-                    </div>
+                    {p.burnRecord.destination && (
+                      <div className="ok-receipt-row">
+                        <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
+                        <span className="ok-receipt-v mono">
+                          {truncateMiddle(p.burnRecord.destination, 12, 8)}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <button
@@ -1402,7 +1810,23 @@ export function MobileGuardApp() {
               const saltBlock = !unpairedBlock && !samePcBlock && p.kdfSaltB64 !== guardState.kdfSaltB64;
               const staleBlock = !unpairedBlock && !samePcBlock && !saltBlock && p.rev < guardState.revision;
               const revWindowBlock =
-                !unpairedBlock && !samePcBlock && !saltBlock && !staleBlock && p.rev > guardState.revision + 2;
+                !unpairedBlock &&
+                !samePcBlock &&
+                !saltBlock &&
+                !staleBlock &&
+                (p.rev - guardState.revision > 10_000 || p.rev + 1 >= Number.MAX_SAFE_INTEGER);
+
+              if (revWindowBlock) {
+                return (
+                  <div className="mg-block-card" role="alert" data-testid="block-handover-rev-window">
+                    <div className="mg-block-head">
+                      <AlertTriangle size={22} />
+                      <strong>{t.mobile.blockHandoverRevWindowTitle}</strong>
+                    </div>
+                    <p>{t.mobile.blockHandoverRevWindowDesc(p.rev, guardState.revision)}</p>
+                  </div>
+                );
+              }
 
               if (unpairedBlock) {
                 return (
@@ -1448,18 +1872,6 @@ export function MobileGuardApp() {
                   </div>
                 );
               }
-              if (revWindowBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-handover-rev-window">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockHandoverRevWindowTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockHandoverRevWindowDesc(p.rev, guardState.revision)}</p>
-                  </div>
-                );
-              }
-
               return (
                 <>
                   <div className="ok-sheet-head">
@@ -1467,7 +1879,7 @@ export function MobileGuardApp() {
                     <button
                       type="button"
                       className="ok-icon-btn"
-                      onClick={() => setPendingScan(null)}
+                      onClick={dismissScan}
                       aria-label={t.common.close}
                     >
                       <X size={16} />
@@ -1502,6 +1914,12 @@ export function MobileGuardApp() {
                     </div>
                   </div>
 
+                  {p.rev > guardState.revision && (
+                    <div className="ok-inline-info">
+                      <span>{t.mobile.handoverRevAlignNote(p.rev, p.rev + 1)}</span>
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
@@ -1513,6 +1931,7 @@ export function MobileGuardApp() {
                 </>
               );
             })()}
+            </ErrorBoundary>
           </section>
         )}
 

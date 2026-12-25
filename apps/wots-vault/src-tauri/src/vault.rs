@@ -109,6 +109,40 @@ pub struct VaultInfo {
     #[serde(default = "default_true")]
     pub backup_confirmed: bool,
     pub burn_record: Option<BurnRecord>,
+    #[serde(default)]
+    pub chain_unverified: bool,
+    #[serde(default)]
+    pub restored_from_backup: bool,
+    #[serde(default)]
+    pub chain_verified_script_ids: Vec<String>,
+    pub chain_confirmed_script_ids: Vec<String>,
+}
+
+/// On-chain observation for a single vault lock script, supplied by the client RPC layer
+/// (`ckb.ts`) and consumed by the keystore's pure chain-safety state machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultChainObservation {
+    pub lock_args_hex: String,
+    /// Exact lock-script identity (`{network}|{code_hash}|{hash_type}`) this observation was
+    /// queried against — prevents cross-network/script false release of quarantine.
+    #[serde(default)]
+    pub script_id: String,
+    /// False when RPC failed or device is offline — secrets stay quarantined (fail-closed).
+    pub chain_checked: bool,
+    pub live_cell_count: u64,
+    pub history_tx_count: u64,
+    /// Number of historical transactions that consume an input locked by this script.
+    pub spend_tx_count: u64,
+    pub first_spend_tx_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChainSafetyReport {
+    pub wiped_on_chain_lock_args: Vec<String>,
+    pub verified_active_count: usize,
+    pub quarantined_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
