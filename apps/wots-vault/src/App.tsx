@@ -197,6 +197,7 @@ export function App() {
   const [guardCodeInput, setGuardCodeInput] = useState<string>("");
   const [sendApproveSession, setSendApproveSession] = useState<GuardQrSession | null>(null);
   const [sendApproveCode, setSendApproveCode] = useState<string>("");
+  const [sendError, setSendError] = useState<string | null>(null);
   const [lostPhoneModalOpen, setLostPhoneModalOpen] = useState<boolean>(false);
   const [lostPhonePass, setLostPhonePass] = useState<string>("");
   const [lostPhoneConfirmed, setLostPhoneConfirmed] = useState<boolean>(false);
@@ -1339,30 +1340,44 @@ export function App() {
     }
   };
 
+  const sendErrorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (sendError) {
+      sendErrorRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [sendError]);
+
+  const reportSendError = (text: string) => {
+    setSendError(text);
+    setNotice({ kind: "err", text });
+  };
+
   const handlePrepareSendStep = async () => {
     if (!selectedVault || !activeDeployment) return;
+    setSendError(null);
     if (!destAddress.trim()) {
-      setNotice({ kind: "err", text: t.messages.enterDestErr });
+      reportSendError(t.messages.enterDestErr);
       return;
     }
     if (selectedVault.backupConfirmed === false) {
-      setNotice({ kind: "err", text: t.guard.pendingBackupBanner(selectedVault.index) });
+      reportSendError(t.guard.pendingBackupBanner(selectedVault.index));
       return;
     }
     if (guardStatus?.recoveryPending) {
-      setNotice({ kind: "err", text: t.guard.recoveryBanner });
+      reportSendError(t.guard.recoveryBanner);
       return;
     }
     if (guardStatus?.needsHandover) {
-      setNotice({ kind: "err", text: t.guard.handoverBanner });
+      reportSendError(t.guard.handoverBanner);
       return;
     }
     if (guardStatus?.needsResync) {
-      setNotice({ kind: "err", text: t.guard.resyncBanner });
+      reportSendError(t.guard.resyncBanner);
       return;
     }
     if (!previewMode && sighashMode === "partial" && !hasValidFeePayer) {
-      setNotice({ kind: "err", text: t.messages.partialKeyMissingErr });
+      reportSendError(t.messages.partialKeyMissingErr);
       return;
     }
 
@@ -1453,7 +1468,7 @@ export function App() {
       setDualInspection(dual);
       setSendStep("confirm");
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      reportSendError(String(err));
     } finally {
       setBusyAction(null);
     }
@@ -1461,16 +1476,17 @@ export function App() {
 
   const handleConfirmSignAndSend = async () => {
     if (!selectedVault || !prepared || !activeDeployment) return;
+    setSendError(null);
     if (selectedVault.chainStatus.lifecycle === "BURNED") {
-      setNotice({ kind: "err", text: t.messages.vaultBurnedErr });
+      reportSendError(t.messages.vaultBurnedErr);
       return;
     }
 
     if (previewMode) {
       if (previewGuard.paired) {
         const cleanCode = normalizeGuardCodeInput(sendApproveCode);
-        if (!previewGuard.activePairingSecretHex || cleanCode.length !== 6) {
-          setNotice({ kind: "err", text: t.guard.sendApproveRequiredHint });
+        if (!previewGuard.activePairingSecretHex || !/^\d{6}$/.test(cleanCode)) {
+          reportSendError(t.guard.sendApproveRequiredHint);
           return;
         }
         const ok = await verifyGuardCode6(
@@ -1482,7 +1498,7 @@ export function App() {
           cleanCode,
         );
         if (!ok) {
-          setNotice({ kind: "err", text: "Invalid 6-digit APPROVE confirmation code from Mobile Guard" });
+          reportSendError(t.guard.sendApproveInvalidCodeErr);
           return;
         }
       }
@@ -1573,16 +1589,16 @@ export function App() {
       const initFee = BigInt(partialInitFee || "2000");
       if (prepared.sighashMode === "partial") {
         if (!hasValidFeePayer) {
-          setNotice({ kind: "err", text: t.messages.partialKeyMissingErr });
+          reportSendError(t.messages.partialKeyMissingErr);
           return;
         }
         if (initFee < 1_000n) {
-          setNotice({ kind: "err", text: t.messages.minInitFeeErr });
+          reportSendError(t.messages.minInitFeeErr);
           return;
         }
       }
-      if (guardStatus?.paired && normalizeGuardCodeInput(sendApproveCode).length !== 6) {
-        setNotice({ kind: "err", text: t.guard.sendApproveRequiredHint });
+      if (guardStatus?.paired && !/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode))) {
+        reportSendError(t.guard.sendApproveRequiredHint);
         return;
       }
 
@@ -1610,7 +1626,7 @@ export function App() {
           prepared.sighashMode === "partial" ? prepared.outputShannons.toString() : null,
         feeShannons:
           prepared.sighashMode === "partial" ? Number(initFee) : Number(prepared.feeShannons),
-        guardApprovalCode: guardStatus?.paired ? sendApproveCode : null,
+        guardApprovalCode: guardStatus?.paired ? normalizeGuardCodeInput(sendApproveCode) : null,
         preparedTxJson,
         scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
       });
@@ -1704,7 +1720,12 @@ export function App() {
         await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey).catch(() => {});
       }
       await refreshGuardStatus();
-      setNotice({ kind: "err", text: String(err) });
+      const rawErr = String(err);
+      reportSendError(
+        rawErr.includes("invalid 6-digit APPROVE confirmation code")
+          ? t.guard.sendApproveInvalidCodeErr
+          : rawErr,
+      );
     } finally {
       setBusyAction(null);
     }
@@ -2655,6 +2676,7 @@ export function App() {
                         setPrepared(null);
                         setSendApproveSession(null);
                         setSendApproveCode("");
+                        setSendError(null);
                         setSendStep("form");
                         setActiveSheet("send");
                       }}
@@ -3777,6 +3799,7 @@ export function App() {
                 onClick={() => {
                   setActiveSheet("none");
                   setSendStep("form");
+                  setSendError(null);
                 }}
                 aria-label={t.common.close}
               >
@@ -3971,72 +3994,150 @@ export function App() {
                     </div>
                   )}
 
-                  {guardStatus?.paired && sendApproveSession && (
-                    <ErrorBoundary
-                      title={t.guard.qrPanelErrorTitle}
-                      dismissLabel={t.common.close}
-                      onDismiss={() => setSendApproveSession(null)}
+                  {guardStatus?.paired ? (
+                    <form
+                      style={{ display: "flex", flexDirection: "column", gap: 16 }}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (
+                          sendApproveSession &&
+                          /^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) &&
+                          !busyAction
+                        ) {
+                          void handleConfirmSignAndSend();
+                        }
+                      }}
                     >
-                      <div className="guard-send-box">
-                        <div className="guard-send-head">
-                          <span className="ok-badge ok-badge-funded">
-                            <Smartphone size={11} />
-                            {t.guard.sendApproveTitle}
-                          </span>
-                          <CopyButton
-                            value={sendApproveSession.uri}
-                            label={t.guard.copyUriBtn}
-                            copiedLabel={t.common.copied}
-                            compact
-                          />
-                        </div>
-                        <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
-                        <div className="guard-send-body">
-                          <QrCodeBox
-                            value={sendApproveSession.uri}
-                            size={336}
-                            label="Mobile Guard Approve QR"
-                            copyLabel={t.guard.copyUriBtn}
-                            copiedLabel={t.common.copied}
-                            errorTitle={t.guard.qrTooBigTitle}
-                            errorHint={t.guard.qrTooBigHint}
-                          />
-                          <div className="guard-send-input-col">
-                            <label className="ok-label-row">
-                              <span>{t.guard.codeInputLabel}</span>
-                            </label>
-                            <input
-                              className="ok-input mono guard-code-input"
-                              type="text"
-                              inputMode="numeric"
-                              maxLength={9}
-                              placeholder={t.guard.sendApproveInputPlaceholder}
-                              value={sendApproveCode}
-                              onChange={(e) => setSendApproveCode(e.target.value)}
-                            />
-                            <span className="ok-row-sub">{t.guard.sendApproveRequiredHint}</span>
+                      {sendApproveSession ? (
+                        <ErrorBoundary
+                          title={t.guard.qrPanelErrorTitle}
+                          dismissLabel={t.common.close}
+                          onDismiss={() => setSendApproveSession(null)}
+                        >
+                          <div className="guard-send-box">
+                            <div className="guard-send-head">
+                              <span className="ok-badge ok-badge-funded">
+                                <Smartphone size={11} />
+                                {t.guard.sendApproveTitle}
+                              </span>
+                              <CopyButton
+                                value={sendApproveSession.uri}
+                                label={t.guard.copyUriBtn}
+                                copiedLabel={t.common.copied}
+                                compact
+                              />
+                            </div>
+                            <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
+                            <div className="guard-send-body">
+                              <QrCodeBox
+                                value={sendApproveSession.uri}
+                                size={336}
+                                label="Mobile Guard Approve QR"
+                                copyLabel={t.guard.copyUriBtn}
+                                copiedLabel={t.common.copied}
+                                errorTitle={t.guard.qrTooBigTitle}
+                                errorHint={t.guard.qrTooBigHint}
+                              />
+                              <div className="guard-send-input-col">
+                                <label className="ok-label-row" htmlFor="send-approve-code-input">
+                                  <span>{t.guard.codeInputLabel}</span>
+                                </label>
+                                <input
+                                  id="send-approve-code-input"
+                                  className="ok-input mono guard-code-input"
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={9}
+                                  autoComplete="one-time-code"
+                                  autoFocus
+                                  disabled={!!busyAction}
+                                  placeholder={t.guard.sendApproveInputPlaceholder}
+                                  value={sendApproveCode}
+                                  onChange={(e) => {
+                                    setSendApproveCode(e.target.value.replace(/[^\d\s-]/g, ""));
+                                    setSendError(null);
+                                  }}
+                                />
+                                {/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) ? (
+                                  <span className="ok-row-sub" style={{ color: "var(--brand)" }}>
+                                    {t.guard.sendApproveReadyHint}
+                                  </span>
+                                ) : (
+                                  <span className="ok-row-sub">{t.guard.sendApproveRequiredHint}</span>
+                                )}
+                              </div>
+                            </div>
                           </div>
+                        </ErrorBoundary>
+                      ) : (
+                        <div className="ok-inline-info" role="status">
+                          <span>{t.guard.sendApproveTitle}</span>
+                          <button
+                            type="button"
+                            className="ok-btn ok-btn-sm ok-btn-secondary"
+                            disabled={!!busyAction}
+                            onClick={() => void handlePrepareSendStep()}
+                          >
+                            {t.guard.sendApproveRetryQrBtn}
+                          </button>
                         </div>
-                      </div>
-                    </ErrorBoundary>
-                  )}
+                      )}
 
-                  <HoldToSignButton
-                    onConfirm={() => void handleConfirmSignAndSend()}
-                    disabled={
-                      !!busyAction ||
-                      (Boolean(guardStatus?.paired) &&
-                        normalizeGuardCodeInput(sendApproveCode).length !== 6)
-                    }
-                    idleLabel={t.send.holdToSignIdle}
-                    holdingLabel={t.send.holdToSignHolding}
-                  />
+                      {sendError && (
+                        <div ref={sendErrorRef} className="ok-warn-strip" role="alert">
+                          {sendError}
+                        </div>
+                      )}
+                      {busyAction && (
+                        <div className="ok-inline-info" role="status">
+                          {busyAction}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full send-approve-submit-btn"
+                        disabled={
+                          !sendApproveSession ||
+                          !/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) ||
+                          !!busyAction
+                        }
+                      >
+                        <ShieldCheck size={15} />
+                        <span>
+                          {busyAction ? busyAction : t.guard.sendApproveConfirmBtn}
+                        </span>
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      {sendError && (
+                        <div className="ok-warn-strip" role="alert">
+                          {sendError}
+                        </div>
+                      )}
+                      {busyAction && (
+                        <div className="ok-inline-info" role="status">
+                          {busyAction}
+                        </div>
+                      )}
+                      <HoldToSignButton
+                        onConfirm={() => void handleConfirmSignAndSend()}
+                        disabled={!!busyAction}
+                        idleLabel={t.send.holdToSignIdle}
+                        holdingLabel={t.send.holdToSignHolding}
+                      />
+                    </>
+                  )}
 
                   <button
                     type="button"
                     className="ok-btn ok-btn-rect ok-btn-ghost ok-btn-full"
                     disabled={!!busyAction}
-                    onClick={() => setSendStep("form")}
+                    onClick={() => {
+                      setSendError(null);
+                      setSendStep("form");
+                    }}
                   >
                     {t.send.backBtn}
                   </button>
