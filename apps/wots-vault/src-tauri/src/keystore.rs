@@ -1,5 +1,5 @@
 use crate::guard::{
-    compute_patch_content_hash_hex, sighash_mode_wire_str, variant_wire_str,
+    DeviceGuardState, compute_patch_content_hash_hex, sighash_mode_wire_str, variant_wire_str,
 };
 use crate::vault::{
     BurnReceiptUpdate, BurnRecord, ChainSafetyReport, DualChainInspection, SighashModeArg, SignRequest,
@@ -332,35 +332,27 @@ pub fn open_burn_tombstone(
             VaultVariant::WotsC => 292,
             VaultVariant::WotsPlus => 2176,
         } + usize::from(receipt.burn_record.sighash_mode.is_partial());
-        let pk_root_hex = if !receipt.pk_root_hex.trim().is_empty() {
-            receipt.pk_root_hex.trim().to_string()
-        } else {
-            deterministic_public_placeholder(
-                b"woov-burn-v2-pkroot",
-                &la_lower,
-                match receipt.variant {
-                    VaultVariant::WotsC => 16,
-                    VaultVariant::WotsPlus => 32,
-                },
-            )
-        };
-        let pub_seed_hex = if !receipt.pub_seed_hex.trim().is_empty() {
-            receipt.pub_seed_hex.trim().to_string()
-        } else {
-            deterministic_public_placeholder(
-                b"woov-burn-v2-pubseed",
-                &la_lower,
-                match receipt.variant {
-                    VaultVariant::WotsC => 16,
-                    VaultVariant::WotsPlus => 32,
-                },
-            )
-        };
+        // Outer pk_root/pub_seed/randomizer are NOT covered by compact v2 AEAD AAD (wire format may
+        // carry them unauthenticated) -> always synthesize deterministic placeholders for compact v2;
+        // only base plaintext or AEAD-encrypted legacy v1 tombstone JSON supplies authoritative public params.
+        let pk_root_hex = deterministic_public_placeholder(
+            b"woov-burn-v2-pkroot",
+            &la_lower,
+            match receipt.variant {
+                VaultVariant::WotsC => 16,
+                VaultVariant::WotsPlus => 32,
+            },
+        );
+        let pub_seed_hex = deterministic_public_placeholder(
+            b"woov-burn-v2-pubseed",
+            &la_lower,
+            match receipt.variant {
+                VaultVariant::WotsC => 16,
+                VaultVariant::WotsPlus => 32,
+            },
+        );
         let randomizer_hex = if receipt.variant == VaultVariant::WotsC {
-            Some(match receipt.randomizer_hex.as_deref().map(str::trim) {
-                Some(s) if !s.is_empty() => s.to_string(),
-                _ => deterministic_public_placeholder(b"woov-burn-v2-r", &la_lower, 32),
-            })
+            Some(deterministic_public_placeholder(b"woov-burn-v2-r", &la_lower, 32))
         } else {
             None
         };
@@ -377,8 +369,10 @@ pub fn open_burn_tombstone(
                 index: receipt.index,
                 message_digest_hex: tx_hash_norm.clone(),
                 tx_hash: tx_hash_norm,
-                destination: receipt.burn_record.destination.clone(),
-                cycles: receipt.burn_record.cycles,
+                // Compact v2 AEAD AAD covers tx_hash/mode/lock_args/index/created_at/broadcast_completed,
+                // NOT outer JSON destination/cycles/fee — never treat outer values as authenticated.
+                destination: String::new(),
+                cycles: None,
                 witness_bytes: witness_base,
                 signed_at_unix,
                 variant: receipt.variant,
@@ -386,7 +380,7 @@ pub fn open_burn_tombstone(
                 witness_lock_hex: None,
                 ctr: None,
                 bump_count: 0,
-                last_fee_shannons: receipt.burn_record.last_fee_shannons,
+                last_fee_shannons: None,
                 partial_inputs: vec![],
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
@@ -424,6 +418,12 @@ pub fn open_burn_tombstone(
     {
         return Err(format!(
             "tampered or unauthenticated burn receipt for vault #{}: header mismatch",
+            receipt.index
+        ));
+    }
+    if payload.burn_record.variant != payload.variant {
+        return Err(format!(
+            "tampered or unauthenticated burn receipt for vault #{}: inner burn variant mismatch",
             receipt.index
         ));
     }
@@ -612,6 +612,7 @@ fn open_binary_vault_patch(
         restored_from_backup: false,
         chain_verified_script_ids: Vec::new(),
         chain_confirmed_script_ids: Vec::new(),
+
     })
 }
 
@@ -774,6 +775,22 @@ impl EncryptedEnvelope {
             return Err(format!("unsupported cipher: {}", self.cipher));
         }
         let key = self.kdf.derive_key(passphrase)?;
+        let plaintext = self.open_with_key(&key)?;
+        Ok((plaintext, key))
+    }
+
+    /// Decrypts the envelope with an already-derived `enc_key` (AEAD-authenticated with the
+    /// envelope's KDF salt/parameters as AAD) and merges authenticated patches/burn tombstones.
+    fn open_with_key(&self, key: &[u8; 32]) -> Result<KeystorePlaintext, String> {
+        if self.format != ENVELOPE_FORMAT {
+            return Err(format!("invalid keystore format: {}", self.format));
+        }
+        if self.version != ENVELOPE_VERSION {
+            return Err(format!("unsupported keystore version: {}", self.version));
+        }
+        if self.cipher != CIPHER_NAME {
+            return Err(format!("unsupported cipher: {}", self.cipher));
+        }
         let nonce_raw = B64
             .decode(self.nonce_b64.trim())
             .map_err(|e| format!("invalid keystore nonce: {e}"))?;
@@ -786,7 +803,7 @@ impl EncryptedEnvelope {
 
         let aad = self.aad_bytes();
         let cipher =
-            Aes256Gcm::new_from_slice(&*key).map_err(|e| format!("cipher init failed: {e}"))?;
+            Aes256Gcm::new_from_slice(key).map_err(|e| format!("cipher init failed: {e}"))?;
         let mut pt_bytes = cipher
             .decrypt(
                 Nonce::from_slice(&nonce_raw),
@@ -799,9 +816,9 @@ impl EncryptedEnvelope {
         pt_bytes.zeroize();
         let mut plaintext = parsed?;
 
-        // Merge any Mobile Guard incremental encrypted vault patches.
+        // Merge any Mobile Guard incremental encrypted vault patches (fail-closed on conflicts).
         for patch in &self.incremental_patches {
-            let entry = open_vault_patch(patch, &key, &self.kdf.salt_b64)?;
+            let mut entry = open_vault_patch(patch, key, &self.kdf.salt_b64)?;
             let list = match entry.variant {
                 VaultVariant::WotsC => &mut plaintext.entries_c,
                 VaultVariant::WotsPlus => &mut plaintext.entries_plus,
@@ -810,61 +827,98 @@ impl EncryptedEnvelope {
                 .iter_mut()
                 .find(|e| e.lock_args_hex.eq_ignore_ascii_case(&entry.lock_args_hex))
             {
+                if existing.variant != entry.variant {
+                    return Err(format!("patch variant mismatch for lock_args {}", entry.lock_args_hex));
+                }
+                check_entry_public_consistency(existing, &entry)?;
+                if let (Some(a), Some(b)) = (existing.sk_seed_hex.as_ref(), entry.sk_seed_hex.as_ref())
+                    && a != b
+                {
+                    return Err(format!("conflicting secret keys between base and patch for {}", entry.lock_args_hex));
+                }
                 // Never resurrect a secret key that was already burned in the base envelope.
                 if existing.burn_record.is_none() && existing.sk_seed_hex.is_some() {
                     existing.backup_confirmed = true;
                     existing.pending_backup_patch = None;
                 }
             } else {
+                entry.index = alloc_noncolliding_index(list, entry.index)?;
                 list.push(entry);
                 list.sort_by_key(|e| e.index);
             }
         }
 
-        // Apply any Mobile Guard public burn receipts ONLY after AEAD-authenticating their
-        // encrypted burn tombstone under `enc_key` + `kdf.salt_b64`.
-        // Never wipe a vault secret or reconstruct a burned entry from an unauthenticated receipt!
+        // Decrypt & AEAD-authenticate ALL tombstones FIRST, then validate/fold external receipts per
+        // lock_args independently (conflicting external receipts ALWAYS fail closed, even if base burned).
+        let mut ext_groups: std::collections::BTreeMap<String, Vec<BurnTombstonePayload>> =
+            std::collections::BTreeMap::new();
         for receipt in &self.public_burn_receipts {
-            let tombstone = open_burn_tombstone(receipt, &key, &self.kdf.salt_b64)?;
-            let list = match tombstone.variant {
+            let tombstone = open_burn_tombstone(receipt, key, &self.kdf.salt_b64)?;
+            let key_la = normalize_hex_0x(&tombstone.lock_args_hex);
+            ext_groups.entry(key_la).or_default().push(tombstone);
+        }
+
+        for group in ext_groups.values() {
+            let t0 = &group[0];
+            for t in group {
+                if t.variant != t0.variant {
+                    return Err(format!("burn tombstone variant mismatch for {}", t0.lock_args_hex));
+                }
+            }
+            let ext_burns: Vec<BurnRecord> = group.iter().map(|t| t.burn_record.clone()).collect();
+            let mut ext_rec = fold_external_burn_records(&ext_burns)
+                .map_err(|e| format!("envelope external receipt conflict for {}: {e}", t0.lock_args_hex))?;
+            ext_rec.burn_synced_to_guard = true;
+
+            let list = match t0.variant {
                 VaultVariant::WotsC => &mut plaintext.entries_c,
                 VaultVariant::WotsPlus => &mut plaintext.entries_plus,
             };
             let target_idx = list
                 .iter()
-                .position(|e| e.lock_args_hex.eq_ignore_ascii_case(&tombstone.lock_args_hex));
+                .position(|e| e.lock_args_hex.eq_ignore_ascii_case(&t0.lock_args_hex));
             if let Some(pos) = target_idx {
                 let entry = &mut list[pos];
                 entry.wipe_secret();
                 entry.backup_confirmed = true;
                 entry.pending_backup_patch = None;
                 entry.chain_unverified = false;
-                let mut rec = tombstone.burn_record;
-                rec.burn_synced_to_guard = true;
-                rec.broadcast_completed = true;
-                if let Some(existing) = entry.burn_record.as_ref()
-                    && rec.witness_lock_hex.is_none()
-                    && existing.witness_lock_hex.is_some()
-                {
-                    rec.witness_lock_hex = existing.witness_lock_hex.clone();
+                entry.chain_verified_script_ids.clear();
+                entry.chain_confirmed_script_ids.clear();
+
+                if let Some(base_rec) = entry.burn_record.take() {
+                    if normalize_hex_0x(&base_rec.tx_hash) == normalize_hex_0x(&ext_rec.tx_hash) {
+                        // Same transaction: preserve fuller desktop record, advance factual progress
+                        // (broadcast_completed OR, burn_synced_to_guard OR) from phone receipt.
+                        let mut merged = merge_base_with_external_burn(base_rec, ext_rec)?;
+                        merged.index = entry.index;
+                        entry.burn_record = Some(merged);
+                    } else {
+                        // Divergent tx_hash (e.g. desktop fee bump vs older phone receipt): prefer the
+                        // broadcast-confirmed record; on tie prefer exported base's record. Never expose secret.
+                        let base_done = base_rec.broadcast_completed;
+                        let ext_done = ext_rec.broadcast_completed;
+                        let mut rec = if ext_done && !base_done { ext_rec } else { base_rec };
+                        rec.index = entry.index;
+                        entry.burn_record = Some(rec);
+                    }
+                } else {
+                    ext_rec.index = entry.index;
+                    entry.burn_record = Some(ext_rec);
                 }
-                entry.burn_record = Some(rec);
-            } else if !tombstone.pk_root_hex.trim().is_empty()
-                && !tombstone.pub_seed_hex.trim().is_empty()
-            {
-                let mut rec = tombstone.burn_record;
-                rec.burn_synced_to_guard = true;
-                rec.broadcast_completed = true;
+            } else if !t0.pk_root_hex.trim().is_empty() && !t0.pub_seed_hex.trim().is_empty() {
+                let new_idx = alloc_noncolliding_index(list, t0.index)?;
+                ext_rec.index = new_idx;
                 list.push(VaultEntry {
-                    index: tombstone.index,
-                    variant: tombstone.variant,
-                    lock_args_hex: tombstone.lock_args_hex.trim().to_lowercase(),
-                    pk_root_hex: tombstone.pk_root_hex,
-                    pub_seed_hex: tombstone.pub_seed_hex,
-                    randomizer_hex: tombstone.randomizer_hex,
+                    index: new_idx,
+                    variant: t0.variant,
+                    lock_args_hex: t0.lock_args_hex.trim().to_lowercase(),
+                    pk_root_hex: t0.pk_root_hex.clone(),
+                    pub_seed_hex: t0.pub_seed_hex.clone(),
+                    randomizer_hex: t0.randomizer_hex.clone(),
                     sk_seed_hex: None,
-                    burn_record: Some(rec),
-                    created_at_unix: tombstone.created_at_unix,
+                    burn_record: Some(ext_rec),
+                    created_at_unix: t0.created_at_unix,
                     backup_confirmed: true,
                     pending_backup_patch: None,
                     chain_unverified: false,
@@ -876,7 +930,7 @@ impl EncryptedEnvelope {
             }
         }
 
-        Ok((plaintext, key))
+        Ok(plaintext)
     }
 }
 
@@ -942,7 +996,7 @@ impl VaultEntry {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeystorePlaintext {
     pub entries_c: Vec<VaultEntry>,
@@ -974,10 +1028,40 @@ pub struct KeystoreStatus {
     pub keystore_path: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBackupResult {
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub keystore_path: String,
+    /// "restored" (no prior local keystore existed) or "merged" (union by lock_args).
+    pub mode: String,
+    pub added_count: usize,
+    pub already_present_count: usize,
+    pub local_only_unburned_preserved: usize,
+    pub burn_applied_count: usize,
+    pub quarantined_count: usize,
+    pub pre_import_backup_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeSummary {
+    pub added_count: usize,
+    pub already_present_count: usize,
+    pub local_only_unburned_preserved: usize,
+    pub burn_applied_count: usize,
+    pub changed: bool,
+}
+
+
+
 pub struct UnlockedKeystore {
     plaintext: KeystorePlaintext,
     enc_key: Zeroizing<[u8; 32]>,
     kdf: KdfParams,
+    /// Set when a write renamed the keystore on disk but directory fsync was NOT confirmed.
+    /// Blocks load_wallet/export until lock+unlock performs a fresh durable reload.
+    io_uncertain: bool,
 }
 
 fn decode_hex_16(hex_str: &str) -> Result<[u8; 16], String> {
@@ -1044,6 +1128,7 @@ fn create_vault_entry(
                 restored_from_backup: false,
                 chain_verified_script_ids: Vec::new(),
                 chain_confirmed_script_ids: Vec::new(),
+
             }
         }
         VaultVariant::WotsPlus => {
@@ -1069,14 +1154,115 @@ fn create_vault_entry(
                 restored_from_backup: false,
                 chain_verified_script_ids: Vec::new(),
                 chain_confirmed_script_ids: Vec::new(),
+
             }
         }
     }
 }
 
-pub(crate) fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Cross-process exclusive advisory lock on `<path>.lock` (non-secret, never renamed/deleted).
+/// Serializes atomic keystore writes across processes and makes merge CAS checks atomic with rename.
+struct WriteLockGuard {
+    #[cfg(unix)]
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for WriteLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` owns a valid open file descriptor for the duration of Drop.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN); }
+    }
+}
+
+fn acquire_write_lock(path: &Path) -> Result<WriteLockGuard, String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating keystore dir: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating lock dir: {e}"))?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("woov");
+    let lock_path = path.with_file_name(format!("{file_name}.lock"));
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("failed opening keystore lock file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: valid fd; blocking exclusive flock released on Drop/close.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "failed acquiring keystore write lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(WriteLockGuard {
+        #[cfg(unix)]
+        file,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_AFTER_RENAME_FOR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_PERSISTENT_DIR_FSYNC_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Hard fallible parent-directory fsync gate before (re)publishing an unlocked session.
+#[cfg(unix)]
+fn fsync_parent_dir_hard(path: &Path) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(test)]
+    if TEST_PERSISTENT_DIR_FSYNC_FAIL.with(|c| c.get()) {
+        return Err("injected persistent directory fsync failure on unlock".into());
+    }
+    let dir = fs::File::open(parent)
+        .map_err(|e| format!("failed opening keystore dir for fsync on unlock: {e}"))?;
+    dir.sync_all()
+        .map_err(|e| format!("failed fsyncing keystore dir on unlock: {e}"))
+}
+
+#[cfg(not(unix))]
+fn fsync_parent_dir_hard(_path: &Path) -> Result<(), String> { Ok(()) }
+
+struct AtomicWriteError {
+    replaced_target: bool,
+    message: String,
+}
+
+impl From<String> for AtomicWriteError {
+    fn from(message: String) -> Self {
+        Self::before(message)
+    }
+}
+
+impl AtomicWriteError {
+    fn before(msg: String) -> Self {
+        Self { replaced_target: false, message: msg }
+    }
+    fn after_replace(msg: String) -> Self {
+        Self { replaced_target: true, message: msg }
+    }
+}
+
+/// Atomic durable write: on Err, callers (including sign_once_and_burn) never receive Ok unless
+/// file fsync, rename AND directory fsync all succeeded. Never claim durability from a mere read-back.
+pub(crate) fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let _lock = acquire_write_lock(path)?;
+    write_atomic_secure_locked(path, bytes).map_err(|e| e.message)
+}
+
+fn write_atomic_secure_locked(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| AtomicWriteError::before(format!("failed creating keystore dir: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1099,11 +1285,11 @@ pub(crate) fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), Strin
         }
         let mut file = opts
             .open(&tmp_path)
-            .map_err(|e| format!("failed opening temp keystore: {e}"))?;
+            .map_err(|e| AtomicWriteError::before(format!("failed opening temp keystore: {e}")))?;
         file.write_all(bytes)
-            .map_err(|e| format!("failed writing temp keystore: {e}"))?;
+            .map_err(|e| AtomicWriteError::before(format!("failed writing temp keystore: {e}")))?;
         file.sync_all()
-            .map_err(|e| format!("failed syncing temp keystore: {e}"))?;
+            .map_err(|e| AtomicWriteError::before(format!("failed syncing temp keystore: {e}")))?;
     }
 
     #[cfg(unix)]
@@ -1112,12 +1298,40 @@ pub(crate) fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), Strin
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
 
-    fs::rename(&tmp_path, path).map_err(|e| format!("failed committing keystore: {e}"))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|e| AtomicWriteError::before(format!("failed committing keystore: {e}")))?;
 
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+    // Directory fsync is Unix-only (opening a directory handle portably on Windows requires
+    // FILE_FLAG_BACKUP_SEMANTICS and prior best-effort behavior is retained elsewhere).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        #[cfg(test)]
+        if TEST_PERSISTENT_DIR_FSYNC_FAIL.with(|c| c.get()) {
+            return Err(AtomicWriteError::after_replace(
+                "injected persistent dir fsync failure on write".into(),
+            ));
+        }
+        #[cfg(test)]
+        {
+            let should_fail = TEST_FAIL_AFTER_RENAME_FOR.with(|c| {
+                let mut guard = c.borrow_mut();
+                if guard.as_deref() == Some(path) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_fail {
+                return Err(AtomicWriteError::after_replace(
+                    "injected post-rename failure before dir fsync".into(),
+                ));
+            }
+        }
+        let dir = fs::File::open(parent)
+            .map_err(|e| AtomicWriteError::after_replace(format!("failed opening keystore dir for fsync: {e}")))?;
+        dir.sync_all()
+            .map_err(|e| AtomicWriteError::after_replace(format!("failed fsyncing keystore dir after rename: {e}")))?;
     }
     Ok(())
 }
@@ -1146,7 +1360,8 @@ impl UnlockedKeystore {
             plaintext,
             enc_key,
             kdf,
-        };
+                io_uncertain: false
+            };
         store.save_durable(path)?;
         Ok(store)
     }
@@ -1160,6 +1375,7 @@ impl UnlockedKeystore {
         path: &Path,
         passphrase: &str,
     ) -> Result<(Self, Option<EnvelopeMetadata>), String> {
+        fsync_parent_dir_hard(path)?;
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading keystore {}: {e}", path.display()))?;
         let env: EncryptedEnvelope =
@@ -1171,6 +1387,7 @@ impl UnlockedKeystore {
                 plaintext,
                 enc_key,
                 kdf: env.kdf,
+                io_uncertain: false
             },
             meta,
         ))
@@ -1223,10 +1440,54 @@ impl UnlockedKeystore {
         path: &Path,
         meta: Option<EnvelopeMetadata>,
     ) -> Result<(), String> {
+        self.save_durable_with_meta_phase(path, meta)
+            .map_err(|e| e.message)
+    }
+
+    fn save_durable_with_meta_phase(
+        &self,
+        path: &Path,
+        meta: Option<EnvelopeMetadata>,
+    ) -> Result<(), AtomicWriteError> {
         let env = EncryptedEnvelope::seal(&self.plaintext, &self.enc_key, &self.kdf, meta)?;
         let json = serde_json::to_vec_pretty(&env)
-            .map_err(|e| format!("failed serializing encrypted envelope: {e}"))?;
-        write_atomic_secure(path, &json)
+            .map_err(|e| AtomicWriteError::before(format!("failed serializing encrypted envelope: {e}")))?;
+        let _lock = acquire_write_lock(path)?;
+        write_atomic_secure_locked(path, &json)
+    }
+
+    pub fn ensure_io_durable(&self) -> Result<(), String> {
+        if self.io_uncertain {
+            Err("keystore write durability unconfirmed; lock and unlock keystore to reload verified state".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Compare-and-swap durable write: under the same cross-process write lock used by all
+    /// `write_atomic_secure` callers, verifies the current on-disk bytes equal `expected_disk`
+    /// (`None` means file must not exist yet) and only then commits via atomic rename.
+    fn save_durable_cas(
+        &self,
+        path: &Path,
+        meta: Option<EnvelopeMetadata>,
+        expected_disk: Option<&[u8]>,
+    ) -> Result<(), AtomicWriteError> {
+        let env = EncryptedEnvelope::seal(&self.plaintext, &self.enc_key, &self.kdf, meta)?;
+        let json = serde_json::to_vec_pretty(&env)
+            .map_err(|e| AtomicWriteError::before(format!("failed serializing encrypted envelope: {e}")))?;
+        let _lock = acquire_write_lock(path)?;
+        let current: Option<Vec<u8>> = match fs::read(path) {
+            Ok(b) => Some(b),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(AtomicWriteError::before(format!("failed reading keystore for CAS check: {e}"))),
+        };
+        if current.as_deref() != expected_disk {
+            return Err(AtomicWriteError::before(
+                "keystore changed on disk concurrently; import aborted before overwrite".into(),
+            ));
+        }
+        write_atomic_secure_locked(path, &json)
     }
 
     pub fn read_or_seal_envelope(
@@ -1535,8 +1796,11 @@ impl UnlockedKeystore {
         let partial = req.sighash_mode.is_partial();
         let dual_inspection =
             self.inspect_entry_dual(req.variant, req.index, &msg, partial)?;
+        // Keep a pre-mutation plaintext so a failed write never leaves uncommitted burn records
+        // in RAM for load_wallet to expose while returning Err (nor diverges on post-rename Err).
+        let pre_sign_plaintext = self.plaintext.clone();
 
-        let (witness_lock_bytes, ctr_opt, burn_record) = {
+        let (mut witness_lock_bytes, ctr_opt, mut burn_record) = {
             let entry = self
                 .entry_by_index_mut(req.variant, req.index)
                 .ok_or_else(|| format!("vault #{} does not exist", req.index))?;
@@ -1640,7 +1904,36 @@ impl UnlockedKeystore {
         };
 
         let _ = ctr_opt;
-        self.save_durable_with_meta(path, meta)?;
+        if let Err(e) = self.save_durable_with_meta_phase(path, meta) {
+            if !e.replaced_target {
+                // Pre-rename failure: disk untouched -> reload exact on-disk plaintext (lib.rs caller
+                // may have already adjusted RAM guard binding/revision before calling sign).
+                let reloaded = fs::read_to_string(path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<EncryptedEnvelope>(&raw).ok())
+                    .and_then(|env| env.open_with_key(&self.enc_key).ok());
+                self.plaintext = reloaded.unwrap_or(pre_sign_plaintext);
+            } else {
+                // Post-rename failure: durability unconfirmed. Freeze IO for load/export and wipe
+                // ALL RAM secret seeds so nothing can sign or expose witness until lock+unlock.
+                self.io_uncertain = true;
+                for entry in self
+                    .plaintext
+                    .entries_c
+                    .iter_mut()
+                    .chain(self.plaintext.entries_plus.iter_mut())
+                {
+                    entry.wipe_secret();
+                    entry.pending_backup_patch = None;
+                }
+            }
+            witness_lock_bytes.zeroize();
+            if let Some(ref mut w) = burn_record.witness_lock_hex {
+                w.zeroize();
+            }
+            return Err(e.message);
+        }
+        drop(pre_sign_plaintext);
 
         Ok(SignVaultResult {
             witness_lock_hex: encode_0x(&witness_lock_bytes),
@@ -1740,6 +2033,225 @@ impl UnlockedKeystore {
         fs::read_to_string(path).map_err(|e| format!("failed reading encrypted backup: {e}"))
     }
 
+    /// Decrypts and authenticates a `.woov` backup envelope entirely in memory without
+    /// touching the filesystem. Does NOT quarantine or save; callers decide fresh restore vs merge.
+    pub fn decrypt_backup_in_memory(
+        backup_json: &str,
+        passphrase: &str,
+    ) -> Result<(Self, Option<EnvelopeMetadata>), String> {
+        let env: EncryptedEnvelope = serde_json::from_str(backup_json)
+            .map_err(|e| format!("invalid .woov backup JSON: {e}"))?;
+        let imported_meta = env.meta.clone();
+        let kdf = env.kdf.clone();
+        let (plaintext, enc_key) = env.open(passphrase)?;
+        Ok((Self { plaintext, enc_key, kdf ,
+                io_uncertain: false
+            }, imported_meta))
+    }
+
+    /// Pure in-memory union of `imported` into `self` keyed by normalized `lock_args`.
+    ///
+    /// Conflict rules (fail-closed; never mutate `self` or touch disk):
+    /// - Local burn_record / keyless entries NEVER receive an imported secret (no resurrection).
+    /// - Local unburned secret keys always win over imported copies for the same lock_args.
+    /// - If the backup holds an authenticated burn_record for a locally unburned vault, apply
+    ///   that spend proof (wipe local secret, record burn) rather than keeping a stale key.
+    /// - Same lock_args with mismatched variant / pk_root / pub_seed / two different sk_seeds
+    ///   aborts the entire merge with Err before any disk write.
+    /// - Newly merged lock_args are assigned fresh per-variant indices `max(index)+1` (never
+    ///   colliding with local indices), drop cross-key `pending_backup_patch` (re-sealed lazily
+    ///   under local key if needed), and ALL newly added secrets are forced into
+    ///   `restored_from_backup = true` + `chain_unverified = true` quarantine.
+    /// - Matching local entries keep their index, quarantine and chain-confirmation state so
+    ///   repeated imports are idempotent and never reset completed confirmations.
+    pub fn merge_from_backup(
+        &self,
+        imported: &UnlockedKeystore,
+        new_entry_backup_confirmed: bool,
+    ) -> Result<(Self, MergeSummary), String> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        // Local ambiguity must fail closed: entry_by_index and lock_args lookups assume uniqueness.
+        validate_plaintext_uniqueness(&self.plaintext)
+            .map_err(|e| format!("local keystore has ambiguous entries: {e}"))?;
+
+        let mut merged_plaintext = self.plaintext.clone();
+
+        // Deterministic, order-independent grouping + fold of imported entries per lock_args.
+        // Temporary groups hold secrets inside a Drop-zeroizing wrapper.
+        struct WipeGroup(Vec<VaultEntry>);
+        impl Drop for WipeGroup {
+            fn drop(&mut self) {
+                for e in &mut self.0 {
+                    e.wipe_secret();
+                }
+            }
+        }
+        let mut groups: BTreeMap<String, WipeGroup> = BTreeMap::new();
+        for entry in imported
+            .plaintext
+            .entries_c
+            .iter()
+            .chain(imported.plaintext.entries_plus.iter())
+        {
+            let key = normalized_lock_args_key(entry)?;
+            let mut candidate = entry.clone();
+            candidate.lock_args_hex = key.clone();
+            groups.entry(key).or_insert_with(|| WipeGroup(Vec::new())).0.push(candidate);
+        }
+
+        // Folded entries live in a KeystorePlaintext (whose Drop wipes all secret seeds).
+        let mut folded_plaintext = KeystorePlaintext {
+            entries_c: Vec::new(),
+            entries_plus: Vec::new(),
+            guard_enabled: false,
+            guard_revision: 0,
+            bound_device_id: None,
+        };
+        let mut imported_map: BTreeMap<String, (VaultVariant, usize)> = BTreeMap::new();
+        for (key, group) in &groups {
+            let folded = fold_imported_group(key, &group.0)?;
+            let variant = folded.variant;
+            match variant {
+                VaultVariant::WotsC => {
+                    let pos = folded_plaintext.entries_c.len();
+                    folded_plaintext.entries_c.push(folded);
+                    imported_map.insert(key.clone(), (variant, pos));
+                }
+                VaultVariant::WotsPlus => {
+                    let pos = folded_plaintext.entries_plus.len();
+                    folded_plaintext.entries_plus.push(folded);
+                    imported_map.insert(key.clone(), (variant, pos));
+                }
+            }
+        }
+
+        let mut local_lookup: HashMap<String, (VaultVariant, usize)> = HashMap::new();
+        for (idx, e) in merged_plaintext.entries_c.iter().enumerate() {
+            local_lookup.insert(normalized_lock_args_key(e)?, (VaultVariant::WotsC, idx));
+        }
+        for (idx, e) in merged_plaintext.entries_plus.iter().enumerate() {
+            local_lookup.insert(normalized_lock_args_key(e)?, (VaultVariant::WotsPlus, idx));
+        }
+
+        let mut used_c: HashSet<u32> = merged_plaintext.entries_c.iter().map(|e| e.index).collect();
+        let mut used_plus: HashSet<u32> = merged_plaintext.entries_plus.iter().map(|e| e.index).collect();
+        let mut next_c = next_unused_index(&used_c)?;
+        let mut next_plus = next_unused_index(&used_plus)?;
+
+        let mut added_count = 0usize;
+        let mut already_present_count = 0usize;
+        let mut burn_applied_count = 0usize;
+        let mut changed = false;
+
+        for (key, &(variant, fpos)) in &imported_map {
+            let imp_entry = match variant {
+                VaultVariant::WotsC => &folded_plaintext.entries_c[fpos],
+                VaultVariant::WotsPlus => &folded_plaintext.entries_plus[fpos],
+            };
+
+            if let Some(&(local_variant, pos)) = local_lookup.get(key) {
+                if local_variant != imp_entry.variant {
+                    return Err(format!("lock_args {key} appears under conflicting vault variants"));
+                }
+                already_present_count += 1;
+                let list = match local_variant {
+                    VaultVariant::WotsC => &mut merged_plaintext.entries_c,
+                    VaultVariant::WotsPlus => &mut merged_plaintext.entries_plus,
+                };
+                let local_entry = &mut list[pos];
+
+                // Local already burned/keyless: NEVER modify local entry or burn_record and never
+                // fail on imported metadata since local receives nothing at all.
+                if local_entry.burn_record.is_some() || local_entry.sk_seed_hex.is_none() {
+                    continue;
+                }
+
+                // Below: local entry is unburned with a live secret.
+                if let Some(ref imp_rec) = imp_entry.burn_record {
+                    let local_ph = is_placeholder_pubkey(local_entry);
+                    let imp_ph = is_placeholder_pubkey(imp_entry);
+                    if !local_ph && !imp_ph {
+                        check_burn_pubkey_consistency(local_entry, imp_entry)?;
+                    } else if local_ph && !imp_ph {
+                        // Upgrade local placeholder public fields to real public fields (non-secret).
+                        local_entry.pk_root_hex = imp_entry.pk_root_hex.clone();
+                        local_entry.pub_seed_hex = imp_entry.pub_seed_hex.clone();
+                        local_entry.randomizer_hex = imp_entry.randomizer_hex.clone();
+                    }
+                    apply_burn_to_entry(local_entry, imp_rec.clone());
+                    burn_applied_count += 1;
+                    changed = true;
+                    continue;
+                }
+
+                if imp_entry.sk_seed_hex.is_none() {
+                    continue; // public-only non-burn entry carries nothing to merge
+                }
+                check_entry_public_consistency(local_entry, imp_entry)?;
+                if let (Some(imp_sk), Some(local_sk)) =
+                    (imp_entry.sk_seed_hex.as_ref(), local_entry.sk_seed_hex.as_ref())
+                    && imp_sk != local_sk
+                {
+                    return Err(format!(
+                        "conflicting secret keys for existing vault lock_args {key}"
+                    ));
+                }
+                // Local unburned secret wins; index/quarantine/confirmation/backup_confirmed untouched.
+            } else {
+                let mut new_entry = imp_entry.clone();
+                new_entry.lock_args_hex = key.clone();
+                match imp_entry.variant {
+                    VaultVariant::WotsC => {
+                        let new_index = allocate_index(&mut used_c, &mut next_c)?;
+                        prepare_new_merged_entry(&mut new_entry, new_index, new_entry_backup_confirmed);
+                        local_lookup.insert(key.clone(), (VaultVariant::WotsC, merged_plaintext.entries_c.len()));
+                        merged_plaintext.entries_c.push(new_entry);
+                    }
+                    VaultVariant::WotsPlus => {
+                        let new_index = allocate_index(&mut used_plus, &mut next_plus)?;
+                        prepare_new_merged_entry(&mut new_entry, new_index, new_entry_backup_confirmed);
+                        local_lookup.insert(key.clone(), (VaultVariant::WotsPlus, merged_plaintext.entries_plus.len()));
+                        merged_plaintext.entries_plus.push(new_entry);
+                    }
+                }
+                added_count += 1;
+                changed = true;
+            }
+        }
+
+        let local_only_unburned_preserved = self
+            .plaintext
+            .entries_c
+            .iter()
+            .chain(self.plaintext.entries_plus.iter())
+            .filter(|e| e.sk_seed_hex.is_some() && e.burn_record.is_none())
+            .filter(|e| {
+                normalized_lock_args_key(e)
+                    .map(|k| !imported_map.contains_key(&k))
+                    .unwrap_or(false)
+            })
+            .count();
+
+        // Inherits local `enc_key`, `kdf`, `guard_enabled`, `bound_device_id` and local passphrase.
+        let merged_store = Self {
+            plaintext: merged_plaintext,
+            enc_key: self.enc_key.clone(),
+            kdf: self.kdf.clone(),
+                io_uncertain: false
+            };
+        Ok((
+            merged_store,
+            MergeSummary {
+                added_count,
+                already_present_count,
+                local_only_unburned_preserved,
+                burn_applied_count,
+                changed,
+            },
+        ))
+    }
+
     pub fn import_encrypted_backup(
         path: &Path,
         backup_json: &str,
@@ -1749,20 +2261,20 @@ impl UnlockedKeystore {
         Ok(store)
     }
 
+    /// Fresh-target restore helper: refuses to overwrite an existing keystore file.
     pub fn import_encrypted_backup_with_meta(
         path: &Path,
         backup_json: &str,
         passphrase: &str,
     ) -> Result<(Self, Option<EnvelopeMetadata>), String> {
-        let env: EncryptedEnvelope = serde_json::from_str(backup_json)
-            .map_err(|e| format!("invalid .woov backup JSON: {e}"))?;
-        let imported_meta = env.meta.clone();
-        let (plaintext, enc_key) = env.open(passphrase)?;
-        let mut store = Self {
-            plaintext,
-            enc_key,
-            kdf: env.kdf,
-        };
+        if path.exists() {
+            return Err(
+                "target keystore already exists; refusing to overwrite (use lock_args merge import)"
+                    .into(),
+            );
+        }
+        let (mut store, imported_meta) = Self::decrypt_backup_in_memory(backup_json, passphrase)?;
+        validate_plaintext_uniqueness(&store.plaintext)?;
         // Fail-closed BEFORE the first durable write: a crash, process kill, or subsequent
         // Guard-state write failure must never leave an unquarantined restored keystore on disk.
         store.quarantine_restored_secrets_for_chain_check();
@@ -1781,7 +2293,7 @@ impl UnlockedKeystore {
             vault_count: store.total_vault_count(),
             guard_enabled: store.plaintext.guard_enabled,
         });
-        store.save_durable_with_meta(path, Some(disk_meta))?;
+        store.save_durable_cas(path, Some(disk_meta), None).map_err(|e| e.message)?;
         Ok((store, imported_meta))
     }
 
@@ -1996,6 +2508,640 @@ impl UnlockedKeystore {
         }
         Ok(confirmed)
     }
+}
+
+fn alloc_noncolliding_index(list: &[VaultEntry], desired: u32) -> Result<u32, String> {
+    if !list.iter().any(|e| e.index == desired) {
+        return Ok(desired);
+    }
+    let mut next = list.iter().map(|e| e.index).max().unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| "vault index overflow while applying envelope components".to_string())?;
+    while list.iter().any(|e| e.index == next) {
+        next = next.checked_add(1).ok_or_else(|| "vault index overflow".to_string())?;
+    }
+    Ok(next)
+}
+
+/// Pure compatibility gate for duplicate burn records of the same transaction:
+/// `tx_hash` and `sighash_mode` must match and non-empty destinations must not conflict.
+fn check_burn_tx_compatible(a: &BurnRecord, b: &BurnRecord) -> Result<(), String> {
+    let dest_conflict = !a.destination.trim().is_empty()
+        && !b.destination.trim().is_empty()
+        && a.destination != b.destination;
+    if normalize_hex_0x(&a.tx_hash) != normalize_hex_0x(&b.tx_hash)
+        || a.sighash_mode != b.sighash_mode
+        || dest_conflict
+    {
+        return Err("conflicting burn transaction metadata for same lock_args".to_string());
+    }
+    Ok(())
+}
+
+/// Completeness-first representative key over ORIGINAL fields (mutable progress flags excluded).
+fn burn_rep_key(r: &BurnRecord) -> (bool, bool, bool, u64, String) {
+    (
+        r.witness_lock_hex.is_none(),
+        r.prepared_tx_json.is_none(),
+        r.last_fee_shannons.is_none(),
+        r.signed_at_unix,
+        serde_json::to_string(r).unwrap_or_default(),
+    )
+}
+
+/// Same-tx merge of an already-present BASE burn_record with an independently validated EXTERNAL
+/// receipt: BASE desktop record is authoritative and keeps ALL its fields; external receipt only
+/// fills missing fields (witness/prepared/destination) and ORs factual progress flags (broadcast, sync).
+fn merge_base_with_external_burn(
+    mut base: BurnRecord,
+    ext: BurnRecord,
+) -> Result<BurnRecord, String> {
+    check_burn_tx_compatible(&base, &ext)?;
+    base.broadcast_completed |= ext.broadcast_completed;
+    base.burn_synced_to_guard |= ext.burn_synced_to_guard;
+    if base.destination.trim().is_empty() && !ext.destination.trim().is_empty() {
+        base.destination = ext.destination;
+    }
+    if base.witness_lock_hex.is_none() && ext.witness_lock_hex.is_some() {
+        base.witness_lock_hex = ext.witness_lock_hex;
+    }
+    if base.prepared_tx_json.is_none() && ext.prepared_tx_json.is_some() {
+        base.prepared_tx_json = ext.prepared_tx_json;
+    }
+    Ok(base)
+}
+
+fn fold_external_burn_records(records: &[BurnRecord]) -> Result<BurnRecord, String> {
+    let first = records.first().ok_or_else(|| "empty burn record set".to_string())?;
+    // Independent accumulator for the single known non-empty destination (never depends on best_rec).
+    let mut known_dest: Option<String> = None;
+    let mut best_rec: Option<&BurnRecord> = None;
+    let mut any_broadcast = false;
+    for r in records {
+        check_burn_tx_compatible(first, r)?;
+        if !r.destination.trim().is_empty() {
+            if let Some(ref d) = known_dest {
+                if d != &r.destination {
+                    return Err("conflicting burn transaction metadata for same lock_args destination".into());
+                }
+            } else {
+                known_dest = Some(r.destination.clone());
+            }
+        }
+        any_broadcast |= r.broadcast_completed;
+        if best_rec.is_none_or(|b| burn_rep_key(r) < burn_rep_key(b)) {
+            best_rec = Some(r);
+        }
+    }
+    let mut best_rec = best_rec.unwrap().clone();
+    best_rec.broadcast_completed = any_broadcast;
+    best_rec.destination = known_dest.unwrap_or_default();
+    Ok(best_rec)
+}
+
+fn normalize_hex_0x(s: &str) -> String {
+    let trimmed = s.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    format!("0x{}", clean.to_ascii_lowercase())
+}
+
+fn normalized_lock_args_key(entry: &VaultEntry) -> Result<String, String> {
+    let key = normalize_hex_0x(&entry.lock_args_hex);
+    let clean = &key[2..];
+    if clean.is_empty() || hex::decode(clean).is_err() {
+        return Err(format!("invalid lock_args hex on vault #{}", entry.index));
+    }
+    Ok(key)
+}
+
+fn check_entry_public_consistency(a: &VaultEntry, b: &VaultEntry) -> Result<(), String> {
+    let r_a = a.randomizer_hex.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let r_b = b.randomizer_hex.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let r_match = if a.variant == VaultVariant::WotsC { r_a == r_b } else { true };
+    if a.variant != b.variant
+        || !r_match
+        || normalize_hex_0x(&a.pk_root_hex) != normalize_hex_0x(&b.pk_root_hex)
+        || normalize_hex_0x(&a.pub_seed_hex) != normalize_hex_0x(&b.pub_seed_hex)
+    {
+        return Err(format!(
+            "inconsistent vault metadata for duplicate lock_args {} (vault #{})",
+            a.lock_args_hex, a.index
+        ));
+    }
+    Ok(())
+}
+
+fn is_placeholder_pubkey(entry: &VaultEntry) -> bool {
+    let la = normalize_hex_0x(&entry.lock_args_hex);
+    let byte_len = match entry.variant {
+        VaultVariant::WotsC => 16,
+        VaultVariant::WotsPlus => 32,
+    };
+    let pk_ph = normalize_hex_0x(&deterministic_public_placeholder(b"woov-burn-v2-pkroot", &la, byte_len));
+    let ps_ph = normalize_hex_0x(&deterministic_public_placeholder(b"woov-burn-v2-pubseed", &la, byte_len));
+    normalize_hex_0x(&entry.pk_root_hex) == pk_ph || normalize_hex_0x(&entry.pub_seed_hex) == ps_ph
+}
+
+fn check_burn_pubkey_consistency(a: &VaultEntry, b: &VaultEntry) -> Result<(), String> {
+    let r_a = a.randomizer_hex.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let r_b = b.randomizer_hex.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let r_match = if a.variant == VaultVariant::WotsC { r_a == r_b } else { true };
+    if a.variant != b.variant
+        || !r_match
+        || normalize_hex_0x(&a.pk_root_hex) != normalize_hex_0x(&b.pk_root_hex)
+        || normalize_hex_0x(&a.pub_seed_hex) != normalize_hex_0x(&b.pub_seed_hex)
+    {
+        return Err(format!("conflicting burn public parameters for lock_args {}", a.lock_args_hex));
+    }
+    Ok(())
+}
+
+fn apply_burn_to_entry(entry: &mut VaultEntry, mut rec: BurnRecord) {
+    let idx = entry.index;
+    entry.wipe_secret();
+    entry.pending_backup_patch = None;
+    rec.index = idx;
+    // Never inherit another machine's "synced to Mobile Guard" acknowledgement: THIS device's
+    // paired phone has not archived this burn proof yet.
+    rec.burn_synced_to_guard = false;
+    entry.burn_record = Some(rec);
+    entry.chain_unverified = false;
+    entry.chain_verified_script_ids.clear();
+    entry.chain_confirmed_script_ids.clear();
+}
+
+fn validate_plaintext_uniqueness(pt: &KeystorePlaintext) -> Result<(), String> {
+    use std::collections::HashSet;
+    // lock_args identity is global across the whole keystore; index uniqueness is per variant list
+    // (matching entry_by_index and create_next_vault conventions).
+    let mut seen_lock = HashSet::new();
+    for (list, expected_variant) in [
+        (&pt.entries_c, VaultVariant::WotsC),
+        (&pt.entries_plus, VaultVariant::WotsPlus),
+    ] {
+        let mut seen_idx = HashSet::new();
+        for e in list {
+            if e.variant != expected_variant {
+                return Err(format!("vault #{} variant mismatch in keystore list", e.index));
+            }
+            if !seen_idx.insert(e.index) {
+                return Err(format!("duplicate vault index {} in variant list", e.index));
+            }
+            let key = normalized_lock_args_key(e)?;
+            if !seen_lock.insert(key) {
+                return Err(format!("duplicate lock_args entry on vault #{}", e.index));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Order-independent deterministic fold of duplicate `lock_args` entries inside one backup.
+/// - All secret-bearing copies must agree on `sk_seed` and public parameters (checked BEFORE any
+///   burn discards a seed — a burned copy never masks two conflicting live seeds).
+/// - If ANY copy carries an authenticated burn_record, folded entry is burned (secret wiped),
+///   prefers real public params from a secret-bearing copy over tombstone placeholders, and
+///   deterministically picks the burn record (lowest tx_hash / signed_at).
+fn fold_imported_group(key: &str, group: &[VaultEntry]) -> Result<VaultEntry, String> {
+    let variant = group[0].variant;
+    for e in group {
+        if e.variant != variant {
+            return Err(format!("lock_args {key} appears under conflicting vault variants"));
+        }
+        if let Some(rec) = e.burn_record.as_ref()
+            && (rec.variant != e.variant || rec.index != e.index)
+        {
+            return Err(format!("burn_record metadata/index mismatch on vault lock_args {key}"));
+        }
+    }
+
+    // Non-placeholder burn/public copies must also agree on real public params.
+    let non_placeholder: Vec<&VaultEntry> = group.iter().filter(|e| !is_placeholder_pubkey(e)).collect();
+    for e in non_placeholder.iter().skip(1) {
+        check_burn_pubkey_consistency(non_placeholder[0], e)?;
+    }
+    let secret_entries: Vec<&VaultEntry> = group.iter().filter(|e| e.sk_seed_hex.is_some()).collect();
+    if let Some(first) = secret_entries.first() {
+        for e in secret_entries.iter().skip(1) {
+            if e.sk_seed_hex != first.sk_seed_hex {
+                return Err(format!(
+                    "conflicting secret keys inside imported backup for lock_args {key}"
+                ));
+            }
+            check_entry_public_consistency(first, e)?;
+        }
+    }
+
+    let burn_records: Vec<BurnRecord> = group
+        .iter()
+        .filter_map(|e| e.burn_record.clone())
+        .collect();
+    if !burn_records.is_empty() {
+        let mut chosen = fold_external_burn_records(&burn_records)
+            .map_err(|e| format!("{e} (lock_args {key})"))?;
+        chosen.burn_synced_to_guard = false;
+        // Prefer public fields from a real secret-bearing or non-placeholder entry.
+        let mut base = secret_entries
+            .first()
+            .or_else(|| non_placeholder.first())
+            .map(|e| (*e).clone())
+            .unwrap_or_else(|| group[0].clone());
+        base.lock_args_hex = key.to_string();
+        apply_burn_to_entry(&mut base, chosen);
+        base.backup_confirmed = true;
+        return Ok(base);
+    }
+
+    // Non-burn fold: all copies in group carry real public params — must all agree.
+    for e in group.iter().skip(1) {
+        check_entry_public_consistency(&group[0], e)?;
+    }
+    let mut base = secret_entries
+        .first()
+        .map(|e| (*e).clone())
+        .unwrap_or_else(|| group[0].clone());
+    base.lock_args_hex = key.to_string();
+    base.backup_confirmed = group.iter().all(|e| e.backup_confirmed);
+    Ok(base)
+}
+
+fn prepare_new_merged_entry(new_entry: &mut VaultEntry, new_index: u32, new_secret_backup_confirmed: bool) {
+    new_entry.index = new_index;
+    // Imported pending patch was sealed under backup's enc_key and old index — drop it; local
+    // `get_or_create_backup_patch` lazily seals a fresh patch under local key and new index.
+    new_entry.pending_backup_patch = None;
+    if new_entry.burn_record.is_some() {
+        if let Some(rec) = new_entry.burn_record.take() {
+            apply_burn_to_entry(new_entry, rec);
+        }
+        new_entry.restored_from_backup = false;
+        new_entry.backup_confirmed = true;
+    } else if new_entry.sk_seed_hex.is_some() {
+        // Every newly merged secret MUST pass chain verification before signing — even if it was
+        // already confirmed or unquarantined in the source backup.
+        new_entry.restored_from_backup = true;
+        new_entry.chain_unverified = true;
+        new_entry.chain_verified_script_ids.clear();
+        new_entry.chain_confirmed_script_ids.clear();
+        // Shadow-backup confirmation follows LOCAL Guard policy (unpaired: true, paired: false),
+        // never the source machine's acknowledgement.
+        new_entry.backup_confirmed = new_secret_backup_confirmed;
+    } else {
+        new_entry.chain_unverified = false;
+        new_entry.restored_from_backup = false;
+        new_entry.chain_verified_script_ids.clear();
+        new_entry.chain_confirmed_script_ids.clear();
+    }
+}
+
+fn next_unused_index(used: &std::collections::HashSet<u32>) -> Result<u32, String> {
+    let mut candidate = match used.iter().copied().max() {
+        Some(m) => m
+            .checked_add(1)
+            .ok_or_else(|| "vault index overflow during merge".to_string())?,
+        None => 0,
+    };
+    while used.contains(&candidate) {
+        candidate = candidate
+            .checked_add(1)
+            .ok_or_else(|| "vault index overflow during merge".to_string())?;
+    }
+    Ok(candidate)
+}
+
+fn allocate_index(
+    used: &mut std::collections::HashSet<u32>,
+    next: &mut u32,
+) -> Result<u32, String> {
+    while used.contains(next) {
+        *next = next
+            .checked_add(1)
+            .ok_or_else(|| "vault index overflow during merge".to_string())?;
+    }
+    let out = *next;
+    used.insert(out);
+    *next = next
+        .checked_add(1)
+        .ok_or_else(|| "vault index overflow during merge".to_string())?;
+    Ok(out)
+}
+
+fn write_and_verify_pre_import_snapshot(
+    raw_disk_bytes: &[u8],
+    local: &UnlockedKeystore,
+    keystore_path: &Path,
+    now_unix: u64,
+) -> Result<std::path::PathBuf, String> {
+    let parent = keystore_path.parent().unwrap_or_else(|| Path::new("."));
+    let backups_dir = parent.join("backups");
+    let backups_existed = backups_dir.exists();
+    fs::create_dir_all(&backups_dir)
+        .map_err(|e| format!("failed creating backups dir: {e}"))?;
+    #[cfg(unix)]
+    if !backups_existed {
+        // Persist newly created `backups/` directory entry in its parent BEFORE relying on it.
+        let parent_dir = fs::File::open(parent)
+            .map_err(|e| format!("failed opening parent dir for snapshot dir fsync: {e}"))?;
+        parent_dir.sync_all()
+            .map_err(|e| format!("failed fsyncing parent dir after creating backups/: {e}"))?;
+    }
+    let mut rand_bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut rand_bytes);
+    let snap_path = backups_dir.join(format!(
+        "keystore-pre-import-{now_unix}-{}.enc",
+        hex::encode(rand_bytes)
+    ));
+
+    // Persist the EXACT pre-import keystore.enc bytes (durable via .tmp + file fsync + rename + dir fsync).
+    write_atomic_secure(&snap_path, raw_disk_bytes)
+        .map_err(|e| format!("pre-import snapshot write/durability failed (keystore untouched): {e}"))?;
+
+    // Verify byte-identical read-back AND that every local secret key decrypts under local enc_key.
+    let read_back = fs::read(&snap_path)
+        .map_err(|e| format!("failed reading back pre-import snapshot: {e}"))?;
+    if read_back != raw_disk_bytes {
+        return Err("pre-import snapshot byte verification failed after write".into());
+    }
+    let snap_env: EncryptedEnvelope = serde_json::from_slice(&read_back)
+        .map_err(|e| format!("pre-import snapshot envelope parse failed: {e}"))?;
+    let snap_pt = snap_env
+        .open_with_key(&local.enc_key)
+        .map_err(|e| format!("pre-import snapshot decrypt verification failed: {e}"))?;
+    for entry in local
+        .plaintext
+        .entries_c
+        .iter()
+        .chain(local.plaintext.entries_plus.iter())
+    {
+        if let Some(ref local_sk) = entry.sk_seed_hex {
+            let key = normalize_hex_0x(&entry.lock_args_hex);
+            let found = snap_pt
+                .entries_c
+                .iter()
+                .chain(snap_pt.entries_plus.iter())
+                .find(|e| normalize_hex_0x(&e.lock_args_hex) == key)
+                .and_then(|e| e.sk_seed_hex.as_deref());
+            if found != Some(local_sk.as_str()) {
+                return Err(format!(
+                    "pre-import snapshot missing local secret for vault #{}",
+                    entry.index
+                ));
+            }
+        }
+    }
+    Ok(snap_path)
+}
+
+/// Complete transactional import used by the Tauri `import_encrypted_backup` command (so tests
+/// exercise the exact production code path, not a parallel implementation).
+///
+/// Modes:
+/// - Fresh restore ONLY when `keystore_path` does NOT exist AND `ks_slot` is `None` (an unlocked
+///   session whose file vanished is NEVER treated as a fresh restore). CAS-creates keystore.
+/// - Merge by `lock_args` whenever `keystore_path` exists — never overwrites local-only secrets.
+///
+/// Ordering & recovery contract:
+/// 1. Decrypt backup in memory first -> wrong backup passphrase fails with zero side effects.
+/// 2. Read exact local disk bytes once and decrypt local keystore from THOSE bytes (using RAM key
+///    if already unlocked — also requiring RAM plaintext == disk plaintext so stale RAM sessions
+///    never overwrite newer disk state — or local_passphrase if locked).
+/// 3. Run normal `reconcile_with_unlocked_keystore` before publishing session or writing keystore
+///    (fail-closed into `needs_handover` when device.json/binding is missing or mismatched).
+/// 4. Merge purely in memory; validate uniqueness/consistency.
+/// 5. For changed merges: write + verify exact pre-import snapshot -> persist device.json with
+///    invalidated pending PAIR/handover sessions BEFORE replacing keystore -> CAS-commit keystore
+///    (fails if disk bytes changed concurrently). Any pre-keystore failure leaves original keystore
+///    untouched; post-rename write errors converge inside the atomic write helper. No-op merges also
+///    persist cleared pending sessions and never rewrite keystore bytes.
+pub fn import_backup_transactional(
+    keystore_path: &Path,
+    device_state_path: &Path,
+    ks_slot: &mut Option<UnlockedKeystore>,
+    guard_st: &mut DeviceGuardState,
+    backup_json: &str,
+    passphrase: &str,
+    local_passphrase: Option<&str>,
+) -> Result<ImportBackupResult, String> {
+    let now_unix = now_unix_secs();
+    let keystore_path_str = keystore_path.display().to_string();
+
+    if !keystore_path.exists() {
+        if ks_slot.is_some() {
+            return Err(
+                "an unlocked session exists in memory but keystore file is missing on disk; refusing fresh restore overwrite"
+                    .into(),
+            );
+        }
+        let (mut store, imported_meta) = UnlockedKeystore::decrypt_backup_in_memory(backup_json, passphrase)?;
+        validate_plaintext_uniqueness(&store.plaintext)?;
+        store.quarantine_restored_secrets_for_chain_check();
+        let mut next_guard = guard_st.clone();
+        next_guard.apply_imported_backup_state(&store, imported_meta.as_ref(), now_unix);
+        let meta = next_guard.build_envelope_meta(store.total_vault_count(), now_unix);
+        if meta.guard_enabled {
+            store.set_guard_binding(
+                true,
+                meta.revision,
+                store.bound_device_id().map(ToString::to_string),
+            );
+        }
+        let added_count = store.total_vault_count();
+        let quarantined_count = store.quarantined_secret_count();
+        // Atomic CAS create: fails if another process created keystore.enc meanwhile.
+        store.save_durable_cas(keystore_path, Some(meta), None).map_err(|e| e.message)?;
+        let device_save = next_guard.save(device_state_path);
+        *guard_st = next_guard;
+        *ks_slot = Some(store);
+        if let Err(e) = device_save {
+            return Err(format!(
+                "keystore restored durably and session unlocked in memory, but writing device guard state failed; retry import to finish syncing device state: {e}"
+            ));
+        }
+        return Ok(ImportBackupResult {
+            initialized: true,
+            unlocked: true,
+            keystore_path: keystore_path_str,
+            mode: "restored".to_string(),
+            added_count,
+            already_present_count: 0,
+            local_only_unburned_preserved: 0,
+            burn_applied_count: 0,
+            quarantined_count,
+            pre_import_backup_path: None,
+        });
+    }
+
+    // Merge path: verify backup password BEFORE local unlock/reconcile side effects.
+    let (imported_store, _imported_meta) =
+        UnlockedKeystore::decrypt_backup_in_memory(backup_json, passphrase)?;
+    let expected_disk_bytes = fs::read(keystore_path)
+        .map_err(|e| format!("failed reading local keystore for merge: {e}"))?;
+
+    // Decrypt local keystore from the exact `expected_disk_bytes` read above.
+    let local_env: EncryptedEnvelope = serde_json::from_slice(&expected_disk_bytes)
+        .map_err(|e| format!("invalid local keystore envelope on disk: {e}"))?;
+    let local_env_meta = local_env.meta.clone();
+    let local_from_disk = if let Some(ram) = ks_slot.as_ref() {
+        if local_env.kdf.salt_b64.trim() != ram.kdf.salt_b64.trim() {
+            return Err(
+                "local keystore KDF salt on disk differs from unlocked session; lock and unlock before importing"
+                    .into(),
+            );
+        }
+        let disk_pt = local_env.open_with_key(&ram.enc_key)?;
+        let disk_ser = Zeroizing::new(serde_json::to_vec(&disk_pt)
+            .map_err(|e| format!("failed serializing disk keystore plaintext: {e}"))?);
+        let ram_ser = Zeroizing::new(serde_json::to_vec(&ram.plaintext)
+            .map_err(|e| format!("failed serializing RAM keystore plaintext: {e}"))?);
+        if *disk_ser != *ram_ser {
+            return Err(
+                "local keystore on disk differs from unlocked session in memory (possibly modified by another process); lock and unlock before importing"
+                    .into(),
+            );
+        }
+        UnlockedKeystore {
+            plaintext: disk_pt,
+            enc_key: ram.enc_key.clone(),
+            kdf: local_env.kdf.clone(),
+                io_uncertain: false
+            }
+    } else {
+        let pass = local_passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
+            "current local keystore passphrase is required to merge into a locked local keystore"
+                .to_string()
+        })?;
+        let (disk_pt, key) = local_env.open(pass)?;
+        UnlockedKeystore {
+            plaintext: disk_pt,
+            enc_key: key,
+            kdf: local_env.kdf.clone(),
+                io_uncertain: false
+            }
+    };
+
+    // Same Guard binding verification as normal unlock_keystore (fail-closed needs_handover).
+    guard_st.reconcile_with_unlocked_keystore(
+        device_state_path,
+        &local_from_disk,
+        local_env_meta.as_ref(),
+        now_unix,
+    )?;
+
+    let local_guard_bound = local_from_disk.guard_enabled()
+        || guard_st.paired
+        || guard_st.needs_handover
+        || guard_st.needs_resync
+        || guard_st.recovery_pending;
+    let local_backup_confirmed = !local_guard_bound;
+    let (mut merged_store, summary) =
+        local_from_disk.merge_from_backup(&imported_store, local_backup_confirmed)?;
+    validate_plaintext_uniqueness(&merged_store.plaintext)?;
+
+    // Always cancel pending PAIR/handover QR sessions on merge and persist device.json BEFORE any
+    // keystore replacement: a crash or kill at any later point can never pair with a pre-merge digest.
+    let mut next_guard = guard_st.clone();
+    next_guard.clear_pending_sessions();
+    next_guard.updated_at_unix = now_unix;
+
+    if summary.changed {
+        let next_rev = guard_st.revision.max(local_from_disk.guard_revision()).saturating_add(1);
+        next_guard.revision = next_rev;
+        merged_store.plaintext.guard_revision = next_rev;
+        let mut meta = guard_st.build_envelope_meta(merged_store.total_vault_count(), now_unix);
+        meta.revision = next_rev;
+        meta.guard_enabled = meta.guard_enabled || merged_store.guard_enabled();
+        meta.vault_count = merged_store.total_vault_count();
+
+        // 1. Non-destructive verified pre-import snapshot (exact pre-merge keystore.enc bytes).
+        let snap_path = write_and_verify_pre_import_snapshot(
+            &expected_disk_bytes,
+            &local_from_disk,
+            keystore_path,
+            now_unix,
+        )?;
+
+        // 2. Persist invalidated PAIR sessions + next revision to device.json BEFORE replacing keystore.
+        if let Err(e) = next_guard.save(device_state_path) {
+            return Err(format!(
+                "aborted before touching local keystore: failed persisting invalidated pairing state: {e}"
+            ));
+        }
+
+        // 3. Atomic CAS commit of keystore (aborts if another process changed disk bytes meanwhile).
+        //    device.json (with cleared pending sessions) is already durable before this point.
+        if let Err(e) = merged_store.save_durable_cas(keystore_path, Some(meta), Some(&expected_disk_bytes)) {
+            *guard_st = next_guard;
+            if e.replaced_target {
+                // Target was renamed but durability (dir fsync) is unconfirmed: NEVER keep stale RAM
+                // session or claim success. Lock session (Drop wipes plaintext + Zeroizing key) so
+                // user re-unlocks against actual on-disk state.
+                *ks_slot = None;
+                return Err(format!(
+                    "merged keystore replaced on disk but directory sync failed; session locked for safe reload — unlock with local passphrase to load verified disk state: {}",
+                    e.message
+                ));
+            }
+            return Err(e.message);
+        }
+
+        if let Err(e) = fsync_parent_dir_hard(keystore_path) {
+            *guard_st = next_guard;
+            *ks_slot = None;
+            return Err(format!("keystore merged but final directory sync gate failed; session locked: {e}"));
+        }
+        let quarantined_count = merged_store.quarantined_secret_count();
+        *guard_st = next_guard;
+        *ks_slot = Some(merged_store);
+        return Ok(ImportBackupResult {
+            initialized: true,
+            unlocked: true,
+            keystore_path: keystore_path_str,
+            mode: "merged".to_string(),
+            added_count: summary.added_count,
+            already_present_count: summary.already_present_count,
+            local_only_unburned_preserved: summary.local_only_unburned_preserved,
+            burn_applied_count: summary.burn_applied_count,
+            quarantined_count,
+            pre_import_backup_path: Some(snap_path.display().to_string()),
+        });
+    }
+
+    // No vault/burn changes: keystore file is left byte-identical, but still persist next_guard so
+    // pending sessions are cleared and device.json catches up to keystore revision on retry.
+    next_guard.revision = next_guard.revision.max(merged_store.guard_revision());
+    let device_save = next_guard.save(device_state_path);
+    fsync_parent_dir_hard(keystore_path)?;
+    let quarantined_count = merged_store.quarantined_secret_count();
+    *guard_st = next_guard;
+    *ks_slot = Some(merged_store);
+    if let Err(e) = device_save {
+        return Err(format!(
+            "keystore unchanged and session unlocked in memory, but updating device guard state failed; retry import: {e}"
+        ));
+    }
+
+    Ok(ImportBackupResult {
+        initialized: true,
+        unlocked: true,
+        keystore_path: keystore_path_str,
+        mode: "merged".to_string(),
+        added_count: 0,
+        already_present_count: summary.already_present_count,
+        local_only_unburned_preserved: summary.local_only_unburned_preserved,
+        burn_applied_count: 0,
+        quarantined_count,
+        pre_import_backup_path: None,
+    })
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3548,5 +4694,1642 @@ mod tests {
         assert_eq!(reloaded.get_entry_summary(VaultVariant::WotsC, 1).unwrap().chain_confirmed_script_ids, vec![sid_a.to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn unique_merge_dir(tag: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("woov_merge_dir_{tag}_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sk_of_entry(ks: &UnlockedKeystore, variant: VaultVariant, lock_args: &str) -> Option<String> {
+        ks.entries_for(variant)
+            .iter()
+            .find(|e| e.lock_args_hex.eq_ignore_ascii_case(lock_args))
+            .and_then(|e| e.sk_seed_hex.clone())
+    }
+
+    fn find_entry_by_lock(ks: &UnlockedKeystore, variant: VaultVariant, lock_args: &str) -> VaultEntry {
+        ks.entries_for(variant)
+            .iter()
+            .find(|e| e.lock_args_hex.eq_ignore_ascii_case(lock_args))
+            .expect("vault with lock_args exists")
+            .clone()
+    }
+
+    fn assert_unique_indices(ks: &UnlockedKeystore, variant: VaultVariant) {
+        let mut seen = std::collections::HashSet::new();
+        for e in ks.entries_for(variant) {
+            assert!(seen.insert(e.index), "duplicate index {} after merge", e.index);
+        }
+    }
+
+    fn burn_req(index: u32, tag: u8) -> SignRequest {
+        SignRequest {
+            variant: VaultVariant::WotsC,
+            sighash_mode: SighashModeArg::All,
+            index,
+            msg_hex: encode_0x(&[tag; 32]),
+            tx_hash: encode_0x(&[tag.wrapping_add(1); 32]),
+            destination: "ckt1q_destination".to_string(),
+            partial_inputs: vec![],
+            partial_output_shannons: None,
+            fee_shannons: None,
+            prepared_tx_json: None,
+        }
+    }
+
+    fn init_unpaired_guard(dir: &Path, name: &str) -> (std::path::PathBuf, DeviceGuardState) {
+        let dev_path = dir.join(format!("{name}_device.json"));
+        let g = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).unwrap();
+        (dev_path, g)
+    }
+
+    /// Pairs a real DeviceGuardState with `ks` and persists binding into the keystore.
+    fn pair_guard_with_local(
+        ks: &mut UnlockedKeystore,
+        path: &Path,
+        dir: &Path,
+        name: &str,
+    ) -> (std::path::PathBuf, DeviceGuardState) {
+        let (dev_path, mut guard) = init_unpaired_guard(dir, name);
+        let env = ks.read_or_seal_envelope(path, None).unwrap();
+        let pair = guard.begin_pairing(&dev_path, &env, 1_700_000_001).unwrap();
+        let pair_p: crate::guard::GuardPairPayload =
+            crate::guard::decode_guard_uri(&pair.uri, "pair").unwrap();
+        let code = crate::guard::compute_guard_code6(
+            &pair_p.pairing_secret_hex,
+            "PAIR",
+            &pair_p.device_id,
+            "pair",
+            &pair_p.keystore_digest_hex,
+        )
+        .unwrap();
+        guard
+            .confirm_pairing(&dev_path, &code, ks.kdf_salt_b64(), 1_700_000_002)
+            .unwrap();
+        ks.set_guard_binding(true, guard.revision, Some(guard.device_id.clone()));
+        let meta = guard.build_envelope_meta(ks.total_vault_count(), 1_700_000_002);
+        ks.save_durable_with_meta(path, Some(meta)).unwrap();
+        (dev_path, guard)
+    }
+
+    #[test]
+    fn test_merge_preserves_local_only_unburned_and_reassigns_conflicting_indices() {
+        let dir = unique_merge_dir("idx");
+        let local_pass = "local-merge-pass-1";
+        let backup_pass = "backup-other-pass-2";
+        let path_l = dir.join("keystore.enc");
+        let path_b = dir.join("other_source.enc");
+
+        let mut local = UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        for t in 0..3u64 {
+            local.create_next_vault(&path_l, VaultVariant::WotsC, 1_700_000_010 + t).unwrap();
+        }
+        let local_wc_count = local.plaintext.entries_c.len();
+
+        let mut backup = UnlockedKeystore::create_new(&path_b, backup_pass, 1_700_000_100).unwrap();
+        backup.create_next_vault(&path_b, VaultVariant::WotsC, 1_700_000_105).unwrap();
+        // Backup WotsC also uses indices 0,1 — colliding with local indices 0,1 but different lock_args.
+        let backup_json = backup.export_encrypted_backup(&path_b).unwrap();
+
+        let local_only_c: Vec<(String, String)> = local.plaintext.entries_c.iter()
+            .map(|e| (e.lock_args_hex.clone(), e.sk_seed_hex.clone().unwrap()))
+            .collect();
+        let local_plus_la = local.get_entry_summary(VaultVariant::WotsPlus, 0).unwrap().lock_args_hex.clone();
+        let local_plus_sk = local.get_entry_summary(VaultVariant::WotsPlus, 0).unwrap().sk_seed_hex.clone();
+        let orig_disk_bytes = fs::read(&path_l).unwrap();
+
+        let mut slot = Some(local);
+        let (dev_path, mut guard) = init_unpaired_guard(&dir, "idx_local");
+        let res = import_backup_transactional(
+            &path_l, &dev_path, &mut slot, &mut guard, &backup_json, backup_pass, None,
+        ).expect("merge succeeds");
+
+        assert_eq!(res.mode, "merged");
+        assert_eq!(res.added_count, backup.total_vault_count());
+        assert_eq!(res.already_present_count, 0);
+        assert_eq!(res.local_only_unburned_preserved, 5);
+        assert!(res.pre_import_backup_path.is_some());
+
+        assert!(UnlockedKeystore::unlock(&path_l, backup_pass).is_err());
+        let reloaded = UnlockedKeystore::unlock(&path_l, local_pass).expect("unlock with local pass");
+        assert_eq!(reloaded.kdf_salt_b64(), slot.as_ref().unwrap().kdf_salt_b64(), "keeps local KDF salt");
+        assert_unique_indices(&reloaded, VaultVariant::WotsC);
+        assert_unique_indices(&reloaded, VaultVariant::WotsPlus);
+
+        for (la, sk) in &local_only_c {
+            let entry = find_entry_by_lock(&reloaded, VaultVariant::WotsC, la);
+            assert_eq!(entry.sk_seed_hex.as_deref(), Some(sk.as_str()));
+            assert!(entry.burn_record.is_none());
+            assert!(!entry.restored_from_backup, "local native key must not be marked restored");
+            assert!(!entry.chain_unverified, "local native key must not be quarantined");
+        }
+        let plus_e = find_entry_by_lock(&reloaded, VaultVariant::WotsPlus, &local_plus_la);
+        assert_eq!(plus_e.sk_seed_hex, local_plus_sk);
+
+        for b_entry in &backup.plaintext.entries_c {
+            let merged_entry = find_entry_by_lock(&reloaded, VaultVariant::WotsC, &b_entry.lock_args_hex);
+            assert!(merged_entry.index >= local_wc_count as u32, "new index must be >= local max+1");
+            assert_eq!(merged_entry.sk_seed_hex, b_entry.sk_seed_hex, "correct secret mapping for imported lock_args");
+        }
+
+        // Pre-import snapshot is the EXACT byte copy of pre-import keystore.enc and decrypts cleanly.
+        let snap_path = std::path::PathBuf::from(res.pre_import_backup_path.unwrap());
+        assert_eq!(fs::read(&snap_path).unwrap(), orig_disk_bytes, "snapshot is exact pre-import disk bytes");
+        let snap_ks = UnlockedKeystore::unlock(&snap_path, local_pass).expect("snapshot decryptable");
+        for (la, sk) in &local_only_c {
+            assert_eq!(sk_of_entry(&snap_ks, VaultVariant::WotsC, la).as_deref(), Some(sk.as_str()));
+        }
+        assert_eq!(sk_of_entry(&snap_ks, VaultVariant::WotsPlus, &local_plus_la).as_deref(), local_plus_sk.as_deref(),
+            "snapshot also contains local WotsPlus private key");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_never_resurrects_local_burn_and_applies_authenticated_burn() {
+        let dir = unique_merge_dir("burn");
+        let pass = "merge-burn-pass-99";
+
+        // Case 1: local burned; old backup has live sk_seed -> never resurrect, never alter local burn_record.
+        let path_l1 = dir.join("local1.enc");
+        let mut l1 = UnlockedKeystore::create_new(&path_l1, pass, 1_700_000_000).unwrap();
+        l1.create_next_vault(&path_l1, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        let old_backup_json = l1.export_encrypted_backup(&path_l1).unwrap();
+        l1.sign_once_and_burn(&path_l1, burn_req(0, 11), 1_700_000_020).unwrap();
+        l1.mark_burn_synced_to_guard(&path_l1, VaultVariant::WotsC, 0, None).unwrap();
+        let local_burn_rec_before = l1.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.clone();
+        let bytes_before = fs::read(&path_l1).unwrap();
+
+        let mut slot1 = Some(l1);
+        let (dev1, mut g1) = init_unpaired_guard(&dir, "burn1");
+        let res1 = import_backup_transactional(
+            &path_l1, &dev1, &mut slot1, &mut g1, &old_backup_json, pass, None,
+        ).unwrap();
+        assert_eq!(res1.mode, "merged");
+        assert_eq!(res1.added_count, 0);
+        assert!(res1.pre_import_backup_path.is_none(), "no changes -> no keystore rewrite/snapshot");
+        assert_eq!(fs::read(&path_l1).unwrap(), bytes_before, "disk bytes identical on pure repeat/no-op");
+
+        let r1 = UnlockedKeystore::unlock(&path_l1, pass).unwrap();
+        let burned0 = r1.get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+        assert!(burned0.sk_seed_hex.is_none());
+        assert_eq!(burned0.burn_record.as_ref(), local_burn_rec_before.as_ref(), "local burn record untouched");
+
+        // Case 2: backup has authenticated burn_record for vault still unburned locally -> burn locally,
+        // without inheriting source's burn_synced_to_guard=true.
+        let path_l2 = dir.join("local2.enc");
+        let path_clone = dir.join("clone.enc");
+        let l2 = UnlockedKeystore::create_new(&path_l2, pass, 1_700_000_000).unwrap();
+        fs::copy(&path_l2, &path_clone).unwrap();
+        let mut cloned = UnlockedKeystore::unlock(&path_clone, pass).unwrap();
+        cloned.sign_once_and_burn(&path_clone, burn_req(0, 33), 1_700_000_030).unwrap();
+        cloned.mark_burn_synced_to_guard(&path_clone, VaultVariant::WotsC, 0, None).unwrap();
+        let burned_backup_json = cloned.export_encrypted_backup(&path_clone).unwrap();
+        assert!(cloned.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().burn_synced_to_guard);
+
+        let target_la = l2.get_entry_summary(VaultVariant::WotsC, 0).unwrap().lock_args_hex.clone();
+        let mut slot2 = Some(l2);
+        let (dev2, mut g2) = init_unpaired_guard(&dir, "burn2");
+        let res2 = import_backup_transactional(
+            &path_l2, &dev2, &mut slot2, &mut g2, &burned_backup_json, pass, None,
+        ).unwrap();
+        assert_eq!(res2.burn_applied_count, 1);
+        let r2 = UnlockedKeystore::unlock(&path_l2, pass).unwrap();
+        let entry2 = find_entry_by_lock(&r2, VaultVariant::WotsC, &target_la);
+        assert!(entry2.sk_seed_hex.is_none(), "stale local secret wiped by authenticated burn_record");
+        let rec2 = entry2.burn_record.expect("burn record applied");
+        assert_eq!(rec2.index, entry2.index, "burn_record.index aligned with entry.index");
+        assert!(!rec2.burn_synced_to_guard, "must NOT inherit source's burn_synced_to_guard ack");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_phone_v2_burn_tombstone_without_public_params_applies_burn() {
+        let dir = unique_merge_dir("phoneburn");
+        let pass = "phone-burn-pass-123";
+        let path_l = dir.join("local.enc");
+        let path_phone_src = dir.join("phone_base.enc");
+        let phone_envelope_path = dir.join("phone_export.env");
+
+        let mut l = UnlockedKeystore::create_new(&path_l, pass, 1_700_000_000).unwrap();
+        l.create_next_vault(&path_l, VaultVariant::WotsC, 1_700_000_010).unwrap();
+        let local_pk_root_before = l.get_entry_summary(VaultVariant::WotsC, 1).unwrap().pk_root_hex.clone();
+        let target_la = l.get_entry_summary(VaultVariant::WotsC, 1).unwrap().lock_args_hex.clone();
+
+        // Phone had base envelope + incremental patch for vault #1, burned it, DELETED the patch,
+        // and its vault #1 was NOT in phone's base envelope -> phone exports a public_burn_receipt
+        // with NO pkRootHex / pubSeedHex / randomizerHex and an empty base envelope for this vault.
+        fs::copy(&path_l, &path_phone_src).unwrap();
+        let mut phone_base_ks = UnlockedKeystore::unlock(&path_phone_src, pass).unwrap();
+        phone_base_ks.sign_once_and_burn(&path_phone_src, burn_req(1, 77), 1_700_000_050).unwrap();
+        phone_base_ks.update_burn_receipt(
+            &path_phone_src, VaultVariant::WotsC, 1,
+            BurnReceiptUpdate {
+                tx_hash: phone_base_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
+                cycles: None,
+                fee_shannons: None,
+                increment_bump: false,
+                mark_broadcast_completed: Some(true),
+            },
+        ).unwrap();
+        let entry1 = phone_base_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        let rec1 = entry1.burn_record.clone().unwrap();
+        let (nonce_b64, cipher_b64) = phone_base_ks
+            .seal_entry_burn_tombstone(VaultVariant::WotsC, 1)
+            .unwrap();
+        let phone_receipt = PublicBurnReceipt {
+            variant: VaultVariant::WotsC,
+            index: 1,
+            lock_args_hex: entry1.lock_args_hex.clone(),
+            pk_root_hex: String::new(), // omitted on phone v2 BURN
+            pub_seed_hex: String::new(), // omitted on phone v2 BURN
+            randomizer_hex: None,
+            created_at_unix: entry1.created_at_unix,
+            tombstone_nonce_b64: nonce_b64,
+            tombstone_cipher_b64: cipher_b64,
+            burn_record: BurnRecord {
+                index: 1,
+                message_digest_hex: rec1.tx_hash.to_lowercase(),
+                tx_hash: rec1.tx_hash.to_lowercase(),
+                destination: rec1.destination.clone(),
+                cycles: None,
+                witness_bytes: rec1.witness_bytes,
+                signed_at_unix: rec1.signed_at_unix,
+                variant: VaultVariant::WotsC,
+                sighash_mode: rec1.sighash_mode,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: None,
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed: true,
+            },
+        };
+        let empty_base_pt = KeystorePlaintext {
+            entries_c: vec![], // vault not in phone base (was incremental patch, now deleted)
+            entries_plus: vec![],
+            guard_enabled: false,
+            guard_revision: 0,
+            bound_device_id: None,
+        };
+        let mut phone_env = EncryptedEnvelope::seal(
+            &empty_base_pt,
+            &phone_base_ks.enc_key,
+            &phone_base_ks.kdf,
+            None,
+        ).unwrap();
+        phone_env.public_burn_receipts = vec![phone_receipt];
+        fs::write(&phone_envelope_path, serde_json::to_vec_pretty(&phone_env).unwrap()).unwrap();
+        let phone_backup_json = fs::read_to_string(&phone_envelope_path).unwrap();
+
+        // Sanity: env.open alone reconstructs a placeholder public-params burn entry.
+        let (imported_preview, _) = UnlockedKeystore::decrypt_backup_in_memory(&phone_backup_json, pass).unwrap();
+        let placeholder_entry = imported_preview.plaintext.entries_c.iter()
+            .find(|e| e.lock_args_hex.eq_ignore_ascii_case(&target_la))
+            .expect("reconstructed burn-only entry");
+        assert_ne!(placeholder_entry.pk_root_hex, local_pk_root_before, "fixture must carry placeholder pk_root");
+
+        let mut slot = Some(l);
+        let (dev, mut g) = init_unpaired_guard(&dir, "phoneburn");
+        let res = import_backup_transactional(
+            &path_l, &dev, &mut slot, &mut g, &phone_backup_json, pass, None,
+        ).expect("phone placeholder burn must merge and burn local key");
+
+        assert_eq!(res.burn_applied_count, 1);
+        let r = UnlockedKeystore::unlock(&path_l, pass).unwrap();
+        let after = find_entry_by_lock(&r, VaultVariant::WotsC, &target_la);
+        assert!(after.sk_seed_hex.is_none(), "local live key wiped by phone burn tombstone");
+        assert!(after.burn_record.is_some());
+        assert_eq!(after.pk_root_hex, local_pk_root_before, "kept real local public params, not placeholders");
+        assert_eq!(r.plaintext.entries_c.iter().filter(|e| e.lock_args_hex.eq_ignore_ascii_case(&target_la)).count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_new_secrets_quarantined_and_backup_confirmed_follows_local_guard() {
+        let dir = unique_merge_dir("quar");
+        let local_pass = "local-quar-pass-1";
+        let src_pass = "src-quar-pass-22";
+        let path_l = dir.join("local.enc");
+        let path_s = dir.join("src.enc");
+
+        let mut local = UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        let (dev_l, mut guard_l) = pair_guard_with_local(&mut local, &path_l, &dir, "quar_paired");
+        let mut src = UnlockedKeystore::create_new(&path_s, src_pass, 1_700_000_100).unwrap();
+        // Source is unpaired so its native entries have backup_confirmed=true and non-quarantined flags.
+        for e in src.plaintext.entries_c.iter_mut().chain(src.plaintext.entries_plus.iter_mut()) {
+            assert!(e.backup_confirmed);
+            e.restored_from_backup = true;
+            e.chain_unverified = false;
+            e.chain_verified_script_ids = vec!["testnet|0xabc|type".into()];
+            e.chain_confirmed_script_ids = vec!["testnet|0xabc|type".into()];
+        }
+        src.save_durable(&path_s).unwrap();
+        let backup_json = src.export_encrypted_backup(&path_s).unwrap();
+
+        let mut slot = Some(local);
+        let merge_res = import_backup_transactional(
+            &path_l, &dev_l, &mut slot, &mut guard_l, &backup_json, src_pass, None,
+        ).unwrap();
+        assert!(merge_res.added_count > 0);
+        assert!(guard_l.paired, "local pairing must remain paired on normal merge");
+
+        let store = slot.as_ref().unwrap();
+        let mut merged_count = 0;
+        for e in store.plaintext.entries_c.iter().chain(store.plaintext.entries_plus.iter()) {
+            let from_src = src.plaintext.entries_c.iter().chain(src.plaintext.entries_plus.iter())
+                .any(|s| s.lock_args_hex == e.lock_args_hex);
+            if from_src {
+                merged_count += 1;
+                assert!(e.restored_from_backup && e.chain_unverified);
+                assert!(e.chain_verified_script_ids.is_empty() && e.chain_confirmed_script_ids.is_empty());
+                assert!(!e.backup_confirmed, "paired local must require local Mobile Guard shadow backup first");
+                assert!(e.pending_backup_patch.is_none(), "cross-key pending patch dropped");
+            } else {
+                assert!(!e.restored_from_backup && !e.chain_unverified);
+            }
+        }
+        assert_eq!(merged_count, src.total_vault_count());
+
+        // After user completes chain check + confirm, lazily resealed backup patch uses LOCAL key/index
+        // and decrypts cleanly (no cross-KDF leftover patch).
+        let merged_e = store.plaintext.entries_c.iter().find(|e| e.restored_from_backup).unwrap().clone();
+        let mut merged_clone = UnlockedKeystore {
+            plaintext: KeystorePlaintext {
+                entries_c: store.plaintext.entries_c.clone(),
+                entries_plus: store.plaintext.entries_plus.clone(),
+                guard_enabled: store.guard_enabled(),
+                guard_revision: store.guard_revision(),
+                bound_device_id: store.bound_device_id().map(ToString::to_string),
+            },
+            enc_key: store.enc_key.clone(),
+            kdf: store.kdf.clone(),
+                io_uncertain: false
+            };
+        let patch = merged_clone.get_or_create_backup_patch(&path_l, VaultVariant::WotsC, merged_e.index, None)
+            .expect("seal new local patch");
+        assert_eq!(patch.index, merged_e.index);
+        let pt_opened = open_vault_patch(&patch, &store.enc_key, store.kdf_salt_b64()).unwrap();
+        assert_eq!(pt_opened.lock_args_hex, merged_e.lock_args_hex);
+
+        // Merged new secret cannot sign even directly (quarantined AND unconfirmed shadow backup).
+        let mut slot_sign = UnlockedKeystore::unlock(&path_l, local_pass).unwrap();
+        let err = slot_sign.sign_once_and_burn(&path_l, burn_req(merged_e.index, 44), 1_700_000_300).unwrap_err();
+        assert!(err.contains("not yet confirmed") || err.contains("quarantined"), "blocked from signing: {err}");
+        assert!(!slot_sign.get_entry_summary(VaultVariant::WotsC, merged_e.index).unwrap().burn_record.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_repeat_import_is_idempotent_and_preserves_confirmations() {
+        let dir = unique_merge_dir("idem");
+        let pass = "idem-pass-123456";
+        let path_l = dir.join("local.enc");
+        let path_b = dir.join("src.enc");
+
+        let local = UnlockedKeystore::create_new(&path_l, pass, 1_700_000_000).unwrap();
+        fs::copy(&path_l, &path_b).unwrap();
+        let mut b = UnlockedKeystore::unlock(&path_b, pass).unwrap();
+        b.create_next_vault(&path_b, VaultVariant::WotsC, 1_700_000_050).unwrap();
+        b.create_next_vault(&path_b, VaultVariant::WotsC, 1_700_000_060).unwrap();
+        let backup_json = b.export_encrypted_backup(&path_b).unwrap();
+
+        let (dev, mut g) = init_unpaired_guard(&dir, "idem");
+        let mut slot = Some(local);
+        let r1 = import_backup_transactional(
+            &path_l, &dev, &mut slot, &mut g, &backup_json, pass, None,
+        ).unwrap();
+        assert_eq!(r1.added_count, 2);
+        assert!(r1.pre_import_backup_path.is_some());
+        let rev_after_first = slot.as_ref().unwrap().guard_revision();
+
+        // Verify online & confirm one merged vault.
+        let added: Vec<String> = slot.as_ref().unwrap().plaintext.entries_c.iter()
+            .filter(|e| e.restored_from_backup)
+            .map(|e| e.lock_args_hex.clone())
+            .collect();
+        let target_la = &added[0];
+        let sid = "testnet|0xlock|type";
+        slot.as_mut().unwrap().apply_chain_safety_observations(
+            &path_l, &[obs_for(target_la, sid, true, 1, 1, 0, None)], None,
+        ).unwrap();
+        assert_eq!(
+            slot.as_mut().unwrap().confirm_restored_vaults_chain_status(&path_l, std::slice::from_ref(target_la), sid, None).unwrap(),
+            1
+        );
+        let bytes_after_confirm = fs::read(&path_l).unwrap();
+        let snap_files_before = fs::read_dir(dir.join("backups")).unwrap().count();
+
+        // Repeat identical import from LOCKED session with local pass -> pure no-op on keystore.
+        slot = None;
+        let r2 = import_backup_transactional(
+            &path_l, &dev, &mut slot, &mut g, &backup_json, pass, Some(pass),
+        ).unwrap();
+        assert!(slot.is_some(), "correct local pass on locked repeat import unlocks session");
+        assert_eq!(r2.added_count, 0);
+        assert!(r2.pre_import_backup_path.is_none(), "no extra snapshot written on no-op");
+        assert_eq!(fs::read(&path_l).unwrap(), bytes_after_confirm, "original keystore bytes unchanged");
+        assert_eq!(fs::read_dir(dir.join("backups")).unwrap().count(), snap_files_before);
+        assert_eq!(slot.as_ref().unwrap().guard_revision(), rev_after_first);
+
+        let e = find_entry_by_lock(slot.as_ref().unwrap(), VaultVariant::WotsC, target_la);
+        assert!(!e.chain_unverified, "repeat import must not reset chain_unverified after confirmation");
+        assert!(e.chain_confirmed_script_ids.contains(&sid.to_string()));
+        assert_eq!(slot.as_ref().unwrap().plaintext.entries_c.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_wrong_passwords_and_write_failures_preserve_original() {
+        let dir = unique_merge_dir("fail");
+        let local_pass = "local-safe-pass-77";
+        let backup_pass = "backup-safe-pass-88";
+        let path_l = dir.join("keystore.enc");
+        let path_b = dir.join("backup_src.enc");
+
+        UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        let mut b = UnlockedKeystore::create_new(&path_b, backup_pass, 1_700_000_100).unwrap();
+        b.create_next_vault(&path_b, VaultVariant::WotsC, 1_700_000_105).unwrap();
+        let backup_json = b.export_encrypted_backup(&path_b).unwrap();
+        let orig_bytes = fs::read(&path_l).unwrap();
+        let (dev_path, guard) = init_unpaired_guard(&dir, "fail_guard");
+
+        let run_locked = |lp: Option<&str>, bp: &str| -> Result<ImportBackupResult, String> {
+            let mut slot = None;
+            let mut g = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).unwrap();
+            import_backup_transactional(&path_l, &dev_path, &mut slot, &mut g, &backup_json, bp, lp)
+        };
+
+        assert!(run_locked(Some(local_pass), "wrong-backup-pass").is_err());
+        assert!(run_locked(None, backup_pass).is_err());
+        assert!(run_locked(Some("wrong-local-pass"), backup_pass).is_err());
+        assert!(run_locked(None, "wrong-backup-pass").is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), orig_bytes);
+        assert!(!dir.join("backups").exists(), "no snapshot dir created on password failure");
+
+        // Also with an ALREADY UNLOCKED in-memory session slot: wrong backup pass leaves slot & guard untouched.
+        {
+            let unlocked_local = UnlockedKeystore::unlock(&path_l, local_pass).unwrap();
+            let mut slot = Some(unlocked_local);
+            let before_count = slot.as_ref().unwrap().total_vault_count();
+            let mut g_snap = guard.clone();
+            let g_rev_before = g_snap.revision;
+            assert!(import_backup_transactional(
+                &path_l, &dev_path, &mut slot, &mut g_snap, &backup_json, "wrong-backup-pass-unlocked", None,
+            ).is_err());
+            assert_eq!(slot.as_ref().unwrap().total_vault_count(), before_count, "unlocked slot still intact after wrong backup pass");
+            assert_eq!(g_snap.revision, g_rev_before, "guard revision untouched on early wrong-password failure");
+            assert_eq!(fs::read(&path_l).unwrap(), orig_bytes);
+        }
+
+        // Pre-import snapshot write failure (backups path is a regular file) -> original untouched.
+        let backups_blocker = dir.join("backups");
+        fs::write(&backups_blocker, b"not a directory").unwrap();
+        assert!(run_locked(Some(local_pass), backup_pass).is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), orig_bytes);
+        fs::remove_file(&backups_blocker).unwrap();
+
+        // Keystore atomic commit failure (.tmp path blocked by directory) -> original untouched.
+        let tmp_dir = dir.join("keystore.enc.tmp");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        assert!(run_locked(Some(local_pass), backup_pass).is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), orig_bytes);
+        fs::remove_dir_all(&tmp_dir).unwrap();
+
+        // Fresh-target helper refuses overwrite too.
+        assert!(UnlockedKeystore::import_encrypted_backup_with_meta(&path_l, &backup_json, backup_pass).is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), orig_bytes);
+
+        // Positive locked merge with correct local pass succeeds and keeps local key.
+        assert!(run_locked(Some(local_pass), backup_pass).is_ok());
+        let after = UnlockedKeystore::unlock(&path_l, local_pass).unwrap();
+        for e in &b.plaintext.entries_c {
+            let me = find_entry_by_lock(&after, VaultVariant::WotsC, &e.lock_args_hex);
+            assert_eq!(me.sk_seed_hex, e.sk_seed_hex);
+            assert!(me.restored_from_backup && me.chain_unverified);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_import_locked_guard_reconcile_missing_device_json_and_pending_pair_invalidation() {
+        let dir = unique_merge_dir("guardrec");
+        let local_pass = "guard-rec-pass-11";
+        let path_l = dir.join("local.enc");
+        let path_src = dir.join("src.enc");
+
+        let mut local = UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        local.create_next_vault(&path_l, VaultVariant::WotsC, 1_700_000_010).unwrap();
+        let (dev_l, _paired_g) = pair_guard_with_local(&mut local, &path_l, &dir, "gr_pair");
+        // Export an OLD backup from before local created extra vault, and a backup that only has subset -> no-op possible.
+        // Use a backup containing ONLY vault #0 lock_args? Build by exporting local BEFORE adding vault #1 would need snapshot before create; instead export current for no-op and a modified src for changed.
+
+        // Simulate app restart with device.json DELETED: DeviceGuardState loads unpaired default.
+        fs::remove_file(&dev_l).unwrap();
+        let mut fresh_guard = DeviceGuardState::load_or_init(&dev_l, 1_700_000_100).unwrap();
+        assert!(!fresh_guard.paired);
+
+        // 1. Wrong backup pass -> fails BEFORE reconcile: guard_st unchanged and device.json not recreated.
+        let mut slot = None;
+        let self_backup = local.export_encrypted_backup(&path_l).unwrap();
+        assert!(import_backup_transactional(
+            &path_l, &dev_l, &mut slot, &mut fresh_guard, &self_backup, "wrong-bak-pass", Some(local_pass),
+        ).is_err());
+        assert!(!fresh_guard.needs_handover && slot.is_none());
+
+        // 2. Locked no-op merge -> MUST reconcile into needs_handover because device.json was lost.
+        import_backup_transactional(
+            &path_l, &dev_l, &mut slot, &mut fresh_guard, &self_backup, local_pass, Some(local_pass),
+        ).expect("no-op merge unlocks with verified local pass");
+        assert!(fresh_guard.needs_handover && !fresh_guard.paired, "missing device.json must fail closed into needs_handover");
+        assert!(slot.is_some());
+
+        // 3. Changed merge also reconciles when guard binding broken, and keeps local KDF/binding.
+        let src = UnlockedKeystore::create_new(&path_src, "src-pass-9876", 1_700_000_200).unwrap();
+        let src_json = src.export_encrypted_backup(&path_src).unwrap();
+        let mut slot2 = None;
+        let mut g2 = DeviceGuardState::load_or_init(&dev_l, 1_700_000_300).unwrap();
+        // Clear needs_handover manually in this fixture to test reconcile on changed merge directly:
+        g2.needs_handover = false;
+        g2.save(&dev_l).unwrap();
+        import_backup_transactional(
+            &path_l, &dev_l, &mut slot2, &mut g2, &src_json, "src-pass-9876", Some(local_pass),
+        ).expect("changed merge still merges vaults safely");
+        assert!(g2.needs_handover, "changed merge must also keep fail-closed needs_handover");
+
+        // 4. Pending PAIR session must be invalidated when merge changes vault set so old PAIR code
+        //    cannot mark merged vaults backup_confirmed via mark_all_backups_confirmed.
+        let path_l4 = dir.join("local4.enc");
+        let l4 = UnlockedKeystore::create_new(&path_l4, local_pass, 1_700_000_000).unwrap();
+        let (dev4, mut g4) = init_unpaired_guard(&dir, "pair_pending");
+        let env4 = l4.read_or_seal_envelope(&path_l4, None).unwrap();
+        let pair = g4.begin_pairing(&dev4, &env4, 1_700_000_001).unwrap();
+        let pair_p: crate::guard::GuardPairPayload = crate::guard::decode_guard_uri(&pair.uri, "pair").unwrap();
+        let code = crate::guard::compute_guard_code6(
+            &pair_p.pairing_secret_hex, "PAIR", &pair_p.device_id, "pair", &pair_p.keystore_digest_hex,
+        ).unwrap();
+        assert!(g4.pending_pairing_secret_hex.is_some());
+
+        let src4 = UnlockedKeystore::create_new(&dir.join("src4.enc"), "src4-pass-12345", 1_700_000_400).unwrap();
+        let src4_json = src4.export_encrypted_backup(&dir.join("src4.enc")).unwrap();
+        let mut slot4 = Some(l4);
+        import_backup_transactional(
+            &path_l4, &dev4, &mut slot4, &mut g4, &src4_json, "src4-pass-12345", None,
+        ).unwrap();
+        assert!(g4.pending_pairing_secret_hex.is_none() && g4.pending_pairing_digest_hex.is_none(),
+            "merge with vault changes must clear pending PAIR session");
+        assert!(g4.confirm_pairing(&dev4, &code, slot4.as_ref().unwrap().kdf_salt_b64(), 1_700_000_500).is_err(),
+            "old PAIR code must NOT confirm after merge changed keystore");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_rejects_stale_ram_vs_disk_and_vanished_file_and_cas_protects() {
+        let dir = unique_merge_dir("cas");
+        let pass = "cas-pass-123456";
+        let path_l = dir.join("keystore.enc");
+        let path_b = dir.join("other.enc");
+
+        let local = UnlockedKeystore::create_new(&path_l, pass, 1_700_000_000).unwrap();
+        let b = UnlockedKeystore::create_new(&path_b, "other-cas-pass-99", 1_700_000_100).unwrap();
+        let backup_json = b.export_encrypted_backup(&path_b).unwrap();
+        let (dev, mut g) = init_unpaired_guard(&dir, "cas");
+
+        // Simulate process B modifying keystore on disk (adding vault #1) AFTER process A unlocked (slot holds RAM state).
+        let mut process_b = UnlockedKeystore::unlock(&path_l, pass).unwrap();
+        process_b.create_next_vault(&path_l, VaultVariant::WotsC, 1_700_000_050).unwrap();
+        let disk_before_import = fs::read(&path_l).unwrap();
+        let b_new_la = process_b.get_entry_summary(VaultVariant::WotsC, 1).unwrap().lock_args_hex.clone();
+
+        let mut stale_slot = Some(local);
+        let err = import_backup_transactional(
+            &path_l, &dev, &mut stale_slot, &mut g, &backup_json, "other-cas-pass-99", None,
+        ).unwrap_err();
+        assert!(err.contains("differs from unlocked session"), "stale RAM must be rejected: {err}");
+        assert_eq!(fs::read(&path_l).unwrap(), disk_before_import, "disk from process B untouched");
+        let check_disk = UnlockedKeystore::unlock(&path_l, pass).unwrap();
+        assert!(sk_of_entry(&check_disk, VaultVariant::WotsC, &b_new_la).is_some(), "process B new vault key preserved");
+
+        // Also CAS helper itself refuses mismatched expected bytes.
+        assert!(process_b.save_durable_cas(&path_l, None, Some(b"stale bytes")).is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), disk_before_import);
+
+        // Unlocked session in RAM, but keystore file deleted externally -> NEVER do fresh restore overwrite.
+        fs::remove_file(&path_l).unwrap();
+        let err2 = import_backup_transactional(
+            &path_l, &dev, &mut stale_slot, &mut g, &backup_json, "other-cas-pass-99", None,
+        ).unwrap_err();
+        assert!(err2.contains("unlocked session"), "vanished disk under RAM session refused: {err2}");
+        assert!(stale_slot.is_some(), "in-memory session keys preserved");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_ambiguous_local_or_imported_fails_closed_and_fold_is_order_independent() {
+        let dir = unique_merge_dir("amb");
+        let pass = "amb-pass-1234567";
+        let path_l = dir.join("local.enc");
+        let path_b = dir.join("src.enc");
+
+        let local = UnlockedKeystore::create_new(&path_l, pass, 1_700_000_000).unwrap();
+        let b = UnlockedKeystore::create_new(&path_b, pass, 1_700_000_100).unwrap();
+        let backup_json = b.export_encrypted_backup(&path_b).unwrap();
+        let (dev, mut g) = init_unpaired_guard(&dir, "amb");
+
+        // 1. Local keystore containing two DIFFERENT entries with the SAME index -> fail closed.
+        let mut amb_local_pt = local.plaintext.clone();
+        let mut dup_idx = amb_local_pt.entries_c[0].clone();
+        dup_idx.lock_args_hex = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().lock_args_hex.clone();
+        dup_idx.pk_root_hex = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().pk_root_hex.clone();
+        dup_idx.pub_seed_hex = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().pub_seed_hex.clone();
+        dup_idx.sk_seed_hex = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().sk_seed_hex.clone();
+        amb_local_pt.entries_c.push(dup_idx.clone());
+        let amb_local_env = EncryptedEnvelope::seal(&amb_local_pt, &local.enc_key, &local.kdf, None).unwrap();
+        fs::write(&path_l, serde_json::to_vec_pretty(&amb_local_env).unwrap()).unwrap();
+        let bytes_before = fs::read(&path_l).unwrap();
+        let mut slot = None;
+        assert!(import_backup_transactional(
+            &path_l, &dev, &mut slot, &mut g, &backup_json, pass, Some(pass),
+        ).is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), bytes_before, "ambiguous local keystore left untouched");
+
+        // 2. Import fold: [burn copy, live A, live B] with A.sk != B.sk must fail REGARDLESS of order.
+        let base_e = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let mut live_b = base_e.clone();
+        live_b.sk_seed_hex = Some(encode_0x(&[0xEE; 32]));
+        let mut burn_copy = base_e.clone();
+        burn_copy.wipe_secret();
+        burn_copy.burn_record = Some(local.get_entry_summary(VaultVariant::WotsC, 0).unwrap()
+            .sk_seed_hex.as_ref().map(|_| BurnRecord {
+                index: base_e.index,
+                message_digest_hex: encode_0x(&[1; 32]),
+                tx_hash: encode_0x(&[2; 32]),
+                destination: "d".into(),
+                cycles: None,
+                witness_bytes: 292,
+                signed_at_unix: 1,
+                variant: VaultVariant::WotsC,
+                sighash_mode: SighashModeArg::All,
+                witness_lock_hex: None,
+                ctr: None,
+                bump_count: 0,
+                last_fee_shannons: None,
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                burn_synced_to_guard: true,
+                prepared_tx_json: None,
+                broadcast_completed: true,
+            }).unwrap());
+
+        for perm in [
+            vec![burn_copy.clone(), base_e.clone(), live_b.clone()],
+            vec![live_b.clone(), burn_copy.clone(), base_e.clone()],
+            vec![base_e.clone(), live_b.clone(), burn_copy.clone()],
+        ] {
+            let pt = KeystorePlaintext {
+                entries_c: perm,
+                entries_plus: vec![],
+                guard_enabled: false,
+                guard_revision: 0,
+                bound_device_id: None,
+            };
+            let imp_ks = UnlockedKeystore { plaintext: pt, enc_key: b.enc_key.clone(), kdf: b.kdf.clone() ,
+                io_uncertain: false
+            };
+            let clean_local = UnlockedKeystore::unlock(
+                // fresh untouched local path for pure merge check
+                &{
+                    let p2 = dir.join("clean_local.enc");
+                    if !p2.exists() { UnlockedKeystore::create_new(&p2, pass, 1_700_000_000).unwrap(); }
+                    p2
+                },
+                pass,
+            ).unwrap();
+            assert!(clean_local.merge_from_backup(&imp_ks, true).is_err(), "order-independent conflict detected");
+        }
+
+        // 3. Fresh restore into nonexistent path rejects duplicate indices in backup plaintext.
+        let fresh_dup_pt = KeystorePlaintext {
+            entries_c: vec![base_e.clone(), dup_idx], // both index 0? dup_idx had index 0 -> yes
+            entries_plus: vec![],
+            guard_enabled: false,
+            guard_revision: 0,
+            bound_device_id: None,
+        };
+        assert_eq!(fresh_dup_pt.entries_c[0].index, fresh_dup_pt.entries_c[1].index);
+        let env_fresh = EncryptedEnvelope::seal(&fresh_dup_pt, &b.enc_key, &b.kdf, None).unwrap();
+        let fresh_target = dir.join("fresh_target.enc");
+        assert!(UnlockedKeystore::import_encrypted_backup_with_meta(
+            &fresh_target, &serde_json::to_string(&env_fresh).unwrap(), pass,
+        ).is_err());
+        assert!(!fresh_target.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_import_partial_failure_ordering_and_post_rename_convergence() {
+        let dir = unique_merge_dir("partial");
+        let local_pass = "partial-local-pass-1";
+        let backup_pass = "partial-backup-pass-2";
+        let path_l = dir.join("keystore.enc");
+        let path_b = dir.join("src.enc");
+
+        let local = UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        // Start a pending PAIR session before merge.
+        let (dev_path, mut guard) = init_unpaired_guard(&dir, "partial_guard");
+        let env = local.read_or_seal_envelope(&path_l, None).unwrap();
+        let pair = guard.begin_pairing(&dev_path, &env, 1_700_000_001).unwrap();
+        let pair_p: crate::guard::GuardPairPayload =
+            crate::guard::decode_guard_uri(&pair.uri, "pair").unwrap();
+        let code = crate::guard::compute_guard_code6(
+            &pair_p.pairing_secret_hex, "PAIR", &pair_p.device_id, "pair", &pair_p.keystore_digest_hex,
+        ).unwrap();
+
+        let b = UnlockedKeystore::create_new(&path_b, backup_pass, 1_700_000_100).unwrap();
+        let backup_json = b.export_encrypted_backup(&path_b).unwrap();
+        let orig_keystore_bytes = fs::read(&path_l).unwrap();
+
+        // 1. Block keystore `.tmp` -> device.json (with pending cleared) already saved BEFORE keystore,
+        //    keystore CAS fails -> original keystore untouched, pending PAIR invalid on disk after reload.
+        let ks_tmp_blocker = dir.join("keystore.enc.tmp");
+        fs::create_dir_all(&ks_tmp_blocker).unwrap();
+        let mut slot = Some(local);
+        let mut g_before = guard.clone();
+        assert!(import_backup_transactional(
+            &path_l, &dev_path, &mut slot, &mut g_before, &backup_json, backup_pass, None,
+        ).is_err());
+        assert_eq!(fs::read(&path_l).unwrap(), orig_keystore_bytes, "keystore untouched when commit fails");
+        let mut disk_g = DeviceGuardState::load_or_init(&dev_path, 1_700_000_500).unwrap();
+        assert!(disk_g.pending_pairing_secret_hex.is_none() && disk_g.pending_pairing_digest_hex.is_none(),
+            "pending PAIR invalidation persisted BEFORE keystore replacement");
+        assert!(disk_g.confirm_pairing(&dev_path, &code, slot.as_ref().unwrap().kdf_salt_b64(), 1_700_000_600).is_err());
+        fs::remove_dir_all(&ks_tmp_blocker).unwrap();
+
+        // 2. Inject post-rename dir-fsync failure: write MUST return Err (never fake durability) and
+        //    import MUST lock session in memory so no stale session diverges from possibly-rolled-back disk.
+        TEST_FAIL_AFTER_RENAME_FOR.with(|c| *c.borrow_mut() = Some(path_l.clone()));
+        let res = import_backup_transactional(
+            &path_l, &dev_path, &mut slot, &mut g_before, &backup_json, backup_pass, None,
+        );
+        let err = res.expect_err("post-rename dir fsync failure must NOT report Ok");
+        assert!(err.contains("session locked for safe reload"), "explicit post-rename error: {err}");
+        assert!(slot.is_none(), "unlocked RAM session locked on post-rename durability uncertainty");
+        // Atomic JSON on disk (pre- or post-rename) remains well-formed and decryptable with local pass.
+        let disk_valid = UnlockedKeystore::unlock(&path_l, local_pass).unwrap();
+        assert!(disk_valid.total_vault_count() >= 2);
+
+        // Direct write_atomic_secure with post-rename injection ALSO returns Err (critical for sign_once_and_burn).
+        let direct_path = dir.join("direct.enc");
+        fs::write(&direct_path, b"old-bytes").unwrap();
+        TEST_FAIL_AFTER_RENAME_FOR.with(|c| *c.borrow_mut() = Some(direct_path.clone()));
+        let wres = write_atomic_secure(&direct_path, b"new-bytes");
+        assert!(wres.is_err(), "post-rename fsync failure returns Err so callers never assume durability");
+    }
+
+    #[test]
+    fn test_merge_unbroadcasted_burn_preserves_false_broadcast_flag() {
+        let dir = unique_merge_dir("bcast");
+        let pass = "bcast-pass-123456";
+        let path_l = dir.join("local.enc");
+        let path_clone = dir.join("clone.enc");
+        UnlockedKeystore::create_new(&path_l, pass, 1_700_000_000).unwrap();
+        fs::copy(&path_l, &path_clone).unwrap();
+        let mut cloned = UnlockedKeystore::unlock(&path_clone, pass).unwrap();
+        let signed = cloned.sign_once_and_burn(&path_clone, burn_req(0, 91), 1_700_000_030).unwrap();
+        assert!(!signed.burn_record.broadcast_completed, "freshly signed key has broadcast_completed=false");
+        let unbcast_backup = cloned.export_encrypted_backup(&path_clone).unwrap();
+
+        let local_l = UnlockedKeystore::unlock(&path_l, pass).unwrap();
+        let mut slot = Some(local_l);
+        let (dev, mut g) = init_unpaired_guard(&dir, "bcast");
+        let res = import_backup_transactional(
+            &path_l, &dev, &mut slot, &mut g, &unbcast_backup, pass, None,
+        ).unwrap();
+        assert_eq!(res.burn_applied_count, 1);
+        let local_burn = slot.as_ref().unwrap().get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+        assert!(local_burn.sk_seed_hex.is_none(), "secret wiped by signed burn record");
+        assert!(!local_burn.burn_record.as_ref().unwrap().broadcast_completed,
+            "must preserve broadcast_completed=false for unbroadcasted backup burn");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qa_handover_backup_gate_randomizer_burn_conflict_and_burned_index_collision() {
+        let dir = unique_merge_dir("qaedge");
+        let local_pass = "qa-edge-local-pass-1";
+        let src_pass = "qa-edge-src-pass-22";
+        let path_l = dir.join("local.enc");
+        let path_s = dir.join("src.enc");
+
+        // (A) Lost device.json -> needs_handover local: merged new secret backup_confirmed=false before & after handover.
+        let mut local_a = UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        let (dev_a, _g_a) = pair_guard_with_local(&mut local_a, &path_l, &dir, "qa_ho");
+        fs::remove_file(&dev_a).unwrap();
+        let mut fresh_g = DeviceGuardState::load_or_init(&dev_a, 1_700_000_100).unwrap();
+        let src = UnlockedKeystore::create_new(&path_s, src_pass, 1_700_000_200).unwrap();
+        assert!(src.plaintext.entries_c.iter().all(|e| e.backup_confirmed));
+        let src_json = src.export_encrypted_backup(&path_s).unwrap();
+
+        let mut slot_a = None;
+        import_backup_transactional(
+            &path_l, &dev_a, &mut slot_a, &mut fresh_g, &src_json, src_pass, Some(local_pass),
+        ).expect("merge succeeds under needs_handover");
+        assert!(fresh_g.needs_handover && !fresh_g.paired);
+        let disk_a = slot_a.as_ref().unwrap();
+        for e in &src.plaintext.entries_c {
+            let me = find_entry_by_lock(disk_a, VaultVariant::WotsC, &e.lock_args_hex);
+            assert!(!me.backup_confirmed, "needs_handover merged key must NOT inherit backup_confirmed=true");
+            assert!(me.chain_unverified && me.restored_from_backup);
+        }
+
+        // Complete a REAL handover flow (same calls as confirm_guard_handover command).
+        let merged_la_for_handover = src.plaintext.entries_c[0].lock_args_hex.clone();
+        let meta_ho = fresh_g.build_envelope_meta(disk_a.total_vault_count(), 1_700_000_400);
+        let env_ho = disk_a.read_or_seal_envelope(&path_l, Some(meta_ho)).unwrap();
+        let ho_session = fresh_g.begin_handover(&dev_a, &env_ho, 1_700_000_401).unwrap();
+        let ho_p: crate::guard::GuardHandoverPayload =
+            crate::guard::decode_guard_uri(&ho_session.uri, "handover").unwrap();
+        let ho_code = crate::guard::compute_guard_code6(
+            &ho_p.new_pairing_secret_hex, "HANDOVER", &ho_p.new_device_id, "handover", &ho_p.keystore_digest_hex,
+        ).unwrap();
+        fresh_g.confirm_handover(&dev_a, &ho_code, disk_a.kdf_salt_b64(), 1_700_000_402).unwrap();
+        assert!(fresh_g.paired && !fresh_g.needs_handover, "handover now operational");
+        {
+            let ks_mut = slot_a.as_mut().unwrap();
+            ks_mut.set_guard_binding(true, fresh_g.revision, Some(fresh_g.device_id.clone()));
+            let m2 = fresh_g.build_envelope_meta(ks_mut.total_vault_count(), 1_700_000_403);
+            ks_mut.save_durable_with_meta(&path_l, Some(m2)).unwrap();
+        }
+        let ks_after_ho = UnlockedKeystore::unlock(&path_l, local_pass).unwrap();
+        let me_ho = find_entry_by_lock(&ks_after_ho, VaultVariant::WotsC, &merged_la_for_handover);
+        assert!(!me_ho.backup_confirmed, "after handover new merged key STILL not marked backup_confirmed");
+
+        // Even if chain quarantine is cleared, unconfirmed shadow backup blocks signing.
+        let mut test_store = UnlockedKeystore {
+            plaintext: KeystorePlaintext {
+                entries_c: ks_after_ho.plaintext.entries_c.clone(),
+                entries_plus: ks_after_ho.plaintext.entries_plus.clone(),
+                guard_enabled: ks_after_ho.guard_enabled(),
+                guard_revision: ks_after_ho.guard_revision(),
+                bound_device_id: ks_after_ho.bound_device_id().map(ToString::to_string),
+            },
+            enc_key: ks_after_ho.enc_key.clone(),
+            kdf: ks_after_ho.kdf.clone(),
+                io_uncertain: false
+            };
+        for e in &mut test_store.plaintext.entries_c {
+            if e.lock_args_hex == merged_la_for_handover { e.chain_unverified = false; }
+        }
+        let merged_idx = test_store.entries_for(VaultVariant::WotsC).iter()
+            .find(|e| e.lock_args_hex == merged_la_for_handover).unwrap().index;
+        let err = test_store.sign_once_and_burn(&dir.join("unused_sign.enc"), burn_req(merged_idx, 51), 1_700_000_500).unwrap_err();
+        assert!(err.contains("not yet confirmed"), "shadow backup gate blocks post-handover signing: {err}");
+
+        // Verifiable full-base re-archive path (begin_guard_pairing + confirm_guard_pairing):
+        // fresh PAIR QR with updated base envelope -> phone digest verified -> confirm_pairing ->
+        // mark_all_backups_confirmed -> merged keys verifiably backed up without patch slot conflict.
+        {
+            let ks_ref = slot_a.as_ref().unwrap();
+            let meta_pair = fresh_g.build_envelope_meta(ks_ref.total_vault_count(), 1_700_000_510);
+            let base_env_for_pair = ks_ref.read_or_seal_envelope(&path_l, Some(meta_pair)).unwrap();
+            let pair_s = fresh_g.begin_pairing(&dev_a, &base_env_for_pair, 1_700_000_511).unwrap();
+            let pair_pp: crate::guard::GuardPairPayload = crate::guard::decode_guard_uri(&pair_s.uri, "pair").unwrap();
+            let pair_c = crate::guard::compute_guard_code6(
+                &pair_pp.pairing_secret_hex, "PAIR", &pair_pp.device_id, "pair", &pair_pp.keystore_digest_hex,
+            ).unwrap();
+            fresh_g.confirm_pairing(&dev_a, &pair_c, ks_ref.kdf_salt_b64(), 1_700_000_512).unwrap();
+            slot_a.as_mut().unwrap().mark_all_backups_confirmed(&path_l, None).unwrap();
+            assert!(slot_a.as_ref().unwrap().get_entry_summary(VaultVariant::WotsC, merged_idx).unwrap().backup_confirmed,
+                "verifiable re-pair archives full updated base envelope and confirms backup");
+        }
+
+        // (B) WotsC same lock_args & sk_seed but different randomizer_hex -> fail closed, no write.
+        let mut rand_pt = local_a.plaintext.clone();
+        rand_pt.entries_c[0].randomizer_hex = Some(encode_0x(&[0x33; 32]));
+        assert_ne!(rand_pt.entries_c[0].randomizer_hex.as_deref().unwrap(), local_a.plaintext.entries_c[0].randomizer_hex.as_deref().unwrap());
+        let imp_rand = UnlockedKeystore { plaintext: rand_pt, enc_key: local_a.enc_key.clone(), kdf: local_a.kdf.clone() ,
+                io_uncertain: false
+            };
+        assert!(local_a.merge_from_backup(&imp_rand, true).is_err(), "randomizer mismatch rejected");
+
+        // (C) Two conflicting burn tx_hash records for same lock_args inside backup -> fold fails closed.
+        let mut b1 = local_a.plaintext.entries_c[0].clone();
+        b1.wipe_secret();
+        let mk_rec = |tx_tag: u8| BurnRecord {
+            index: b1.index, message_digest_hex: encode_0x(&[tx_tag; 32]), tx_hash: encode_0x(&[tx_tag; 32]),
+            destination: "d".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
+            variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
+            ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
+        };
+        b1.burn_record = Some(mk_rec(0x11));
+        let mut b2 = b1.clone();
+        b2.burn_record = Some(mk_rec(0x22));
+        let imp_burns = UnlockedKeystore {
+            plaintext: KeystorePlaintext {
+                entries_c: vec![b1, b2], entries_plus: vec![],
+                guard_enabled: false, guard_revision: 0, bound_device_id: None,
+            },
+            enc_key: local_a.enc_key.clone(), kdf: local_a.kdf.clone(),
+                io_uncertain: false
+            };
+        let err_b = local_a.merge_from_backup(&imp_burns, true).err().expect("conflicting burn tx_hash must fail");
+        assert!(err_b.contains("conflicting burn transaction metadata"), "{err_b}");
+
+        // (D) New burned entry whose source index collides with a DIFFERENT local vault index.
+        let path_d = dir.join("d_local.enc");
+        let mut local_d = UnlockedKeystore::create_new(&path_d, local_pass, 1_700_000_000).unwrap();
+        local_d.create_next_vault(&path_d, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        let local_idx1_la = local_d.get_entry_summary(VaultVariant::WotsC, 1).unwrap().lock_args_hex.clone();
+        let local_idx1_sk = local_d.get_entry_summary(VaultVariant::WotsC, 1).unwrap().sk_seed_hex.clone();
+
+        let src_d_path = dir.join("d_src2.enc");
+        let mut fresh_src = UnlockedKeystore::create_new(&src_d_path, src_pass, 1_700_000_300).unwrap();
+        fresh_src.create_next_vault(&src_d_path, VaultVariant::WotsC, 1_700_000_305).unwrap();
+        fresh_src.sign_once_and_burn(&src_d_path, burn_req(1, 61), 1_700_000_310).unwrap();
+        let burned_src_entry = fresh_src.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        assert_eq!(burned_src_entry.index, 1);
+        assert_ne!(burned_src_entry.lock_args_hex, local_idx1_la);
+        let burned_backup = fresh_src.export_encrypted_backup(&src_d_path).unwrap();
+
+        let mut slot_d = Some(local_d);
+        let (dev_d, mut gd) = init_unpaired_guard(&dir, "qa_d");
+        let res_d = import_backup_transactional(
+            &path_d, &dev_d, &mut slot_d, &mut gd, &burned_backup, src_pass, None,
+        ).unwrap();
+        assert!(res_d.added_count >= 1);
+        let after_d = slot_d.as_ref().unwrap();
+        let merged_burned = find_entry_by_lock(after_d, VaultVariant::WotsC, &burned_src_entry.lock_args_hex);
+        assert!(merged_burned.index >= 2, "fresh non-colliding index assigned, got {}", merged_burned.index);
+        assert_eq!(merged_burned.burn_record.as_ref().unwrap().index, merged_burned.index, "new burned entry burn_record.index aligned");
+        assert!(merged_burned.sk_seed_hex.is_none());
+        let kept_local1 = find_entry_by_lock(after_d, VaultVariant::WotsC, &local_idx1_la);
+        assert_eq!(kept_local1.index, 1);
+        assert_eq!(kept_local1.sk_seed_hex, local_idx1_sk);
+        assert!(kept_local1.burn_record.is_none());
+        assert_unique_indices(after_d, VaultVariant::WotsC);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_placeholder_burn_roundtrip_save_reload_export_both_directions() {
+        let dir = unique_merge_dir("rt");
+        let pass = "roundtrip-pass-123";
+        let path_a = dir.join("a.enc");
+        let mut a = UnlockedKeystore::create_new(&path_a, pass, 1_700_000_000).unwrap();
+        a.create_next_vault(&path_a, VaultVariant::WotsC, 1_700_000_010).unwrap();
+        let vault1 = a.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+
+        let src_path = dir.join("src_copy.enc");
+        fs::copy(&path_a, &src_path).unwrap();
+        let mut src_ks = UnlockedKeystore::unlock(&src_path, pass).unwrap();
+        src_ks.sign_once_and_burn(&src_path, burn_req(1, 88), 1_700_000_020).unwrap();
+        src_ks.update_burn_receipt(&src_path, VaultVariant::WotsC, 1, BurnReceiptUpdate {
+            tx_hash: src_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
+            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),
+        }).unwrap();
+        let actual_rec = src_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.clone().unwrap();
+        let (nonce_b64, cipher_b64) = src_ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 1).unwrap();
+        let receipt = PublicBurnReceipt {
+            variant: VaultVariant::WotsC, index: 1, lock_args_hex: vault1.lock_args_hex.clone(),
+            pk_root_hex: String::new(), pub_seed_hex: String::new(), randomizer_hex: None,
+            created_at_unix: vault1.created_at_unix, tombstone_nonce_b64: nonce_b64, tombstone_cipher_b64: cipher_b64,
+            burn_record: BurnRecord {
+                tx_hash: actual_rec.tx_hash.clone(), message_digest_hex: actual_rec.tx_hash.clone(),
+                ..actual_rec.clone()
+            },
+        };
+        let mut phone_env = EncryptedEnvelope::seal(
+            &KeystorePlaintext { entries_c: vec![], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None },
+            &src_ks.enc_key, &src_ks.kdf, None,
+        ).unwrap();
+        phone_env.public_burn_receipts = vec![receipt];
+        let phone_json = serde_json::to_string_pretty(&phone_env).unwrap();
+
+        let path_b = dir.join("b.enc");
+        UnlockedKeystore::import_encrypted_backup(&path_b, &phone_json, pass).unwrap();
+        let b_reloaded = UnlockedKeystore::unlock(&path_b, pass).unwrap();
+        assert_ne!(b_reloaded.get_entry_summary(VaultVariant::WotsC, 1).unwrap().pk_root_hex, vault1.pk_root_hex);
+        let b_export_json = b_reloaded.export_encrypted_backup(&path_b).unwrap();
+
+        // Direction 1: B (placeholder tombstone store) imports A's live backup -> succeeds, B stays burned.
+        let a_json = a.export_encrypted_backup(&path_a).unwrap();
+        let mut b_slot = Some(b_reloaded);
+        let (dev_b, mut gb) = init_unpaired_guard(&dir, "rt_b");
+        import_backup_transactional(&path_b, &dev_b, &mut b_slot, &mut gb, &a_json, pass, None)
+            .expect("B placeholder tombstone store accepts A real-param backup");
+        let b_v1 = find_entry_by_lock(b_slot.as_ref().unwrap(), VaultVariant::WotsC, &vault1.lock_args_hex);
+        assert!(b_v1.sk_seed_hex.is_none() && b_v1.burn_record.is_some(), "B never resurrected by A's live backup");
+
+        // Direction 2: A (real pub params, unburned) merges B's re-exported placeholder tombstone -> A burns vault #1 cleanly.
+        let mut a_slot = Some(a);
+        let (dev_a, mut ga) = init_unpaired_guard(&dir, "rt_a");
+        let ra = import_backup_transactional(&path_a, &dev_a, &mut a_slot, &mut ga, &b_export_json, pass, None)
+            .expect("A merges placeholder tombstone export from B");
+        assert_eq!(ra.burn_applied_count, 1);
+        let a_v1 = find_entry_by_lock(a_slot.as_ref().unwrap(), VaultVariant::WotsC, &vault1.lock_args_hex);
+        assert!(a_v1.sk_seed_hex.is_none() && a_v1.burn_record.is_some());
+        assert_eq!(a_v1.pk_root_hex, vault1.pk_root_hex);
+
+        // A third machine merges B's store after B itself re-merged A's live params (mixed store) -> clean.
+        let b_export2 = b_slot.as_ref().unwrap().export_encrypted_backup(&path_b).unwrap();
+        let path_c = dir.join("c.enc");
+        let c_ks = UnlockedKeystore::create_new(&path_c, pass, 1_700_000_000).unwrap();
+        let mut c_slot = Some(c_ks);
+        let (dev_c, mut gc) = init_unpaired_guard(&dir, "rt_c");
+        import_backup_transactional(&path_c, &dev_c, &mut c_slot, &mut gc, &b_export2, pass, None).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sign_write_failure_pre_and_post_rename_never_exposes_uncommitted_burn_via_snapshot() {
+        let dir = unique_merge_dir("signfail");
+        let pass = "signfail-pass-123";
+        let path = dir.join("keystore.enc");
+        let mut ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        ks.create_next_vault(&path, VaultVariant::WotsC, 1_700_000_005).unwrap();
+
+        // Pre-rename failure (.tmp blocked): disk & RAM both remain unburned with sk_seed present.
+        let tmp_blocker = dir.join("keystore.enc.tmp");
+        fs::create_dir_all(&tmp_blocker).unwrap();
+        assert!(ks.sign_once_and_burn(&path, burn_req(0, 15), 1_700_000_100).is_err());
+        let snap_ram = ks.snapshot(VaultVariant::WotsC);
+        let disk_ks = UnlockedKeystore::unlock(&path, pass).unwrap();
+        let snap_disk = disk_ks.snapshot(VaultVariant::WotsC);
+        assert!(snap_ram.vaults[0].burn_record.is_none() && snap_ram.vaults[0].has_secret_key);
+        assert_eq!(snap_ram.vaults[0].burn_record, snap_disk.vaults[0].burn_record);
+        fs::remove_dir_all(&tmp_blocker).unwrap();
+
+        // Build ALL fixtures BEFORE enabling persistent dir fsync fault.
+        let dummy_path = dir.join("dummy_b.enc");
+        let dummy_backup = UnlockedKeystore::create_new(&dummy_path, pass, 1_700_000_000).unwrap()
+            .export_encrypted_backup(&dummy_path).unwrap();
+        let (dev_x, mut gx) = init_unpaired_guard(&dir, "persist_gate");
+
+        // Enable ONE persistent directory fsync fault covering BOTH sign post-rename and re-unlock/import:
+        TEST_PERSISTENT_DIR_FSYNC_FAIL.with(|c| c.set(true));
+        let sres = ks.sign_once_and_burn(&path, burn_req(1, 16), 1_700_000_200);
+        assert!(sres.is_err(), "sign fails when dir fsync fails even after rename");
+        assert!(ks.ensure_io_durable().is_err(), "load_wallet/export gate blocks uncertain session");
+        assert!(ks.plaintext.entries_c.iter().chain(ks.plaintext.entries_plus.iter()).all(|e| e.sk_seed_hex.is_none()),
+            "all RAM secret seeds wiped in frozen session");
+
+        assert!(UnlockedKeystore::unlock(&path, pass).is_err(), "unlock blocked while dir fsync keeps failing");
+        // self_noop_backup reads the ACTUAL current disk content after sign rename.
+        let self_noop_backup = fs::read_to_string(&path).unwrap();
+        {
+            let mut imp_slot = None;
+            assert!(import_backup_transactional(&path, &dev_x, &mut imp_slot, &mut gx, &dummy_backup, pass, Some(pass)).is_err());
+            assert!(imp_slot.is_none(), "changed import session not published under persistent fsync failure");
+            assert!(import_backup_transactional(&path, &dev_x, &mut imp_slot, &mut gx, &self_noop_backup, pass, Some(pass)).is_err());
+            assert!(imp_slot.is_none(), "no-op import session not published under persistent fsync failure");
+        }
+        TEST_PERSISTENT_DIR_FSYNC_FAIL.with(|c| c.set(false));
+        let fresh_unlocked = UnlockedKeystore::unlock(&path, pass).unwrap();
+        assert!(fresh_unlocked.ensure_io_durable().is_ok(), "fresh unlock succeeds only after dir fsync confirmed");
+        assert!(fresh_unlocked.snapshot(VaultVariant::WotsC).vaults[1].burn_record.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_rejects_cross_variant_duplicate_lock_args_and_variant_mismatch() {
+        let dir = unique_merge_dir("xvar");
+        let pass = "xvar-pass-123456";
+        let path_l = dir.join("local.enc");
+        let local = UnlockedKeystore::create_new(&path_l, pass, 1_700_000_000).unwrap();
+        // Same lock_args present in entries_c and entries_plus -> local uniqueness fails closed.
+        let mut bad_pt = local.plaintext.clone();
+        let mut cross = bad_pt.entries_c[0].clone();
+        cross.variant = VaultVariant::WotsPlus;
+        bad_pt.entries_plus.push(cross);
+        assert!(validate_plaintext_uniqueness(&bad_pt).is_err(), "cross-variant duplicate lock_args rejected");
+
+        // Same lock_args across variants in local-vs-imported -> merge rejects rather than silently picking one.
+        let mut imp_pt = local.plaintext.clone();
+        imp_pt.entries_c.clear();
+        let mut imp_in_plus = imp_pt.entries_plus[0].clone();
+        // Put local WotsC vault #0 lock_args into imported WotsPlus entry:
+        imp_in_plus.lock_args_hex = local.get_entry_summary(VaultVariant::WotsC, 0).unwrap().lock_args_hex.clone();
+        imp_pt.entries_plus = vec![imp_in_plus];
+        let imp_ks = UnlockedKeystore { plaintext: imp_pt, enc_key: local.enc_key.clone(), kdf: local.kdf.clone() ,
+                io_uncertain: false
+            };
+        assert!(local.merge_from_backup(&imp_ks, true).is_err(), "cross-variant lock_args collision rejected");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_burn_fold_rejects_conflicting_core_fields_rec_index_and_real_pubkey() {
+        let dir = unique_merge_dir("bfold");
+        let pass = "bfold-pass-123456";
+        let path = dir.join("src.enc");
+        let b = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let base_e = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let base_rec = BurnRecord {
+            index: base_e.index, message_digest_hex: encode_0x(&[5; 32]), tx_hash: encode_0x(&[5; 32]),
+            destination: "destA".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
+            variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
+            ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
+        };
+        let local = UnlockedKeystore::unlock(&path, pass).unwrap();
+
+        // 1. Malformed rec.index != entry.index -> reject.
+        let mut e_bad_idx = base_e.clone();
+        e_bad_idx.wipe_secret();
+        let mut r_bad_idx = base_rec.clone();
+        r_bad_idx.index = 99;
+        e_bad_idx.burn_record = Some(r_bad_idx);
+        let imp1 = UnlockedKeystore { plaintext: KeystorePlaintext { entries_c: vec![e_bad_idx], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None }, enc_key: b.enc_key.clone(), kdf: b.kdf.clone() ,
+                io_uncertain: false
+            };
+        assert!(local.merge_from_backup(&imp1, true).is_err(), "rec.index mismatch rejected");
+
+        // 2. Same tx_hash but differing destination / sighash metadata -> reject.
+        let mut e1 = base_e.clone(); e1.wipe_secret(); e1.burn_record = Some(base_rec.clone());
+        let mut e2 = e1.clone(); let mut r2 = base_rec.clone(); r2.destination = "destB".into(); e2.burn_record = Some(r2);
+        let imp2 = UnlockedKeystore { plaintext: KeystorePlaintext { entries_c: vec![e1, e2], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None }, enc_key: b.enc_key.clone(), kdf: b.kdf.clone() ,
+                io_uncertain: false
+            };
+        assert!(local.merge_from_backup(&imp2, true).is_err(), "conflicting destination on same tx rejected");
+
+        // 3. Two non-placeholder burn-only copies with conflicting real pk_root -> reject in fold.
+        let mut e3 = base_e.clone(); e3.wipe_secret(); e3.burn_record = Some(base_rec.clone());
+        let mut e4 = e3.clone(); e4.pk_root_hex = encode_0x(&[0x44; 16]);
+        let imp3 = UnlockedKeystore { plaintext: KeystorePlaintext { entries_c: vec![e3, e4], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None }, enc_key: b.enc_key.clone(), kdf: b.kdf.clone() ,
+                io_uncertain: false
+            };
+        assert!(local.merge_from_backup(&imp3, true).is_err(), "conflicting real burn pk_root rejected in fold");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_envelope_conflicting_receipts_fail_closed_and_receipt_index_rebound() {
+        let dir = unique_merge_dir("envconf");
+        let pass = "envconf-pass-12345";
+        let path_src = dir.join("src.enc");
+        let mut src = UnlockedKeystore::create_new(&path_src, pass, 1_700_000_000).unwrap();
+        src.create_next_vault(&path_src, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        src.sign_once_and_burn(&path_src, burn_req(1, 21), 1_700_000_020).unwrap();
+        src.update_burn_receipt(&path_src, VaultVariant::WotsC, 1, BurnReceiptUpdate {
+            tx_hash: src.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
+            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),
+        }).unwrap();
+        let e1 = src.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        let (nonce1, ct1) = src.seal_entry_burn_tombstone(VaultVariant::WotsC, 1).unwrap();
+
+        // Two receipts for same lock_args with DIFFERENT tx_hash inside one .woov -> env.open fails closed.
+        let mut rec_b = e1.burn_record.clone().unwrap();
+        rec_b.tx_hash = encode_0x(&[0xEE; 32]);
+        rec_b.message_digest_hex = rec_b.tx_hash.clone();
+        // Must re-seal tombstone AAD for rec_b to be AEAD-valid:
+        let e1_alt = VaultEntry { burn_record: Some(rec_b.clone()), ..e1.clone() };
+        let (nonce_b, ct_b) = seal_burn_tombstone(&e1_alt, &rec_b, &src.enc_key, src.kdf_salt_b64()).unwrap();
+        let r1 = PublicBurnReceipt {
+            variant: VaultVariant::WotsC, index: e1.index, lock_args_hex: e1.lock_args_hex.clone(),
+            pk_root_hex: String::new(), pub_seed_hex: String::new(), randomizer_hex: None,
+            created_at_unix: e1.created_at_unix, tombstone_nonce_b64: nonce1, tombstone_cipher_b64: ct1,
+            burn_record: e1.burn_record.clone().unwrap(),
+        };
+        let mut r2 = r1.clone();
+        r2.tombstone_nonce_b64 = nonce_b; r2.tombstone_cipher_b64 = ct_b; r2.burn_record = rec_b;
+        let empty_base_for_receipts = KeystorePlaintext { entries_c: vec![], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None };
+        let mut env_bad = EncryptedEnvelope::seal(&empty_base_for_receipts, &src.enc_key, &src.kdf, None).unwrap();
+        env_bad.public_burn_receipts = vec![r1.clone(), r2];
+        let bad_json = serde_json::to_string(&env_bad).unwrap();
+        assert!(UnlockedKeystore::decrypt_backup_in_memory(&bad_json, pass).is_err(),
+            "two conflicting receipts in envelope must fail closed in env.open");
+        assert!(UnlockedKeystore::import_encrypted_backup_with_meta(&dir.join("never_created.enc"), &bad_json, pass).is_err());
+        assert!(!dir.join("never_created.enc").exists());
+
+        // And non-conflicting receipt with mismatched receipt.index vs entry.index gets rebound:
+        // Use a live local keystore with same lock_args as e1 but UNBURNED: clone src BEFORE burn? Construct:
+        let path_live = dir.join("live_src.enc");
+        let mut live_src = UnlockedKeystore::create_new(&path_live, pass, 1_700_000_000).unwrap();
+        live_src.create_next_vault(&path_live, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        // We cannot make identical keypair by random create; instead unburn base in plaintext test:
+        // env_idx built from e1 (index 1) with a receipt carrying index 77:
+        let mut r_diff_idx = r1.clone();
+        r_diff_idx.index = 77; // outer header index participates in AAD -> reseal AAD with index 77:
+        // Build receipt using open_burn_tombstone-compatible AAD by sealing via custom entry index:
+        let e_tomb_idx = VaultEntry { index: 77, ..e1.clone() };
+        let (n77, c77) = seal_burn_tombstone(&e_tomb_idx, &e1.burn_record.clone().unwrap(), &src.enc_key, src.kdf_salt_b64()).unwrap();
+        r_diff_idx.tombstone_nonce_b64 = n77;
+        r_diff_idx.tombstone_cipher_b64 = c77;
+        r_diff_idx.burn_record.index = 77;
+        r_diff_idx.burn_record.message_digest_hex = r_diff_idx.burn_record.tx_hash.clone();
+        // env_idx base has e1 at index 1 (burned in base) -> local burns stays entry.index=1 and rec.index rebound to 1:
+        let mut env_reb = EncryptedEnvelope::seal(&KeystorePlaintext {
+            entries_c: vec![e1.clone()], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None,
+        }, &src.enc_key, &src.kdf, None).unwrap();
+        env_reb.public_burn_receipts = vec![r_diff_idx];
+        let reb_json = serde_json::to_string(&env_reb).unwrap();
+        let (opened_reb, _) = UnlockedKeystore::decrypt_backup_in_memory(&reb_json, pass).expect("non-conflicting base+receipt opens");
+        let rebound_entry = opened_reb.plaintext.entries_c.iter().find(|e| e.lock_args_hex.eq_ignore_ascii_case(&e1.lock_args_hex)).unwrap();
+        assert_eq!(rebound_entry.burn_record.as_ref().unwrap().index, rebound_entry.index,
+            "receipt burn_record.index rebound to matched entry.index");
+        assert!(rebound_entry.index == 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_same_tx_burn_representative_policy_no_splicing() {
+        let dir = unique_merge_dir("samepol");
+        let pass = "samepol-pass-123";
+        let path = dir.join("src.enc");
+        let b = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let local = UnlockedKeystore::create_new(&dir.join("loc.enc"), pass, 1_700_000_000).unwrap();
+        let base_e = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let base_rec = BurnRecord {
+            index: base_e.index, message_digest_hex: encode_0x(&[6; 32]), tx_hash: encode_0x(&[6; 32]),
+            destination: "destA".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
+            variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: Some("0x11".into()),
+            ctr: Some(3), bump_count: 0, last_fee_shannons: Some(1000), partial_inputs: vec![],
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: Some("txA".into()), broadcast_completed: false,
+        };
+        let mut e1 = base_e.clone(); e1.wipe_secret(); e1.burn_record = Some(base_rec.clone());
+        let mut r2 = base_rec.clone();
+        r2.signed_at_unix = 20; r2.broadcast_completed = true;
+        r2.witness_lock_hex = Some("0xdead".into()); r2.last_fee_shannons = Some(9999); r2.prepared_tx_json = Some("txB".into());
+        let mut e2 = e1.clone(); e2.burn_record = Some(r2);
+        // e3: exact same canonical fields key? give same signed_at & fee & witness? To test exact tie on tuple except serialization:
+        let mut e3 = e1.clone();
+        e3.burn_record.as_mut().unwrap().witness_lock_hex = Some("0x22".into());
+        let all = [e1.clone(), e2.clone(), e3];
+        let mut perms = vec![];
+        for i in 0..3 { for j in 0..3 { for k in 0..3 { if i!=j && j!=k && i!=k { perms.push(vec![all[i].clone(), all[j].clone(), all[k].clone()]); } } } }
+        let mut baseline_burn: Option<BurnRecord> = None;
+        for entries in perms {
+            let imp = UnlockedKeystore {
+                plaintext: KeystorePlaintext { entries_c: entries, entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None },
+                enc_key: b.enc_key.clone(), kdf: b.kdf.clone(),
+                io_uncertain: false };
+            let (merged, summary) = local.merge_from_backup(&imp, true).expect("same-tx copies fold");
+            assert_eq!(summary.added_count, 1);
+            let added = merged.plaintext.entries_c.iter().find(|e| e.burn_record.is_some()).unwrap();
+            assert!(added.burn_record.as_ref().unwrap().broadcast_completed);
+            assert!(!added.burn_record.as_ref().unwrap().burn_synced_to_guard);
+            if let Some(ref first_choice) = baseline_burn { assert_eq!(Some(added.burn_record.as_ref().unwrap()), Some(first_choice)); }
+            else { baseline_burn = Some(added.burn_record.as_ref().unwrap().clone()); }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_paired_local_merge_preserves_guard_binding_and_exact_revision_meta() {
+        let dir = unique_merge_dir("gbmeta");
+        let local_pass = "gbmeta-local-pass-1";
+        let path_l = dir.join("keystore.enc");
+        let path_s = dir.join("src.enc");
+
+        let mut local = UnlockedKeystore::create_new(&path_l, local_pass, 1_700_000_000).unwrap();
+        let (dev_path, mut guard) = pair_guard_with_local(&mut local, &path_l, &dir, "gb_p");
+        let local_salt = local.kdf_salt_b64().to_string();
+        let local_dev_id = guard.device_id.clone();
+        let local_bound_id = local.bound_device_id().unwrap().to_string();
+        let active_secret_before = guard.active_pairing_secret_hex.clone();
+
+        let src = UnlockedKeystore::create_new(&path_s, "gbmeta-src-pass-99", 1_700_000_100).unwrap();
+        let mut src_env: EncryptedEnvelope = serde_json::from_str(&src.export_encrypted_backup(&path_s).unwrap()).unwrap();
+        src_env.meta = Some(EnvelopeMetadata {
+            revision: 99_999, updated_at_unix: 1, last_device_id: "foreign-device-evil".into(),
+            last_device_name: "evil".into(), vault_count: 999, guard_enabled: false,
+        });
+        let src_json = serde_json::to_string(&src_env).unwrap();
+
+        let expected_next_rev = guard.revision.max(local.guard_revision()) + 1;
+        let mut slot = Some(local);
+        import_backup_transactional(
+            &path_l, &dev_path, &mut slot, &mut guard, &src_json, "gbmeta-src-pass-99", None,
+        ).expect("paired merge succeeds");
+
+        assert!(guard.paired && !guard.needs_handover);
+        assert_eq!(guard.active_pairing_secret_hex, active_secret_before, "local pairing secret untouched");
+        assert_eq!(guard.revision, expected_next_rev, "guard revision advances exactly once from local");
+
+        let (reloaded, disk_meta) = UnlockedKeystore::unlock_with_meta(&path_l, local_pass).unwrap();
+        assert_eq!(reloaded.kdf_salt_b64(), local_salt);
+        assert_eq!(reloaded.bound_device_id(), Some(local_bound_id.as_str()));
+        assert!(reloaded.guard_enabled());
+        assert_eq!(reloaded.guard_revision(), expected_next_rev);
+        let m = disk_meta.expect("meta header present");
+        assert_eq!(m.revision, expected_next_rev);
+        assert_eq!(m.last_device_id, local_dev_id);
+        assert_eq!(m.vault_count, reloaded.total_vault_count());
+        assert!(m.guard_enabled);
+
+        guard.reconcile_with_unlocked_keystore(&dev_path, &reloaded, Some(&m), 1_700_000_999).unwrap();
+        assert!(guard.paired && !guard.needs_handover);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phone_v2_omitted_destination_and_bump_fee_base_vs_stale_receipt_open_cleanly() {
+        let dir = unique_merge_dir("phonev2real");
+        let pass = "phonev2-pass-1234";
+        let path = dir.join("base_src.enc");
+        let mut src = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        src.create_next_vault(&path, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        let live_e = src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+
+        // Case A: base has burn_record from bumped tx_hash; phone archived OLDER receipt (different tx_hash)
+        // with destination="" (phone v2 wire format omits destination). Must open cleanly and KEEP base's tx_hash.
+        let mut base_burned_pt = src.plaintext.clone();
+        let bumped_tx = encode_0x(&[0xAA; 32]);
+        let phone_old_tx = encode_0x(&[0xBB; 32]);
+        let b_rec = BurnRecord {
+            index: 0, message_digest_hex: encode_0x(&[9; 32]), tx_hash: bumped_tx.clone(),
+            destination: "ckt1_real_desktop_destination".into(), cycles: None, witness_bytes: 293,
+            signed_at_unix: 1_700_000_030, variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All,
+            witness_lock_hex: Some("0x1234".into()), ctr: Some(1), bump_count: 1, last_fee_shannons: Some(5000),
+            partial_inputs: vec![], partial_output_shannons: None, burn_synced_to_guard: true,
+            prepared_tx_json: None, broadcast_completed: true,
+        };
+        let mut burned_e = live_e.clone();
+        burned_e.wipe_secret();
+        burned_e.burn_record = Some(b_rec.clone());
+        base_burned_pt.entries_c = vec![burned_e.clone()];
+
+        // Seal phone v2 tombstone with OLD tx_hash (needs valid AAD for phone_old_tx and broadcast_completed=true):
+        let phone_rec_for_seal = BurnRecord {
+            index: 0, message_digest_hex: phone_old_tx.clone(), tx_hash: phone_old_tx.clone(),
+            destination: String::new(), cycles: None, witness_bytes: 293,
+            signed_at_unix: 1_700_000_020, variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All,
+            witness_lock_hex: None, ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
+        };
+        let dummy_entry_for_tomb = VaultEntry { burn_record: Some(phone_rec_for_seal.clone()), ..burned_e.clone() };
+        // seal_burn_tombstone requires record.broadcast_completed == true (ok):
+        let (tn, tc) = seal_burn_tombstone(&dummy_entry_for_tomb, &phone_rec_for_seal, &src.enc_key, src.kdf_salt_b64()).unwrap();
+        let receipt = PublicBurnReceipt {
+            variant: VaultVariant::WotsC, index: 0, lock_args_hex: live_e.lock_args_hex.clone(),
+            pk_root_hex: String::new(), pub_seed_hex: String::new(), randomizer_hex: None,
+            created_at_unix: live_e.created_at_unix, tombstone_nonce_b64: tn, tombstone_cipher_b64: tc,
+            burn_record: phone_rec_for_seal.clone(),
+        };
+        let mut env_a = EncryptedEnvelope::seal(&base_burned_pt, &src.enc_key, &src.kdf, None).unwrap();
+        env_a.public_burn_receipts = vec![receipt.clone()];
+        let (opened_a, _) = UnlockedKeystore::decrypt_backup_in_memory(&serde_json::to_string(&env_a).unwrap(), pass)
+            .expect("phone older receipt + desktop bumped base opens cleanly");
+        let e_a = &opened_a.plaintext.entries_c[0];
+        assert_eq!(e_a.burn_record.as_ref().unwrap().tx_hash, bumped_tx, "base authoritative tx_hash kept");
+        assert_eq!(e_a.burn_record.as_ref().unwrap().destination, "ckt1_real_desktop_destination");
+        assert!(e_a.sk_seed_hex.is_none());
+
+        // Case B: base entry UNBURNED (live secret), phone v2 receipt has destination="" -> combine fills destination
+        // from fuller non-empty side if present (none here -> ""), burns secret, no conflict error; and merge into
+        // local real unburned applies burn cleanly.
+        let mut env_b = EncryptedEnvelope::seal(&src.plaintext, &src.enc_key, &src.kdf, None).unwrap();
+        env_b.public_burn_receipts = vec![receipt.clone()];
+        let (opened_b, _) = UnlockedKeystore::decrypt_backup_in_memory(&serde_json::to_string(&env_b).unwrap(), pass)
+            .expect("phone v2 omitted-destination receipt on live base opens cleanly");
+        assert!(opened_b.plaintext.entries_c[0].sk_seed_hex.is_none());
+        assert!(opened_b.plaintext.entries_c[0].burn_record.is_some());
+
+        let mut e_dest_test1 = live_e.clone(); e_dest_test1.wipe_secret();
+        let mut r_d1 = b_rec.clone(); r_d1.tx_hash = bumped_tx.clone(); r_d1.destination = String::new();
+        e_dest_test1.burn_record = Some(r_d1);
+        let imp_dest = UnlockedKeystore { plaintext: KeystorePlaintext { entries_c: vec![e_dest_test1], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None }, enc_key: src.enc_key.clone(), kdf: src.kdf.clone(), io_uncertain: false };
+        // Local has unburned real entry at same lock_args? local here is `src` live store:
+        let local_live = UnlockedKeystore::unlock(&path, pass).unwrap();
+        let (mdest, _) = local_live.merge_from_backup(&imp_dest, true).expect("empty destination tombstone merges");
+        assert_eq!(mdest.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().tx_hash, bumped_tx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_env_receipts_both_directions_and_independent_receipt_validation() {
+        let dir = unique_merge_dir("bothdir");
+        let pass = "bothdir-pass-123";
+        let path = dir.join("src.enc");
+        let mut src = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        src.create_next_vault(&path, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        src.sign_once_and_burn(&path, burn_req(0, 30), 1_700_000_020).unwrap();
+        src.update_burn_receipt(&path, VaultVariant::WotsC, 0, BurnReceiptUpdate {
+            tx_hash: src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
+            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),
+        }).unwrap();
+        let e_burned = src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let mut base_unbcast_rec = e_burned.burn_record.clone().unwrap();
+        base_unbcast_rec.broadcast_completed = false;
+        base_unbcast_rec.burn_synced_to_guard = false;
+        let (tn, tc) = seal_burn_tombstone(&e_burned, &e_burned.burn_record.clone().unwrap(), &src.enc_key, src.kdf_salt_b64()).unwrap();
+        let r_true = PublicBurnReceipt {
+            variant: VaultVariant::WotsC, index: e_burned.index, lock_args_hex: e_burned.lock_args_hex.clone(),
+            pk_root_hex: e_burned.pk_root_hex.clone(), pub_seed_hex: e_burned.pub_seed_hex.clone(),
+            randomizer_hex: e_burned.randomizer_hex.clone(), created_at_unix: e_burned.created_at_unix,
+            tombstone_nonce_b64: tn, tombstone_cipher_b64: tc, burn_record: e_burned.burn_record.clone().unwrap(),
+        };
+
+        // Direction A: base signed unbroadcasted (same tx) + phone receipt broadcast_completed=true ->
+        // opened burn_record broadcast_completed=true and phone sync fact preserved.
+        let mut pt_a = src.plaintext.clone();
+        pt_a.entries_c = vec![VaultEntry { burn_record: Some(base_unbcast_rec), ..e_burned.clone() }];
+        let mut env_a = EncryptedEnvelope::seal(&pt_a, &src.enc_key, &src.kdf, None).unwrap();
+        env_a.public_burn_receipts = vec![r_true.clone()];
+        let (opened_a, _) = UnlockedKeystore::decrypt_backup_in_memory(&serde_json::to_string(&env_a).unwrap(), pass).unwrap();
+        let rec_a = opened_a.plaintext.entries_c[0].burn_record.as_ref().unwrap();
+        assert!(rec_a.broadcast_completed, "same-tx phone receipt advances unbroadcasted base to true");
+        assert!(rec_a.burn_synced_to_guard);
+
+        // Direction B: base already burned AND external receipts contain two CONFLICTING tx_hashes ->
+        // external receipt set still validated independently and fails closed.
+        let mut r_bad = r_true.clone();
+        r_bad.burn_record.tx_hash = encode_0x(&[0xFD; 32]);
+        let mut bad_rec_for_seal = r_bad.burn_record.clone();
+        bad_rec_for_seal.message_digest_hex = bad_rec_for_seal.tx_hash.clone();
+        let e_bad_rec = VaultEntry { burn_record: Some(bad_rec_for_seal.clone()), ..e_burned.clone() };
+        let (tn_b, tc_b) = seal_burn_tombstone(&e_bad_rec, &bad_rec_for_seal, &src.enc_key, src.kdf_salt_b64()).unwrap();
+        r_bad.tombstone_nonce_b64 = tn_b; r_bad.tombstone_cipher_b64 = tc_b; r_bad.burn_record = bad_rec_for_seal;
+        let mut env_b = EncryptedEnvelope::seal(&pt_a, &src.enc_key, &src.kdf, None).unwrap();
+        env_b.public_burn_receipts = vec![r_true, r_bad];
+        assert!(UnlockedKeystore::decrypt_backup_in_memory(&serde_json::to_string(&env_b).unwrap(), pass).is_err(),
+            "conflicting external receipts rejected even when base already has burn_record");
+        let _ = &mut src;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_receipt_missing_dest_never_masks_two_known_dests_and_burn_randomizer_checked() {
+        let dir = unique_merge_dir("destperm");
+        let pass = "destperm-pass-123";
+        let path = dir.join("src.enc");
+        let b = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let local_path = dir.join("local.enc");
+        let mut local = UnlockedKeystore::create_new(&local_path, pass, 1_700_000_000).unwrap();
+        // Put same vault lock_args into local as b's vault #0? Use b itself as local store (unburned) and import crafted entries!
+        let base_e = b.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let mk = |dest: &str| {
+            let mut e = base_e.clone();
+            e.wipe_secret();
+            e.burn_record = Some(BurnRecord {
+                index: e.index, message_digest_hex: encode_0x(&[7; 32]), tx_hash: encode_0x(&[7; 32]),
+                destination: dest.to_string(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
+                variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
+                ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
+                partial_output_shannons: None, burn_synced_to_guard: false, prepared_tx_json: None, broadcast_completed: true,
+            });
+            e
+        };
+        let arr = [mk(""), mk("destA"), mk("destB")];
+        for i in 0..3 { for j in 0..3 { for k in 0..3 {
+            if i == j || j == k || i == k { continue; }
+            let imp = UnlockedKeystore {
+                plaintext: KeystorePlaintext { entries_c: vec![arr[i].clone(), arr[j].clone(), arr[k].clone()], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None },
+                enc_key: b.enc_key.clone(), kdf: b.kdf.clone(), io_uncertain: false,
+            };
+            // Also test via full env envelope receipts to cover env.open path? merge_from_backup fold covers fold_external_burn_records:
+            assert!(b.merge_from_backup(&imp, true).is_err(), "perm [{i},{j},{k}] must reject conflicting known destinations");
+        }}}
+
+        // Non-placeholder burn apply with different randomizer_hex on local live entry -> Err and disk unchanged.
+        let mut imp_e = base_e.clone();
+        imp_e.wipe_secret();
+        imp_e.burn_record = Some(arr[1].burn_record.clone().unwrap());
+        imp_e.burn_record.as_mut().unwrap().destination = "destA".into();
+        imp_e.randomizer_hex = Some(encode_0x(&[0x44; 32])); // different from local's randomizer
+        let imp2 = UnlockedKeystore {
+            plaintext: KeystorePlaintext { entries_c: vec![imp_e], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None },
+            enc_key: b.enc_key.clone(), kdf: b.kdf.clone(), io_uncertain: false,
+        };
+        assert!(b.merge_from_backup(&imp2, true).is_err(), "different randomizer on non-placeholder burn rejected");
+        let orig_bytes = fs::read(&local_path).unwrap();
+        let b_local_path = dir.join("b_local.enc");
+        b.save_durable(&b_local_path).unwrap();
+        let orig_b_bytes = fs::read(&b_local_path).unwrap();
+        let env = EncryptedEnvelope::seal(&imp2.plaintext, &b.enc_key, &b.kdf, None).unwrap();
+        let (dev, mut g) = init_unpaired_guard(&dir, "rand_burn");
+        let mut slot = None;
+        let err_txt = import_backup_transactional(&b_local_path, &dev, &mut slot, &mut g, &serde_json::to_string(&env).unwrap(), pass, Some(pass)).unwrap_err();
+        assert!(err_txt.contains("conflicting burn public parameters"), "must fail at burn public consistency layer, got: {err_txt}");
+        assert_eq!(fs::read(&b_local_path).unwrap(), orig_b_bytes, "disk unchanged on burn randomizer mismatch");
+        let _ = &mut local;
+        let _ = orig_bytes;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compact_v2_outer_destination_and_fee_not_trusted_and_base_record_kept() {
+        let dir = unique_merge_dir("outerunauth");
+        let pass = "outerunauth-pass-1";
+        let path = dir.join("src.enc");
+        let mut src = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        src.create_next_vault(&path, VaultVariant::WotsC, 1_700_000_005).unwrap();
+        src.sign_once_and_burn(&path, burn_req(0, 41), 1_700_000_020).unwrap();
+        src.update_burn_receipt(&path, VaultVariant::WotsC, 0, BurnReceiptUpdate {
+            tx_hash: src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
+            cycles: Some(12345), fee_shannons: Some(777), increment_bump: false, mark_broadcast_completed: Some(true),
+        }).unwrap();
+        // Craft base burn record with later signed_at (50) and fuller desktop fields, unbroadcasted:
+        {
+            let r = src.plaintext.entries_c[0].burn_record.as_mut().unwrap();
+            r.prepared_tx_json = Some("{\"frozen\":\"desktop-tx\"}".to_string());
+            r.destination = "ckt1_authoritative_base_dest".to_string();
+            r.signed_at_unix = 1_700_000_050;
+            r.broadcast_completed = false;
+        }
+        src.save_durable(&path).unwrap();
+        let base_e = src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let base_rec = base_e.burn_record.clone().unwrap();
+
+        // Compact v2 receipt with EARLIER signed_at (10) and broadcast_completed=true:
+        let mut earlier_rec = base_rec.clone();
+        earlier_rec.signed_at_unix = 1_700_000_010;
+        earlier_rec.broadcast_completed = true;
+        let earlier_e = VaultEntry {
+            burn_record: Some(earlier_rec.clone()),
+            created_at_unix: 1_700_000_010,
+            ..base_e.clone()
+        };
+        let (tn, tc) = seal_burn_tombstone(&earlier_e, earlier_e.burn_record.as_ref().unwrap(), &src.enc_key, src.kdf_salt_b64()).unwrap();
+        // NOTE: receipt.created_at_unix must equal entry.created_at_unix used in seal AAD (1_700_000_010):
+        let receipt = PublicBurnReceipt {
+            variant: VaultVariant::WotsC, index: 0, lock_args_hex: base_e.lock_args_hex.clone(),
+            pk_root_hex: String::new(), pub_seed_hex: String::new(), randomizer_hex: None,
+            created_at_unix: 1_700_000_010, tombstone_nonce_b64: tn, tombstone_cipher_b64: tc,
+            burn_record: BurnRecord {
+                destination: "ckt1_tampered_outer_destination".to_string(),
+                last_fee_shannons: Some(999_999_999),
+                ..earlier_rec
+            },
+        };
+        let mut env = EncryptedEnvelope::seal(&src.plaintext, &src.enc_key, &src.kdf, None).unwrap();
+        env.public_burn_receipts = vec![receipt];
+        let (opened, _) = UnlockedKeystore::decrypt_backup_in_memory(&serde_json::to_string(&env).unwrap(), pass)
+            .expect("unauthenticated outer destination/fee cannot block or pollute base burn");
+        let out = opened.plaintext.entries_c[0].burn_record.as_ref().unwrap();
+        assert_eq!(out.destination, base_rec.destination, "tampered outer destination ignored; base kept");
+        assert_eq!(out.prepared_tx_json, base_rec.prepared_tx_json, "base prepared_tx_json never replaced by earlier compact");
+        assert_eq!(out.witness_lock_hex, base_rec.witness_lock_hex, "base witness_lock kept");
+        assert_eq!(out.last_fee_shannons, base_rec.last_fee_shannons, "base fee kept, not outer unauthenticated fee");
+        assert!(out.broadcast_completed, "same-tx authenticated phone broadcast advances base false -> true");
+        assert!(out.broadcast_completed && opened.plaintext.entries_c[0].sk_seed_hex.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_v1_tombstone_inner_burn_variant_mismatch_rejected() {
+        let pass = "legacy-variant-pass-1";
+        let kdf = KdfParams::new_random();
+        let key = kdf.derive_key(pass).unwrap();
+        let la = encode_0x(&[9u8; 32]);
+        let mut rec = BurnRecord {
+            index: 0, message_digest_hex: encode_0x(&[3; 32]), tx_hash: encode_0x(&[3; 32]),
+            destination: "d".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
+            variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
+            ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
+        };
+        // Valid legacy baseline:
+        let valid_payload = BurnTombstonePayload {
+            variant: VaultVariant::WotsC, index: 0, lock_args_hex: la.clone(),
+            pk_root_hex: encode_0x(&[1; 16]), pub_seed_hex: encode_0x(&[2; 16]),
+            randomizer_hex: Some(encode_0x(&[3; 32])), created_at_unix: 1, burn_record: rec.clone(),
+        };
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let aad = burn_tombstone_aad_bytes(&kdf.salt_b64, VaultVariant::WotsC, 0, &la);
+        let cipher = Aes256Gcm::new_from_slice(&*key).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: &serde_json::to_vec(&valid_payload).unwrap(), aad: &aad }).unwrap();
+        let base_receipt = PublicBurnReceipt {
+            variant: VaultVariant::WotsC, index: 0, lock_args_hex: la.clone(),
+            pk_root_hex: encode_0x(&[1; 16]), pub_seed_hex: encode_0x(&[2; 16]), randomizer_hex: None,
+            created_at_unix: 1, tombstone_nonce_b64: B64.encode(nonce), tombstone_cipher_b64: B64.encode(ct),
+            burn_record: rec.clone(),
+        };
+        assert!(open_burn_tombstone(&base_receipt, &key, &kdf.salt_b64).is_ok());
+
+        // Mismatched inner burn_record.variant inside AEAD-encrypted legacy payload:
+        rec.variant = VaultVariant::WotsPlus;
+        let bad_payload = BurnTombstonePayload { burn_record: rec, ..valid_payload };
+        let mut nonce2 = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce2);
+        let ct2 = cipher.encrypt(Nonce::from_slice(&nonce2), Payload { msg: &serde_json::to_vec(&bad_payload).unwrap(), aad: &aad }).unwrap();
+        let mut bad_receipt = base_receipt;
+        bad_receipt.tombstone_nonce_b64 = B64.encode(nonce2);
+        bad_receipt.tombstone_cipher_b64 = B64.encode(ct2);
+        let err = open_burn_tombstone(&bad_receipt, &key, &kdf.salt_b64).expect_err("inner variant mismatch must fail");
+        assert!(err.contains("inner burn variant mismatch"), "{err}");
     }
 }

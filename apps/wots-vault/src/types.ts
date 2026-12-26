@@ -36,6 +36,19 @@ export interface KeystoreStatus {
   keystorePath: string;
 }
 
+export interface ImportBackupResult {
+  initialized: boolean;
+  unlocked: boolean;
+  keystorePath: string;
+  mode: "restored" | "merged";
+  addedCount: number;
+  alreadyPresentCount: number;
+  localOnlyUnburnedPreserved: number;
+  burnAppliedCount: number;
+  quarantinedCount: number;
+  preImportBackupPath: string | null;
+}
+
 export interface VaultInfo {
   index: number;
   variant: VaultVariant;

@@ -21,6 +21,38 @@ struct AppState {
     guard: Mutex<DeviceGuardState>,
     keystore_path: PathBuf,
     device_state_path: PathBuf,
+    /// Held for the lifetime of the process to prevent a second app process from concurrently
+    /// mutating the same keystore directory from stale RAM (kernel releases flock on exit/crash).
+    _instance_lock: std::fs::File,
+}
+
+fn acquire_instance_lock(keystore_path: &std::path::Path) -> Result<std::fs::File, String> {
+    let dir = keystore_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed creating keystore dir for instance lock: {e}"))?;
+    // Fixed directory-level lock file: device.json lives per directory, so two keystore
+    // filenames in the same directory must also share one single-instance lock.
+    let lock_path = keystore_path.with_file_name(".woov-instance.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).map_err(|e| format!("failed opening instance lock: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` owns a valid open fd; non-blocking exclusive flock for process lifetime.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(format!(
+                "another WOOV instance is already using this keystore directory ({}); refusing concurrent access",
+                dir.display()
+            ));
+        }
+    }
+    Ok(file)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,43 +341,35 @@ fn change_passphrase(
 fn export_encrypted_backup(state: State<'_, AppState>) -> Result<String, String> {
     let guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let ks = guard.as_ref().ok_or("keystore is locked")?;
+    ks.ensure_io_durable()?;
     ks.export_encrypted_backup(&state.keystore_path)
 }
 
 #[tauri::command]
 fn import_encrypted_backup(
     state: State<'_, AppState>,
+    lan: State<'_, lan_server::LanGuardServer>,
     backup_json: String,
     passphrase: String,
-) -> Result<KeystoreStatus, String> {
+    local_passphrase: Option<String>,
+) -> Result<keystore::ImportBackupResult, String> {
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
-    let now = now_unix();
-    let (mut store, imported_meta) = UnlockedKeystore::import_encrypted_backup_with_meta(
+    let res = keystore::import_backup_transactional(
         &state.keystore_path,
+        &state.device_state_path,
+        &mut ks_guard,
+        &mut guard_st,
         &backup_json,
         &passphrase,
-    )?;
-    guard_st.apply_imported_backup_state(&store, imported_meta.as_ref(), now);
-    guard_st.save(&state.device_state_path)?;
-    let meta = guard_st.build_envelope_meta(store.total_vault_count(), now);
-    if meta.guard_enabled {
-        store.set_guard_binding(
-            true,
-            guard_st.revision,
-            store.bound_device_id().map(ToString::to_string),
-        );
+        local_passphrase.as_deref(),
+    );
+    // Only clear the LAN-served PAIR base after a committed/successful import; on failed imports
+    // local keystore was untouched so an in-progress PAIR base remains valid.
+    if res.is_ok() {
+        lan.clear_pair_base();
     }
-    // Fail-closed anti-resurrection quarantine: any secret key restored from a backup must pass
-    // an online on-chain spend check (apply_chain_safety_observations) before it can sign.
-    store.quarantine_restored_secrets_for_chain_check();
-    store.save_durable_with_meta(&state.keystore_path, Some(meta))?;
-    *ks_guard = Some(store);
-    Ok(KeystoreStatus {
-        initialized: true,
-        unlocked: true,
-        keystore_path: state.keystore_path.display().to_string(),
-    })
+    res
 }
 
 #[tauri::command]
@@ -356,6 +380,7 @@ fn load_wallet(
     let v = parse_variant_opt(variant)?;
     let guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let ks = guard.as_ref().ok_or("keystore is locked")?;
+    ks.ensure_io_durable()?;
     Ok(ks.snapshot(v))
 }
 
@@ -466,7 +491,7 @@ fn sign_vault_tx(
         ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
     }
 
-    let res = ks.sign_once_and_burn_with_meta(
+    let sign_res = ks.sign_once_and_burn_with_meta(
         &state.keystore_path,
         SignRequest {
             variant: parsed_variant,
@@ -482,7 +507,18 @@ fn sign_vault_tx(
         },
         now,
         Some(meta),
-    )?;
+    );
+    let res = match sign_res {
+        Ok(r) => r,
+        Err(e) => {
+            if ks.ensure_io_durable().is_err() {
+                // Post-rename durability uncertain: lock Rust session immediately so no IPC can
+                // read wallet/witness from the uncertain session.
+                *ks_guard = None;
+            }
+            return Err(e);
+        }
+    };
     guard_st.revision = next_rev;
     guard_st.updated_at_unix = now;
     guard_st.save(&state.device_state_path)?;
@@ -918,6 +954,8 @@ pub fn run() {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".woov"));
+    let instance_lock = acquire_instance_lock(&keystore_path)
+        .expect("failed acquiring WOOV single-instance keystore lock");
     let lan_server = lan_server::LanGuardServer::start(&woov_dir);
     let guard_state = DeviceGuardState::load_or_init(&device_state_path, now_unix())
         .expect("failed initializing WOOV device guard state");
@@ -928,6 +966,7 @@ pub fn run() {
             guard: Mutex::new(guard_state),
             keystore_path,
             device_state_path,
+            _instance_lock: instance_lock,
         })
         .manage(lan_server)
         .invoke_handler(tauri::generate_handler![
@@ -1041,5 +1080,23 @@ mod tests {
         // Even if both verified+confirmed flags set on A, a lingering chain_unverified blocks:
         let still_quarantined = keystore::VaultEntry { chain_unverified: true, ..restored };
         assert!(ensure_entry_chain_cleared(&still_quarantined, Some("testnet|0xabc|type")).is_err());
+    }
+
+    #[test]
+    fn test_data_dir_instance_lock_excludes_second_holder_until_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_instance_lock_test_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks_path = dir.join("keystore.enc");
+        let first = acquire_instance_lock(&ks_path).expect("first instance lock acquired");
+        assert!(acquire_instance_lock(&ks_path).is_err(), "second holder must be rejected");
+        assert!(acquire_instance_lock(&dir.join("second-keystore.enc")).is_err(),
+            "different keystore filename in same directory also shares instance lock (device.json is shared)");
+        drop(first);
+        let second = acquire_instance_lock(&ks_path).expect("lock released after first dropped");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

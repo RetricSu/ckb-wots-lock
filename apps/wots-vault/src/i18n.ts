@@ -51,6 +51,10 @@ export interface Translations {
     unlockSub: string;
     importTitle: string;
     importSub: string;
+    backupPassphraseLabel: string;
+    localPassphraseLabel: string;
+    missingLocalPassErr: string;
+    importLocalMergeHint: string;
     passphraseLabel: string;
     passphrasePlaceholder: string;
     confirmLabel: string;
@@ -69,7 +73,16 @@ export interface Translations {
     importingBusy: string;
     createdOk: string;
     unlockedOk: string;
-    importedOk: string;
+    importRestoredOk: (count: number, quarantined: number) => string;
+    importMergedOk: (
+      added: number,
+      alreadyPresent: number,
+      preservedLocalOnly: number,
+      burnApplied: number,
+      quarantined: number,
+      snapshotSaved: boolean,
+    ) => string;
+    importMergedPairHint: string;
     lockedOk: string;
   };
   badge: {
@@ -565,8 +578,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       unlockTitle: "Unlock WOOV Keystore",
       unlockSub:
         "Enter your passphrase to decrypt active WOTS signing keys into Rust memory (`RLIMIT_CORE=0`, `zeroize`).",
-      importTitle: "Restore Encrypted .woov Backup",
-      importSub: "Select or paste an encrypted `.woov` backup file and enter its passphrase.",
+      importTitle: "Import / Restore .woov Backup",
+      importSub:
+        "Select an encrypted `.woov` file and enter its backup passphrase. If no local keystore exists, it is restored directly; if one exists, entries are safely merged by lock_args instead of overwriting it.",
+      backupPassphraseLabel: "Backup Passphrase (.woov file)",
+      localPassphraseLabel: "Current Local Keystore Passphrase (required for merge)",
+      missingLocalPassErr: "Enter your current local keystore passphrase to safely merge with this device's existing vaults.",
+      importLocalMergeHint:
+        "A local keystore already exists on this device. Merge preserves local-only unburned keys and existing burn records. Enter your current local passphrase to unlock it for merging; the merged keystore keeps this local passphrase.",
       passphraseLabel: "Keystore Passphrase (min 8 chars)",
       passphrasePlaceholder: "Enter strong passphrase...",
       confirmLabel: "Confirm Passphrase",
@@ -576,16 +595,21 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       backupFileLabel: "Encrypted .woov Backup",
       chooseFileBtn: "Choose .woov File",
       backupPastePlaceholder: 'Paste encrypted `.woov` JSON backup (`"format": "woov-keystore"`)...',
-      importBtn: "Decrypt & Restore Backup",
+      importBtn: "Verify & Import Backup",
       passphraseTooShort: "Passphrase must be at least 8 characters",
       passphraseMismatch: "Passphrases do not match",
       missingBackupErr: "Select or paste an encrypted .woov backup first",
       creatingBusy: "Deriving Argon2id key & creating encrypted keystore...",
       unlockingBusy: "Deriving Argon2id key & decrypting keystore...",
-      importingBusy: "Verifying & restoring encrypted .woov backup...",
+      importingBusy: "Verifying backup & importing safely...",
       createdOk: "Created encrypted WOOV keystore",
       unlockedOk: "WOOV keystore unlocked",
-      importedOk: "Restored encrypted .woov backup",
+      importRestoredOk: (count, quarantined) =>
+        `Restored ${count} vault(s) from encrypted backup into a new local keystore (local passphrase = backup passphrase). ${quarantined} restored key(s) are quarantined until online chain verification. Restoration does not mean they are backed up to Mobile Guard.`,
+      importMergedOk: (added, alreadyPresent, preservedLocalOnly, burnApplied, quarantined, snapshotSaved) =>
+        `Merged backup by lock_args: added ${added} new vault(s), ${alreadyPresent} already-present vault(s) kept unchanged, applied ${burnApplied} backup burn record(s) to local unburned keys (${quarantined} key(s) currently quarantined pending chain check), preserved ${preservedLocalOnly} local-only unburned vault(s). Local passphrase unchanged; merging is not a Mobile Guard backup.${snapshotSaved ? " Pre-merge encrypted snapshot saved in backups/ next to keystore.enc." : " No keystore rewrite — existing keystore file left untouched."}`,
+      importMergedPairHint:
+        "Newly merged vaults are NOT backed up to your phone yet. To archive them verifiably to your paired phone, complete Handover first if required, then use Settings -> Re-Pair Phone (PAIR QR archives the full updated keystore) — single-vault BACKUP QR may conflict with older phone patches.",
       lockedOk: "WOOV keystore locked & memory zeroized",
     },
     badge: {
@@ -676,7 +700,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       changePassBtn: "Update Passphrase",
       importModalTitle: "Import Encrypted .woov Backup",
       importModalSub:
-        "Replaces the local keystore after verifying decryption with the backup's passphrase.",
+        "Safe merge by lock_args (never overwrites local vaults): local-only unburned keys are kept, local burn records are never resurrected, and a verified pre-merge encrypted snapshot is saved before writing. Newly imported keys are quarantined for chain verification and are not backed up to Mobile Guard by this action. Local passphrase unchanged.",
     },
     receive: {
       dialogAria: "Receive Address",
@@ -1153,8 +1177,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       unlockTitle: "解锁 WOOV 加密密钥库",
       unlockSub:
         "输入密码，仅在 Rust 后端内存中解密可用签名密钥（已禁用 core dump，签完即 zeroize 清零）。",
-      importTitle: "恢复加密 .woov 密钥库备份",
-      importSub: "选择或粘贴加密的 `.woov` 备份文件，并输入对应的解密密码。",
+      importTitle: "导入 / 恢复 .woov 备份",
+      importSub:
+        "选择加密的 `.woov` 备份文件并输入其备份密码。若本机尚无密钥库则直接恢复；若已有本地密钥库则按 lock_args 安全合并，绝不静默覆盖。",
+      backupPassphraseLabel: "备份文件密码（.woov 密码）",
+      localPassphraseLabel: "当前本地密钥库密码（合并必需）",
+      missingLocalPassErr: "请输入当前本地密钥库密码，以便在合并时保护本机已有金库与私钥。",
+      importLocalMergeHint:
+        "本机已存在本地密钥库。合并会保留本地独有的未烧毁私钥与已有烧毁记录。请输入当前本地密码以解锁本地库进行合并；合并后仍使用当前本地密码。",
       passphraseLabel: "金库密码（至少 8 位）",
       passphrasePlaceholder: "请输入高强度密码...",
       confirmLabel: "确认密码",
@@ -1164,16 +1194,21 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       backupFileLabel: "加密 .woov 备份",
       chooseFileBtn: "选择 .woov 文件",
       backupPastePlaceholder: '粘贴加密 `.woov` JSON 备份（`"format": "woov-keystore"`）...',
-      importBtn: "验证解密并恢复",
+      importBtn: "验证并导入备份",
       passphraseTooShort: "密码长度至少需要 8 位字符",
       passphraseMismatch: "两次输入的密码不一致",
       missingBackupErr: "请先选择或粘贴加密的 .woov 备份内容",
       creatingBusy: "正在派生 Argon2id 密钥并创建加密库...",
       unlockingBusy: "正在校验密码并解密密钥库...",
-      importingBusy: "正在验证并恢复加密 .woov 备份...",
+      importingBusy: "正在验证备份并安全导入...",
       createdOk: "已创建加密 WOOV 密钥库",
       unlockedOk: "WOOV 密钥库已解锁",
-      importedOk: "已解密并恢复 .woov 备份",
+      importRestoredOk: (count, quarantined) =>
+        `已将 ${count} 个金库从加密备份恢复为新的本地密钥库（本地密码即备份密码）。其中 ${quarantined} 个恢复的私钥已进入链上核对隔离，在线核对与确认前不可签名；恢复不等于已备份到 Mobile Guard。`,
+      importMergedOk: (added, alreadyPresent, preservedLocalOnly, burnApplied, quarantined, snapshotSaved) =>
+        `已按 lock_args 安全合并：新增 ${added} 个金库，${alreadyPresent} 个本地已有金库保持不动，按备份烧毁记录擦除本地私钥 ${burnApplied} 个，保留 ${preservedLocalOnly} 个本地独有未烧毁金库（当前共 ${quarantined} 个密钥处于链上核对隔离中）。本地密码不变；合并导入不等于已备份到 Mobile Guard。${snapshotSaved ? "写盘前的加密快照已保存在 keystore.enc 同级的 backups/ 目录。" : "未改写密钥库文件，本地原库字节不变。"}`,
+      importMergedPairHint:
+        "新合入的金库尚未备份到你的手机。如需可验证地归档到当前配对手机，请先完成 Handover（若处于待交接状态），然后在设置中使用“重新配对手机”（PAIR QR 会附带包含新金库的完整更新密钥库）——单金库增量 BACKUP 码可能与手机旧增量补丁槽位冲突。",
       lockedOk: "WOOV 已锁定，内存密钥已 zeroize 清零",
     },
     badge: {
@@ -1262,7 +1297,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       confirmPassPlaceholder: "确认新密码",
       changePassBtn: "更新密码",
       importModalTitle: "导入加密 .woov 备份",
-      importModalSub: "将先使用备份密码验证解密完整性，通过后原子覆盖本地密钥库。",
+      importModalSub:
+        "按 lock_args 安全合并（绝不覆盖本地金库）：本地独有的未烧毁私钥一律保留，本地烧毁记录绝不复活；写盘前会生成并校验合并前加密快照。新导入的私钥需进入链上核对隔离，且本次合并不代表已备份到 Mobile Guard。本地密钥库密码不变。",
     },
     receive: {
       dialogAria: "收款地址",
