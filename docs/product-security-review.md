@@ -292,6 +292,13 @@
 - Given 本地库含有备份文件中没有的未烧毁金库 #10，When 用户执行常规导入备份，Then 导入完成后 `load_wallet` 仍能找到金库 #10 且 `has_secret_key == true`（或完全替换流程已在写盘前生成经校验的本地 `.bak` 文件并展示给用户）。
 - Given 导入备份与本地库存在同一 `lock_args` 但本地已 `burn_record`，When 合并导入，Then 该金库私钥绝不因导入而复活。
 
+**修复状态（P0-4 已落地默认合并）**
+
+- `import_encrypted_backup` 常规导入已移除“完全替换/覆盖”路径：仅当磁盘上不存在本地 `keystore.enc` 且进程内无已解锁会话时执行全新灾难恢复；一旦本地已有密钥库，一律执行按 `lock_args` 的并集合并（`import_backup_transactional`）。锁定时导入需额外提供当前本地密码以解密本地库，且与正常 `unlock_keystore` 一样先执行 `reconcile_with_unlocked_keystore`（device.json 丢失/绑定不符时 fail-closed 进入 `needs_handover`）。合并继承本地 `kdf`/`enc_key`/本地密码与 Guard 绑定，不因旧备份 KDF salt 触发误 handover。
+- 冲突规则：本地 `burn_record` 或无密钥条目绝不从备份恢复私钥、不被修改也不因导入侧元数据差异报错；本地未烧毁私钥优先；若导入侧有经认证的 `burn_record`，按 `lock_args`+`variant` 身份对本地对应未烧毁条目执行擦除（保留本地真实公参与 `randomizer`，不覆盖为墓碑占位公参；保留 `broadcast_completed` 原值、`burn_synced_to_guard` 重置为本机未同步），因此手机 v2 占位公参墓碑经桌面落盘/重开/导出后可与含真实公参的库双向合并。未烧毁活钥之间若 `variant`/`pk_root`/`pub_seed`/`randomizer`/`sk_seed` 不一致则 fail-closed 报错且不写盘。导入侧同一 `lock_args` 多条目做确定性折叠（不同 `sk_seed` 或不同 burn `tx_hash` 直接拒绝；同 `tx_hash` 才按全序键选代表并合并 broadcast/synced/缺失 destination 字段；信封内外部回执集合独立 fail-closed 校验，同 tx 与 base 合并进度，不同 tx_hash 时优先已广播记录（同已广播则 base 优先）），本地库全局唯一 `lock_args` 与分 `variant` 唯一 `index` 不满足时拒绝合并。新合入 `lock_args` 按各 `variant` `max(index)+1` 重新分配 `index`（同步修正 `burn_record.index`），丢弃跨密钥库 `pending_backup_patch`，强制 `restored_from_backup = true`、`chain_unverified = true` 并清空验证/确认列表；`backup_confirmed` 在本地存在任何 Guard 绑定/handover/resync/recovery 状态时为 `false`（只有纯未绑定未配对本地才沿用未配对策略），绝不继承来源值。配对/Guard 绑定本地的新合入私钥可通过设置里的“重新配对手机 / Re-Pair Phone”走已验证的完整 base 信封归档（附带全量更新密钥库并核验 digest/6 位码后确认备份），避开旧增量补丁槽位冲突。重复导入幂等，不改写密钥库也不重置已完成的链上确认。
+- 写盘与崩溃安全：应用启动持有数据目录排他单实例文件锁（`flock`），阻止两个进程并发操作同一密钥库；所有原子写经 `<file>.lock` 跨进程写锁串行化并传播文件 fsync 与目录 fsync 错误（不为“回读相同”伪造持久化成功）。有变更合并严格按：① 写并校验精确原盘字节预导入快照（含父目录 fsync）→ ② 先持久化清除 pending PAIR/handover 会话后的 `device.json`（旧 PAIR 码绝不跨重启/崩溃确认合并后新条目）→ ③ 带期望磁盘字节比对的 CAS 原子替换 `keystore.enc`。若发生 rename 后目录 fsync 失败（已替换但持久化未确认），合并报错并锁定当前内存会话（密钥清零），解锁与导入发布新会话前均强制做父目录 fsync（失败则不解锁/不发布），通过后才能以本地密码加载实际磁盘状态。另对共享签名写盘路径补齐失败收敛：`sign_once_and_burn` 在落盘失败（无论 rename 前后）均返回 Err 不返回 witness，rename 前失败回滚内存明文，rename 后目录同步未确认则置冻结并立即锁定会话、擦除全部 RAM 私钥（重解锁强制父目录 fsync 后才读盘），杜绝 `load_wallet` 暴露未提交 burn 记录。UI 只在导入事务成功后展示合并结果（含新增数、保留本地独有未烧毁数、执行烧毁数与快照提示），后续 RPC 刷新失败不会把已提交导入误报为失败，且文案明确合并导入不等于已备份到 Mobile Guard。
+- **剩余工作（如未来重新引入“完全替换”灾难恢复）**：当前未提供非空本地库的一键完全替换入口；若未来需要，必须另设独立灾难恢复入口，在写盘前强制生成并校验预导入快照、向用户明确列出将被替换掉的本地独有未烧毁金库数量与地址前缀，并要求当前本地密码 + 手动输入确认短语。跨平台注意：进程级单实例锁与目录 fsync 在 Unix（`#[cfg(unix)]`）上强制生效；非 Unix 平台沿用原有写入路径，需另行验证目录句柄持久化语义。
+
 ---
 
 ## 3. P1 问题详述

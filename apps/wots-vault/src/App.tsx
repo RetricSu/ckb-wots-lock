@@ -88,6 +88,7 @@ import type {
   BurnRecord,
   DeploymentConfig,
   DualChainInspection,
+  ImportBackupResult,
   KeystoreStatus,
   SighashMode,
   SignVaultResult,
@@ -174,6 +175,7 @@ export function App() {
   const [newPassInput, setNewPassInput] = useState<string>("");
   const [confirmNewPassInput, setConfirmNewPassInput] = useState<string>("");
   const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
+  const [importLocalPass, setImportLocalPass] = useState<string>("");
   const [importBackupJson, setImportBackupJson] = useState<string>("");
   const [importBackupPass, setImportBackupPass] = useState<string>("");
 
@@ -1712,7 +1714,16 @@ export function App() {
         }
       }
     } catch (err) {
-      const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
+      const freshStatus = await invoke<KeystoreStatus>("get_keystore_status").catch(() => null);
+      if (freshStatus) {
+        setKeystoreStatus(freshStatus);
+        if (!freshStatus.unlocked) {
+          setWallet(null);
+          setVaultViews([]);
+          setPrepared(null);
+        }
+      }
+      const freshWallet = freshStatus && !freshStatus.unlocked ? null : await invoke<WalletSnapshot>("load_wallet", {
         variant: selectedVariant,
       }).catch(() => null);
       if (freshWallet && activeDeployment && client) {
@@ -1942,32 +1953,77 @@ export function App() {
       return;
     }
     if (previewMode) return;
+    const localPass = fromModal ? null : (importLocalPass || null);
+    if (!fromModal && keystoreStatus?.initialized && !localPass) {
+      setNotice({ kind: "err", text: t.auth.missingLocalPassErr });
+      return;
+    }
     try {
       setBusyAction(t.auth.importingBusy);
-      const st = await invoke<KeystoreStatus>("import_encrypted_backup", {
+      const res = await invoke<ImportBackupResult>("import_encrypted_backup", {
         backupJson: rawJson,
         passphrase: pass,
+        localPassphrase: localPass,
       });
-      setKeystoreStatus(st);
+      setKeystoreStatus({
+        initialized: res.initialized,
+        unlocked: res.unlocked,
+        keystorePath: res.keystorePath,
+      });
       setAuthBackupJson("");
       setAuthPassphrase("");
       setImportBackupJson("");
       setImportBackupPass("");
+      setImportLocalPass("");
       setAuthTab("main");
       if (fromModal) {
         setImportModalOpen(false);
-        if (activeDeployment && client) {
+        // Post-commit UI/chain refresh must never overwrite a committed import with an error toast.
+        try {
           const snap = await invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant });
           setWallet(snap);
-          setSelectedIndex(0);
-          await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+          if (!snap.vaults.some((v) => v.index === selectedIndex)) {
+            setSelectedIndex(snap.vaults[0]?.index ?? 0);
+          }
+          if (activeDeployment && client) {
+            await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+          }
+        } catch {
+          // Import is already committed in Rust; chain view refreshes on next reload.
         }
       }
       await refreshGuardStatus();
+      const freshGs = await invoke<GuardStatus>("get_guard_status").catch(() => null);
       void runChainSafetyRef.current();
-      setNotice({ kind: "ok", text: t.auth.importedOk });
+      const text =
+        res.mode === "restored"
+          ? t.auth.importRestoredOk(res.addedCount, res.quarantinedCount)
+          : t.auth.importMergedOk(
+              res.addedCount,
+              res.alreadyPresentCount,
+              res.localOnlyUnburnedPreserved,
+              res.burnAppliedCount,
+              res.quarantinedCount,
+              res.preImportBackupPath != null,
+            );
+      const pairHint =
+        res.mode === "merged" && res.addedCount > 0 && (((freshGs ?? guardStatus)?.paired) || (freshGs ?? guardStatus)?.needsHandover)
+          ? ` ${t.auth.importMergedPairHint}`
+          : "";
+      setNotice({ kind: "ok", text: `${text}${pairHint}` });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
+      // Import may have failed after a post-rename fsync uncertainty and locked the Rust session;
+      // sync real backend lock state so UI never shows an unlocked view for a locked session.
+      const st = await invoke<KeystoreStatus>("get_keystore_status").catch(() => null);
+      if (st) {
+        setKeystoreStatus(st);
+        if (!st.unlocked) {
+          setWallet(null);
+          setVaultViews([]);
+          setPrepared(null);
+        }
+      }
     } finally {
       setBusyAction(null);
     }
@@ -2275,9 +2331,28 @@ export function App() {
                       onChange={(e) => setAuthBackupJson(e.target.value)}
                     />
                   </div>
+                  {initialized && (
+                    <div className="woov-auth-sub" style={{ fontSize: 12 }}>
+                      {t.auth.importLocalMergeHint}
+                    </div>
+                  )}
+                  {initialized && (
+                    <div className="ok-field">
+                      <div className="ok-label-row">
+                        <span>{t.auth.localPassphraseLabel}</span>
+                      </div>
+                      <input
+                        className="ok-input"
+                        type="password"
+                        placeholder={t.auth.localPassphraseLabel}
+                        value={importLocalPass}
+                        onChange={(e) => setImportLocalPass(e.target.value)}
+                      />
+                    </div>
+                  )}
                   <div className="ok-field">
                     <div className="ok-label-row">
-                      <span>{t.auth.passphraseLabel}</span>
+                      <span>{t.auth.backupPassphraseLabel}</span>
                     </div>
                     <input
                       className="ok-input"
@@ -2290,7 +2365,7 @@ export function App() {
                   <button
                     type="submit"
                     className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                    disabled={!!busyAction || !authBackupJson.trim() || !authPassphrase}
+                    disabled={!!busyAction || !authBackupJson.trim() || !authPassphrase || (initialized && !importLocalPass)}
                   >
                     {t.auth.importBtn}
                   </button>
@@ -4325,7 +4400,7 @@ export function App() {
 
             <div className="ok-field">
               <div className="ok-label-row">
-                <span>{t.auth.passphraseLabel}</span>
+                <span>{t.auth.backupPassphraseLabel}</span>
               </div>
               <input
                 className="ok-input"
