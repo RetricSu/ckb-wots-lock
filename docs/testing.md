@@ -113,6 +113,11 @@
 
 ---
 
+### 4.3 Partial 动态手续费与 Sponsor 冲突选币验收（P1-3）
+
+- 确定性单测/失败用例（离线 mock，不触链）：`cd apps/wots-vault && pnpm verify:partial`（覆盖 v1 默认费率达标、30 输入 v2、多小 UTXO 合并、txA 未确认找零按 origin status 与冲突族双重排除、手动目标费不被 dust 找零静默抬高、签名前报价变化中止、分页去重与 RBF/预检拒绝）。
+- 本地真 Devnet 预检（可选 opt-in，节点需 `min_rbf_rate > min_fee_rate`，如 offckb 默认 1,500/1,000）：先 `make build` 并编译 `wots_cli`，再运行 `CKB_RPC_URL=http://127.0.0.1:8114 pnpm e2e:partial`。实测在 `ckb 0.208.0` 隔离 devnet 全通过：v1 Partial 2,750 B→2,750 sh 上链确认；30 输入 v2 Partial 2,374 B→2,374 sh 上链确认；多张小额 Sponsor cell 合并上链确认；txA pending 时免重签 RBF 替换 txB 上链确认且不含 txA 未确认找零；篡改 `Output[0]` 被 VM 以错误码 13 拒绝。
+
 ## 4. Layer 4 — Pudge Testnet 实弹回归与钱包端验收
 
 ### 4.1 Pudge Testnet 真实链上验证（M6，已完成）

@@ -343,6 +343,12 @@
 
 ### P1-3：Partial 提费/代付的选币与默认手续费细节缺陷
 
+> **修复状态（本分支）**：已修复并补充确定性单测与本地真 devnet（`ckb 0.208.0`，`min_fee_rate=1,000`、`min_rbf_rate=1,500`）预检。
+> - 初始手续费改为按实际序列化字节数（Molecule `toBytes().length + 4`）× 用户费率计算，默认/最低 1,000 sh/KB 且不低于节点 `min_fee_rate`；确认页与 i18n 同时展示费率与绝对手续费。
+> - Sponsor 选币只走无缓存 RPC（`findCellsPagedNoCache` + `getTransactionNoCache` + `getCellLiveNoCache`），排除 `pending/proposed` 未确认来源、`unknown/rejected` 状态、冲突族交易输出与已在内存池被花费的 cell；发送走 `sendTransactionNoCache` 不再把未确认找零写入 CCC 缓存。
+> - 单张 UTXO 不足时自动合并多张安全 Sponsor cell 并按需输出 ≥61 CKB 找零；加费只改 Sponsor 输入与 `Output[1..]` 找零，`Output[0]` 与 WOTS 冻结 witness 由不变量断言保护，真节点篡改 `Output[0]` 测试按预期被 VM 以错误码 13 拒绝。
+> - RBF 提费显式读取节点 `tx_pool_info`：仅当 `min_rbf_rate > min_fee_rate` 且上一笔仍为 `pending/proposed` 时本地校验 `fee ≥ txA 费用 + min_rbf_rate×size` 下界（未本地展开全部冲突后代费用与 Rule #5 图约束，统一由广播前节点 `test_tx_pool_accept` 权威预检兜底，失败即中止且不广播）；上一笔 `unknown/rejected` 时不承诺 RBF 关系；`committed` 时明确拒绝重提。实测 v1 默认 2,750 B→2,750 sh、v2 30 输入 2,374 B→2,374 sh、小额 Sponsor 合并与免重签 RBF 替换均在本地 devnet 确认上链。
+
 - **关键位置**：
   - `apps/wots-vault/src/ckb.ts:11`（`MIN_SECP_CHANGE_SHANNONS = 61n * 100_000_000n`）、`ckb.ts:446-452`（`broadcastSponsoredPartialTx` 只找第一个满足容量条件的 cell 并 `break`）
   - `apps/wots-vault/src/App.tsx:239`（`partialInitFee` 写死默认 `"2000"`）、`App.tsx:1573-1615`（初始 Partial 广播直接用该固定值）
