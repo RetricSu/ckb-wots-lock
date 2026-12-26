@@ -971,6 +971,9 @@ pub struct VaultEntry {
 }
 
 impl VaultEntry {
+    /// Removes `sk_seed` from this active entry after zeroizing the in-memory hex buffer.
+    /// Persisted by re-encrypting the active keystore under the unchanged passphrase-derived
+    /// `enc_key` (atomic rename): NOT physical media erasure or per-vault DEK crypto-shredding.
     fn wipe_secret(&mut self) {
         if let Some(ref mut sk_hex) = self.sk_seed_hex {
             sk_hex.zeroize();
@@ -1774,8 +1777,10 @@ impl UnlockedKeystore {
         Ok(DualChainInspection { v1, v2 })
     }
 
-    /// Signs a 32-byte digest AT MOST ONCE, then cryptographically erases the vault's
-    /// secret seed in RAM and from the encrypted keystore on disk via `fsync` BEFORE returning.
+    /// Signs a 32-byte digest AT MOST ONCE on this active keystore, then removes the vault's
+    /// secret seed from the active entry (RAM `zeroize` + set to `None`) and atomically `fsync`s
+    /// the encrypted keystore BEFORE returning. Old `.woov` exports, disk snapshots, or unsynced
+    /// phone shadow patches may still hold ciphertext decryptable with the same passphrase.
     pub fn sign_once_and_burn(
         &mut self,
         path: &Path,
@@ -1814,7 +1819,7 @@ impl UnlockedKeystore {
 
             if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
                 return Err(format!(
-                    "Vault #{} ({:?}) is permanently burned — its secret key has been cryptographically erased!",
+                    "Vault #{} ({:?}) has no usable signing key in this active keystore (key already wiped or absent).",
                     req.index, req.variant
                 ));
             }
@@ -1896,7 +1901,7 @@ impl UnlockedKeystore {
                 broadcast_completed: false,
             };
 
-            // True cryptographic burn: erase secret seed in RAM and commit frozen tx + burn record before returning.
+            // Local active-key burn: zeroize secret seed in RAM and atomically commit wiped entry + frozen tx/burn record before returning.
             entry.wipe_secret();
             entry.pending_backup_patch = None;
             entry.burn_record = Some(record.clone());

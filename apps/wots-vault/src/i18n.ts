@@ -568,13 +568,13 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     },
     auth: {
       brandSubtitle: "WOTS One-Off Vault · Post-Quantum CKB Custody",
-      securityBadge: "Argon2id + AES-256-GCM · Rust-Only Keys · True Cryptographic Burn",
+      securityBadge: "Argon2id + AES-256-GCM · Rust-Only Keys · Local Key Removal & Zeroize",
       tabCreate: "New Keystore",
       tabUnlock: "Unlock",
       tabImport: "Import .woov",
       createTitle: "Protect Your One-Off Vaults",
       createSub:
-        "Set a passphrase to encrypt vault secret keys locally (~/.woov/keystore.enc, 0600). Secret keys never enter the WebView, and spent vault keys are permanently erased on disk.",
+        "TESTNET / DEVNET PREVIEW ONLY — do not store real long-term assets. Set a passphrase to encrypt vault keys locally (~/.woov/keystore.enc, 0600). Keys never enter the WebView; on signing, sk_seed is removed from this active keystore and zeroized in RAM (old .woov backups or snapshots may still hold ciphertext — never reuse spent addresses).",
       unlockTitle: "Unlock WOOV Keystore",
       unlockSub:
         "Enter your passphrase to decrypt active WOTS signing keys into Rust memory (`RLIMIT_CORE=0`, `zeroize`).",
@@ -629,8 +629,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       vaultName: (i) => `Vault #${i}`,
       unusedSub: "Fresh one-off post-quantum address · Not funded yet",
       fundedSub: (cells) => `${cells} Live Cell${cells === 1 ? "" : "s"} · Single-spend sweep only`,
-      burnedPendingSub: "Signed & key cryptographically erased · Confirming (RBF supported)",
-      burnedConfirmedSub: "Signed & secret key cryptographically erased · Funds swept",
+      burnedPendingSub: "Signed · local active key removed/zeroized · Pending in mempool",
+      burnedConfirmedSub: "Signed · local active key removed/zeroized",
       send: "Send",
       receive: "Receive",
       speedUp: "Speed Up",
@@ -666,7 +666,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     settings: {
       title: "Wallet & Protocol Settings",
       networkTitle: "Network",
-      networkSub: "Switch between CKB Pudge Testnet and local offckb Devnet",
+      networkSub: "Switch between CKB Pudge Testnet and local offckb Devnet · Technical preview only, do NOT store real long-term assets",
       protocolTitle: "Lock Script Version",
       protocolSub: "Testnet defaults to v2 Type ID; Devnet supports v1 comparison",
       codeHashTitle: "Contract Type ID code_hash",
@@ -687,7 +687,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       feePayerNotConfigured: "Not configured (standalone Vault Self-Paid active)",
       keystoreTitle: "Encrypted Per-Vault Keystore",
       keystoreSub: (active, burned) =>
-        `Argon2id + AES-256-GCM (0600) · ${active} active key${active === 1 ? "" : "s"}, ${burned} cryptographically erased`,
+        `Argon2id + AES-256-GCM (0600) · ${active} active key${active === 1 ? "" : "s"}, ${burned} removed from local active store`,
       keystoreCipher: "AES-256-GCM + zeroize",
       exportBackupBtn: "Export .woov Backup",
       importBackupBtn: "Import .woov",
@@ -717,8 +717,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       fullSweepBadge: "Full Sweep",
       destLabel: "Recipient Address",
       feeModeLabel: "Fee & Sighash Mode",
-      selfPaidTitle: "Vault Self-Paid (Recommended)",
-      selfPaidSub: "RFC 446 0x00 · Standalone, no extra key needed",
+      selfPaidTitle: "Vault Self-Paid (All)",
+      selfPaidSub: "RFC PR #446 Proposal 0x00 · Fixed fee rate; key wiped on sign (no re-sign if stuck)",
       partialTitle: "External Fee Payer (RBF)",
       partialSub: "Partial 0x01 · Bump fee without re-signing",
       partialFeeMissingNotice:
@@ -740,7 +740,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       receiptScheme: "Signature Scheme",
       receiptDigest: "Message Digest",
       burnWarning: (i) =>
-        `Once signed and broadcast, Vault #${i}'s private key is permanently burned and cannot sign again.`,
+        `Testnet/Devnet preview only. Signing removes Vault #${i}'s key from this device's active keystore immediately (before chain confirmation); an All-mode tx stuck in mempool cannot be re-signed for higher fee. Never reuse this address after spending.`,
     },
     speedup: {
       dialogAria: "Speed Up Transaction",
@@ -768,7 +768,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       vaultBurnedErr: "Vault is already burned; double-signing is blocked.",
       minInitFeeErr: "Initial fee must be at least 1,000 shannons",
       partialKeyMissingErr: "Configure an external fee-payer key in Settings before using Partial Sighash.",
-      signingAndBurning: (i) => `Signing and permanently burning Vault #${i}...`,
+      signingAndBurning: (i) => `Signing and removing local active key for Vault #${i}...`,
       broadcastingPartial: "Broadcasting Partial Sighash transaction with external fee payer...",
       waitingCommit: "Estimating cycles and waiting for confirmation...",
       broadcastPreviewPartialOk: (bytes) =>
@@ -803,7 +803,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       stepsAria: "Signing and on-chain verification pipeline",
       step1Title: "Tx Digest (32 B)",
       step1SubPartial: "Partial 0x01 (Input + Output[0])",
-      step1SubAll: "RFC 446 (locks full transaction)",
+      step1SubAll: "RFC PR #446 Proposal (locks full transaction)",
       step2TitleV2: (ctr) => `Grinding (ctr = ${ctr})`,
       step2TitleV1: (csum) => `Split + Checksum (${csum})`,
       step2ValV2: "Sum locked at 2,040",
@@ -876,7 +876,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     guard: {
       sectionTitle: "Mobile Guard (Phone Backup & Guard)",
       sectionSub:
-        "Phone keeps an encrypted backup and blocks double-signing. Sync with QR codes and a 6-digit code — no password needed on phone.",
+        "Anti-misoperation & encrypted shadow backup tool, NOT a hardware wallet or malware-resistant 2FA. Blocks accidental 2nd-PC double-signing on honest software and keeps phone shadow backups (paired mode). If this PC is fully compromised by malware, phone approval cannot protect you (shared key on PC).",
       deviceNameLabel: "This PC Name",
       saveNameBtn: "Save Name",
       deviceIdLabel: "Machine ID",
@@ -906,7 +906,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       syncBurnBtn: "Sync Burn Receipt",
       retryBroadcastBtn: "Retry Broadcast (Frozen Signed Tx)",
       retryBroadcastSub:
-        "Vault key was erased after signing, but broadcast did not finish. Retry using the frozen signed transaction — zero re-signing.",
+        "Local active key was removed after signing, but broadcast did not finish. Retry using the frozen signed transaction — zero re-signing.",
       modalPairTitle: "Pair WOOV Mobile Guard",
       modalPairSubInline:
         "Scan this QR with WOOV Mobile Guard (includes compact encrypted base .woov snapshot), then enter the 6-digit PAIR code shown on your phone.",
@@ -917,7 +917,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "Scan with the Guard page on your phone to save the encrypted backup, then enter the 6-digit code to unlock receiving.",
       modalBurnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
       modalBurnSub:
-        "Scan with the Guard page on your phone to sync the burn receipt, then enter the 6-digit code.",
+        "Only confirm BURN sync AFTER verifying this tx is committed on-chain (e.g. block explorer). If still pending, click Skip for Now — syncing removes frozen rebroadcast data and the phone key patch. Scan on your phone to proceed:",
       modalHandoverTitle: "Handover Active PC to This Machine",
       modalHandoverSub:
         "Scan with your paired phone to move active control to this PC, then enter the 6-digit code shown on phone.",
@@ -928,7 +928,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       skipForNowBtn: "Skip for Now",
       sendApproveTitle: "Mobile Guard Sign Approval (Mandatory)",
       sendApproveSub:
-        "Scan with your paired phone to verify this single-spend digest and obtain the 6-digit APPROVE code.",
+        "Scan with your paired phone for the 6-digit APPROVE code. Anti-misoperation check only (not 2FA against a malware-controlled PC): the phone shows address/amount fields sent by this PC without recomputing the digest from the tx — verify details here too.",
       sendApproveInputPlaceholder: "Enter 6-digit APPROVE code",
       sendApproveRequiredHint: "Enter the 6-digit APPROVE code from your phone, then click Confirm & Sign below (or press Enter).",
       sendApproveReadyHint:
@@ -977,7 +977,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       qrPanelErrorTitle: "Guard panel error",
       chainSafetyChecking: "Verifying restored vault keys against on-chain spend history...",
       chainSafetyWipedWarn: (count) =>
-        `Anti-double-sign protection: ${count} restored vault key(s) were already spent on-chain and have been cryptographically erased with burn records.`,
+        `Anti-double-sign protection: ${count} restored vault key(s) were already spent on-chain and have been removed from this local active keystore (zeroized) with burn records.`,
       chainSafetyQuarantinedWarn: (count) =>
         `${count} restored vault key(s) remain quarantined from signing because chain status could not be verified online. Connect to CKB RPC and sync chain status before using them.`,
       chainSafetyCheckedOk: "Online chain check passed on this network. Restored vaults still require your explicit confirmation button below before signing.",
@@ -1059,7 +1059,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       approveIdempotentNote: "Identical transaction already approved — showing same code.",
       approveConfirmBtn: "Approve One-Time Sign",
       approveWarn:
-        "Approving locks this vault to this transaction. Any different transaction will be blocked.",
+        "Approving binds this vault to one digest on honest clients. Boundary: address/amount shown above come from the PC QR and are NOT re-hashed against the digest; Mobile Guard prevents user mistakes, NOT malware that fully controls the PC.",
       blockInactiveTitle: "INACTIVE DEVICE BLOCKED",
       blockInactiveDesc: (inc, act) =>
         `Request came from ${inc}, but this Mobile Guard is locked to active PC ${act}. No approval code can be issued.`,
@@ -1167,13 +1167,13 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     },
     auth: {
       brandSubtitle: "WOOV · WOTS One-Off Vault 抗量子一次性金库",
-      securityBadge: "Argon2id + AES-256-GCM · Rust 纯后端隔离 · 真·密码学销毁",
+      securityBadge: "Argon2id + AES-256-GCM · Rust 纯后端隔离 · 签后本机私钥删除与零化",
       tabCreate: "创建密钥库",
       tabUnlock: "解锁金库",
       tabImport: "导入 .woov 备份",
       createTitle: "为 WOOV 设置加密保护密码",
       createSub:
-        "所有一次性私钥以独立随机数生成并用 Argon2id + AES-256-GCM 加密存盘（~/.woov/keystore.enc，权限 0600），绝不进入前端 WebView；签发即从加密库物理擦除。",
+        "仅限 Testnet / Devnet 技术预览，请勿存放真实长期资产。所有一次性私钥独立随机生成并用 Argon2id + AES-256-GCM 加密存盘（~/.woov/keystore.enc，0600），不进入 WebView；签发即从本机活跃密钥库删除并 zeroize（旧备份/快照仍可能保留可解密旧密文，地址绝不可复用）。",
       unlockTitle: "解锁 WOOV 加密密钥库",
       unlockSub:
         "输入密码，仅在 Rust 后端内存中解密可用签名密钥（已禁用 core dump，签完即 zeroize 清零）。",
@@ -1228,8 +1228,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       vaultName: (i) => `保险库 #${i}`,
       unusedSub: "全新一次性量子地址 · 尚未接收资金",
       fundedSub: (cells) => `${cells} 个 Live Cell · 一次性私钥仅允许扫空 1 次`,
-      burnedPendingSub: "已签发且私钥已从加密库物理擦除 · 确认中（支持 RBF 提费）",
-      burnedConfirmedSub: "已签发且私钥已从加密库物理擦除 · 资金已转出",
+      burnedPendingSub: "已签名且本机活跃私钥已删除并零化 · 交易待确认",
+      burnedConfirmedSub: "已签名且本机活跃私钥已删除并零化",
       send: "发送",
       receive: "收款",
       speedUp: "加速交易",
@@ -1264,7 +1264,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     settings: {
       title: "钱包与协议设置",
       networkTitle: "网络环境",
-      networkSub: "切换 CKB Pudge Testnet 公网与本地 offckb Devnet",
+      networkSub: "切换 CKB Pudge Testnet 公网与本地 offckb Devnet · 仅限技术预览，请勿存放真实长期资产",
       protocolTitle: "Lock 协议版本",
       protocolSub: "Testnet 主力部署 v2 Type ID；Devnet 可对比 v1",
       codeHashTitle: "合约 Type ID code_hash",
@@ -1283,9 +1283,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       feePayerPlaceholder: "0x...（可选，留空即可独立运行）",
       feePayerConfigured: (addr) => `当前地址：${addr}`,
       feePayerNotConfigured: "未配置（默认使用独立自付模式 All 0x00）",
-      keystoreTitle: "Per-Vault 加密密钥库与物理销毁",
+      keystoreTitle: "Per-Vault 加密密钥库与签后本机擦除",
       keystoreSub: (active, burned) =>
-        `Argon2id + AES-256-GCM (0600) · ${active} 把可用密钥，${burned} 把已物理擦除`,
+        `Argon2id + AES-256-GCM (0600) · ${active} 把可用密钥，${burned} 把已从本机活跃库删除并零化`,
       keystoreCipher: "AES-256-GCM + zeroize",
       exportBackupBtn: "导出 .woov 备份",
       importBackupBtn: "导入 .woov",
@@ -1315,8 +1315,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       fullSweepBadge: "全额 Sweep",
       destLabel: "收款地址",
       feeModeLabel: "矿工费与签名模式",
-      selfPaidTitle: "保险库自付（推荐）",
-      selfPaidSub: "RFC 446 0x00 · 独立运行无需额外私钥",
+      selfPaidTitle: "保险库自付（All）",
+      selfPaidSub: "RFC PR #446 Proposal 0x00 · 固定费率，签名即擦本机私钥（卡池不可重签加费）",
       partialTitle: "外部代付（支持加速）",
       partialSub: "Partial 0x01 · 支持免重签 RBF",
       partialFeeMissingNotice:
@@ -1337,7 +1337,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       receiptFeeVault: (ckb) => `${ckb} CKB (Vault 扣除)`,
       receiptScheme: "签名格式",
       receiptDigest: "签名摘要",
-      burnWarning: (i) => `签名并广播后，保险库 #${i} 私钥将永久失效，无法再次使用。`,
+      burnWarning: (i) => `仅限 Testnet/Devnet 预览。签名后立即从本机活跃密钥库删除保险库 #${i} 私钥（早于链上确认），All 模式若卡内存池无法重签加费；地址花过后绝不可复用收款。`,
     },
     speedup: {
       dialogAria: "加速交易",
@@ -1365,7 +1365,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       vaultBurnedErr: "保险库已归档，拒绝二次签名。",
       minInitFeeErr: "初始手续费需至少 1,000 shannons",
       partialKeyMissingErr: "使用 Partial Sighash 前，请先在设置中填写外部代付私钥。",
-      signingAndBurning: (i) => `正在签署并锁定销毁保险库 #${i}...`,
+      signingAndBurning: (i) => `正在签名并移除本机活跃私钥：保险库 #${i}...`,
       broadcastingPartial: "正在使用外部代付私钥广播 Partial Sighash 交易...",
       waitingCommit: "正在估算 Cycles 并等待链上确认...",
       broadcastPreviewPartialOk: (bytes) =>
@@ -1399,7 +1399,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       stepsAria: "签名与链上验签全流程",
       step1Title: "交易摘要 (32 B)",
       step1SubPartial: "Partial 0x01（只锁 Input + Output[0]）",
-      step1SubAll: "RFC 446（锁定整笔交易）",
+      step1SubAll: "RFC PR #446 提案（锁定整笔交易）",
       step2TitleV2: (ctr) => `枚举微调 (ctr = ${ctr})`,
       step2TitleV1: (csum) => `拆链 + 校验和 (${csum})`,
       step2ValV2: "16 条链步数和锁定 2,040",
@@ -1472,7 +1472,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     guard: {
       sectionTitle: "Mobile Guard（手机备份与防误签）",
       sectionSub:
-        "手机自动保管加密备份并拦截重复签名，日常扫二维码 + 输 6 位确认码即可，手机无需记密码。",
+        "防误操作与加密影子备份工具，不是硬件钱包，也不能在电脑被恶意软件完全控制时充当可靠 2FA。在两台电脑软件诚实时可拦截人为多机重签，并在已配对模式保管影子备份（PC 端同样持有对称配对密钥）。",
       deviceNameLabel: "本机名称",
       saveNameBtn: "保存名称",
       deviceIdLabel: "本机 ID",
@@ -1501,7 +1501,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       syncBurnBtn: "同步烧毁回执",
       retryBroadcastBtn: "重试广播（复用已签交易）",
       retryBroadcastSub:
-        "私钥已在签发后物理擦除，但广播尚未完成。点击即可原封不动重推广播，绝不触发二次签名。",
+        "私钥已在签发后从本机活跃密钥库删除并零化，但广播尚未完成。点击即可原封不动重推广播，绝不触发二次签名。",
       modalPairTitle: "配对 WOOV Mobile Guard",
       modalPairSubInline:
         "用手机裁判端扫描下方二维码（已内嵌精简加密 .woov 底座），再输入手机显示的 6 位 PAIR 确认码。",
@@ -1512,7 +1512,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "用手机 Guard 页面扫此码保存加密备份，再把手机上的 6 位确认码填到下方即可解锁收款。",
       modalBurnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
       modalBurnSub:
-        "用手机 Guard 页面扫此码同步烧毁记录，再输入手机上显示的 6 位确认码。",
+        "仅在区块浏览器确认交易已上链（committed）后才确认同步；若仍在确认中/未上链请点「暂不同步」——同步会清除冻结重推数据与手机私钥补丁。确认上链后用手机扫码并输入 6 位码：",
       modalHandoverTitle: "交接活跃主机权限至本机",
       modalHandoverSub:
         "用已配对的旧手机扫此码，把主力权限转到本机，再输入手机上的 6 位确认码。",
@@ -1522,7 +1522,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       copyUriBtn: "复制链接",
       skipForNowBtn: "暂不同步",
       sendApproveTitle: "Mobile Guard 签发审批（强制）",
-      sendApproveSub: "请用已配对手机扫描下方审批二维码核对摘要，并输入 6 位 APPROVE 确认码。",
+      sendApproveSub: "请用已配对手机扫码获取 6 位 APPROVE 码。仅防误操作，不能防御已完全控制本机的恶意软件：手机显示的地址/金额由本机传入、未与签名摘要重算绑定，请同时在此核对。",
       sendApproveInputPlaceholder: "输入手机 6 位 APPROVE 码",
       sendApproveRequiredHint: "输入手机端 6 位 APPROVE 确认码后，点击下方「确认并签发」按钮或直接按回车。",
       sendApproveReadyHint: "已输入 6 位确认码：点击「确认并签发」或按回车完成签名（若确认码错误不会消耗私钥）。",
@@ -1650,7 +1650,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       approveIdempotentNote: "相同交易此前已批准过，重新显示同一组确认码。",
       approveConfirmBtn: "批准单次签发",
       approveWarn:
-        "确认后该金库将绑定这一笔交易；若换一笔不同交易，手机会直接拦截。",
+        "确认后将在软件诚实前提下把该金库绑定到这一笔摘要。边界提示：上方地址与金额来自电脑二维码字段，手机未用交易重算摘要核对；本工具防误操作，不能防御已完全控制电脑的恶意软件。",
       blockInactiveTitle: "非活跃旧电脑已被拦截",
       blockInactiveDesc: (inc, act) =>
         `请求来自 ${inc}，但当前唯一活跃主机为 ${act}。拒绝签发审批码！`,

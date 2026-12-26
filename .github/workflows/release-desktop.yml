@@ -118,6 +118,9 @@ jobs:
         with:
           generate_release_notes: true
           body: |
+            > **⚠️ Testnet / Devnet Technical Preview Only — Not for Real Long-Term Assets**
+            > WOOV is a technical preview for CKB Pudge Testnet and local Devnet only. Do NOT store real or long-term assets in it. Mobile Guard is an anti-misoperation / encrypted backup tool, not a hardware wallet or malware-resistant 2FA. Known open P0/P1 security issues are tracked in [`docs/product-security-review.md`](https://github.com/RetricSu/ckb-wots-lock/blob/main/docs/product-security-review.md).
+
             ### macOS First-Launch Note (Gatekeeper)
 
             These open-source builds are currently ad-hoc signed without paid Apple Developer ID notarization, so macOS Gatekeeper may show `"WOOV" is damaged and can't be opened` when downloaded via browser.

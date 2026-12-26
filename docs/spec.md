@@ -1,7 +1,10 @@
 # `ckb-wots-lock` 技术规范（Specification）
 
-> 版本：`v0.1.0-draft`  
-> 目标方案：基于 **RFC 8391 `WOTSP-SHA2_256`** 的 Nervos CKB 一次性抗量子 Lock Script
+> 版本：`v0.1.0-draft`（同步更新至 `v0.2.3` 实现状态）
+>
+> 目标方案：基于 **RFC 8391 `WOTSP-SHA2_256`** 与 One-Off `WOTS+C` 的 Nervos CKB 一次性抗量子 Lock Script
+>
+> 当前状态：**仅限 Testnet / Devnet 技术预览**，主网未部署，不建议存放真实长期资产（见 [`product-security-review.md`](product-security-review.md)）。文中 `CKB_TX_MESSAGE_ALL` 对齐的是 **RFC PR #446（`Status: Proposal`，编号仍为 `"0000"`，尚未合入正式 RFC）**；本仓库在其字节拼接规则前额外加入 16 B 私有域标签并使用 SHA-256。
 
 ---
 
@@ -22,7 +25,7 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
 
 - **RFC 8391 对齐**：底层 WOTS+ 算法严格遵循 RFC 8391（`WOTSP-SHA2_256`），便于与现有测试向量及 XMSS 标准兼容。
 - **单密码原语**：链上合约与交易摘要统一使用 **SHA2-256**，最小化 RISC-V 二进制体积与依赖面。
-- **对齐 CKB 最新抗量子签名消息标准**：采用 **`CKB_TX_MESSAGE_ALL`（RFC 446）**（与 [`XuJiandong/shrincs-lock`](https://github.com/XuJiandong/shrincs-lock) 一致），将 Input Cell 内容纳入承诺范围，同时直接排除 `WitnessArgs.lock` 字段。
+- **对齐 CKB 抗量子签名消息提案布局**：采用 **`CKB_TX_MESSAGE_ALL`（RFC PR #446，Proposal 提案状态）** 的字节拼接布局（与 [`XuJiandong/shrincs-lock`](https://github.com/XuJiandong/shrincs-lock) 方向一致），将 Input Cell 内容纳入承诺范围，同时直接排除 `WitnessArgs.lock` 字段。
 - **公钥恢复（Public Key Recovery）**：与 CKB `secp256k1` 习惯一致，Witness 中不单独传完整公钥，而是从签名与消息摘要直接恢复出公钥根哈希 `pk_root`，再与 `lock.args` 比对。
 
 ---
@@ -149,7 +152,7 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
 
 | 参数 | 符号 | 值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 哈希截断长度 | $N$ | `16` bytes (128 bits) | 配合 32B 随机盐 `r` 防多目标/生日攻击 |
+| 哈希截断长度 | $N$ | `16` bytes (128 bits) | 经典单目标原像工作量约 $2^{128}$；通用 Grover 查询下界约 $2^{64}$（未计 MAXDEPTH/并行化开销），不等于 128-bit 量子安全 |
 | 消息随机盐长度 | `R_LEN` | `32` bytes | 用于随机化 `H_msg(pk_seed, r, pk_root, msg)` |
 | Winternitz 参数 | $W$ | `256` ($\log_2 W = 8$) | 每条链编码 1 个完整字节（`0..=255` 步） |
 | 链总数 | $L$ | `16` | $16 \times 8 = 128$ bits，**无 Checksum 链** |
@@ -159,6 +162,7 @@ Nervos CKB 的 **Cell 模型**天然具有 **One-Off（一次性消费）** 语�
 - **Simple Tweakable Hash（1 次 SHA-256 / 步）**：使用固定 64B 满块 `pk_seed (16 B) || [0u8; 48]` 预热 `Sha256` 上下文并 `.clone()` 复用，单步直接计算 `SHA256(prekeyed || adrs_be || node)[..16]`。
 - **扁平公钥压缩**：取消 66 次 `RAND_HASH` 的 `L-tree`，直接单次流式计算 `pk_root = SHA256(prekeyed || adrs_pk || pk_nodes[0..16])[..16]`。
 - **确定性签名扩展**：在桌面端等需要从 `(sk_seed, pk_seed, msg)` 确定性派生或重现的场景，可设 `r = SHA256("ckb-wots-c-r----" || sk_seed || pk_seed || msg)` 传给 `sign_with_randomizer`。
+- **安全等级校准（P2-3）**：$N=16$（128-bit 输出）可直接确认的是哈希原像层面的量级：经典单目标原像约 $2^{128}$ 次工作量、通用 Grover 量子查询复杂度下界约 $2^{64}$ 次查询。但后者**未计入量子电路深度与并行化惩罚**（在 NIST MAXDEPTH 深度限制下需并行化，实际门/时间资源开销显著高于裸查询下界），因此不能仅凭 $N=16$ 或把 $2^{64}$ 查询等同于“128-bit 抗量子安全”。同理，NIST **Category 1** 按整套方案相对 AES-128 穷举密钥搜索的可比资源（含多种成本指标与相关安全定义）评估，$N=16$ 只能视为 **Category-1 级设计目标/基线**，本仓库不声称已证明完整 WOTS+C 方案严格达到经认证的 Category 1。32 B 每库随机盐 `r` 只缓解跨消息/多目标 Grinding 复用，不会提升单目标原像的查询下界。v1（$n=32$）的 256-bit 输出才提供约 $2^{128}$ 的 Grover 原像查询量级（另受 $len_1$ 链结构约束）。
 
 ---
 
@@ -174,7 +178,7 @@ v1:  [       SHA256(pk_root || pub_seed) : 32 bytes        ]
 v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 ```
 
-- **为什么用 32 字节而非 CKB 常见的 20 字节（blake160）**：在量子 Grover 算法下，原像搜索复杂度为 $O(2^{k/2})$。20 字节（160-bit）哈希在量子模型下仅剩 ~80-bit 安全强度；v1 采用 32 字节公钥承诺，v2 采用 $16\text{ B} + 16\text{ B}$ `pk_seed || pk_root` 绑定结构，避免单目标与多目标碰撞降级。
+- **为什么用 32 字节而非 CKB 常见的 20 字节（blake160）**：在量子 Grover 算法下，原像搜索查询复杂度为 $O(2^{k/2})$。20 字节（160-bit）哈希在量子模型下仅剩 ~80-bit 原像查询量级；v1 采用 32 字节公钥承诺，v2 采用 $16\text{ B} + 16\text{ B}$ `pk_seed || pk_root` 绑定结构（公钥根 $N=16$ 的通用 Grover 原像查询下界约 $2^{64}$，未计 MAXDEPTH 开销；同时以 16 B `pk_seed` 区分密钥前缀缓解跨密钥多目标复用）。
 
 ### 3.2 `WitnessArgs.lock` 格式与 `SighashMode` 前缀
 
@@ -192,12 +196,12 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 - `0x01` = `SighashMode::PartialSingle`（Lock Script 级 `SIGHASH_SINGLE | ANYONECANPAY`，使用域标签 `b"ckb-wots-part---"`）；
 - 其他字节均返回 `Error::InvalidSighashMode (15)`。
 
-### 3.3 `CKB_TX_MESSAGE_ALL` 交易摘要（RFC 446 + SHA-256）
+### 3.3 `CKB_TX_MESSAGE_ALL` 交易摘要（RFC PR #446 Proposal 布局 + 自定义域标签 + SHA-256）
 
-参考 CKB 生态最新抗量子锁（[`shrincs-lock`](https://github.com/XuJiandong/shrincs-lock)）的实践，本规范采用 **[CKB_TX_MESSAGE_ALL (RFC 446)](https://github.com/nervosnetwork/rfcs/pull/446)** 构造待签名消息，底层哈希器采用 **SHA-256**（保持单原语特性）：
+参考 CKB 生态最新抗量子锁（[`shrincs-lock`](https://github.com/XuJiandong/shrincs-lock)）的实践，本规范采用 **[CKB_TX_MESSAGE_ALL (RFC PR #446)](https://github.com/nervosnetwork/rfcs/pull/446)** 的字节拼接规则构造待签名消息，底层哈希器采用 **SHA-256**（保持单原语特性）。**标准状态核验（2026-12-26）**：`nervosnetwork/rfcs` PR #446（"Add CKB_TX_MESSAGE_ALL specification proposal"）在 GitHub 上仍为 **open（未合入）**，front-matter 为 `Number: "0000"`、`Status: Proposal`、`Created: 2025-02-05`；它目前**不是已定稿或编号为 0446 的正式 RFC**。PR #446 正文定义的是字节拼接顺序（哈希算法为可选步骤），本仓库在其拼接字节流前额外加 16 B 域标签并用 SHA-256 压缩为 32 B 摘要：
 
 - **域分离前缀**：Hasher 初始化后首先写入 16 字节域标签 `b"ckb-wots-msg----"`（类比 `shrincs-lock` 中 BLAKE2b 的 `personal = b"ckb-shrincs-msg-"`），防止跨协议签名重放。
-- **摘要输入顺序**（严格遵循 RFC 446）：
+- **摘要输入顺序**（拼接布局遵循 RFC PR #446 Proposal 提案，前缀增加私有域标签）：
   1. **交易哈希**：写入 `tx_hash`（32 bytes，通过 `load_tx_hash()` 获取）。
   2. **所有 Input Cell 的内容**：遍历 `Source::Input` 中每个索引 `i`：
      - 写入 `CellOutput` 原始 Molecule 字节（通过 `syscalls::load_cell` 读取，不额外加长度前缀）
@@ -206,7 +210,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
      - 同步累计总输入数 `input_cell_count`。
   3. **当前 Script Group 的第 `0` 个 Witness**（解析为 Molecule `WitnessArgs`）：
      - **直接排除 `lock` 字段**（无需像老式 `sighash_all` 那样回填定长全零占位，天然兼容不同变体长度的签名）
-     - 读取 `WitnessArgs` 中 `input_type` / `output_type` 的原始 Molecule `BytesOpt` 切片（`None` 为空，`Some` 为 `len_u32_le || payload`），分别写入 `(slice.len() as u32).to_le_bytes()` 与 `slice` 原始字节。
+     - 读取 `WitnessArgs` 中 `input_type` / `output_type` 的原始 Molecule `BytesOpt` 切片（`as_slice()`：`None` 为 0 字节空切片，`Some` 为 `len_u32_le || payload` 的 Molecule `Bytes` 编码），分别写入 `(slice.len() as u32).to_le_bytes()` 与 `slice` 原始字节。
   4. **当前 Script Group 剩余 Witnesses**（`Source::GroupInput`，`index = 1..`）：
      - 对每个 witness `w`，写入 `(w.len() as u32).to_le_bytes()` 与 `w` 原文。
   5. **无对应 Input 的尾部多余 Witnesses**（`Source::Input`，`index >= input_cell_count`）：
@@ -214,9 +218,9 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 - **Lock Script 级 Partial Sighash（`SighashMode::PartialSingle`, `mode = 0x01`）**：
   - 不调用 `load_tx_hash()`，改用 16 字节域标签 `b"ckb-wots-part---"`，仅承诺当前可验证的交易核心切片：
     1. 遍历 `Source::GroupInput` 每个索引 `g`：依次写入 `CellInput` 原始 Molecule 字节（绑定 `OutPoint` 与 `since`）、`CellOutput` 原始 Molecule 字节、`(cell_data.len() as u32).to_le_bytes()` 与 `cell_data`；
-    2. 强制要求 `Output[0]`（`Source::Output, index = 0`）必须存在（否则返回 `Error::MissingTargetOutput (16)`），写入 `Output[0]` 的 `CellOutput` 原始字节、`(output_data.len() as u32).to_le_bytes()` 与 `output_data`；
+    2. 强制要求**全局 `Output[0]`**（`Source::Output, index = 0`，整笔交易第 0 个输出，不是组相对索引、也不按组输入位置对齐）必须存在（否则返回 `Error::MissingTargetOutput (16)`），写入 `Output[0]` 的 `CellOutput` 原始字节、`(output_data.len() as u32).to_le_bytes()` 与 `output_data`；
     3. 按 `hash_group_witnesses` 写入当前 Script Group `witness[0]`（排除 `lock`）的 `input_type`/`output_type` 与其余 `GroupInput` witnesses。
-  - **效果**：`Input[1..]` 手续费 Cell 与 `Output[1..]` 找零完全不进入签名消息；在 Mempool 拥堵时可由外部 Sponsor 无限次替换手续费 Cell 与找零金额（Bump Fee）并重新组包广播，**WOTS 私钥全程无需重签**。
+  - **效果与边界**：非组外部手续费输入（如 `Input[1..]`）与其他输出（`Output[1..]`）不进入签名消息；在 Mempool 拥堵时可由外部 Sponsor 在 **CKB 内存池 RBF 规则（最低费率/手续费递增幅度、冲突交易及其未确认依赖关系限制等）允许范围内**替换手续费 Cell 与找零金额（Bump Fee）重新组包广播，**WOTS 私钥无需重签**（不是无条件的“无限次替换”）。合约只绑定 `GroupInput` 集合与全局 `Output[0]`，不校验组输入在整笔交易中的绝对位置。
 - **内存安全实践（32 KB 分块流式加载）**：CKB-VM 总内存仅 4 MiB，而单个 `Witness` 或 `CellData` 可达数百 KB。读取 `CellOutput`、`CellData`、`CellInput` 与 `Witness` 时采用定长缓冲区（`LOAD_BATCH_LENGTH = 32 * 1024`）分块 `load` 并流式喂入 `Sha256`，避免 OOM。
 
 ### 3.4 链上执行流程
@@ -263,7 +267,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 
 ### 4.1 严格一次性原则（One-Time Use Invariant）
 
-同一对 `(sk_seed, pub_seed)` **绝对禁止对两条不同的交易消息摘要（`CKB_TX_MESSAGE_ALL`）进行签名**。
+同一对 `(sk_seed, pub_seed)` **绝对禁止对两条不同的交易消息摘要进行签名**（无论 `All` 模式的 `CKB_TX_MESSAGE_ALL` 还是 `PartialSingle` 摘要，跨模式域标签不同但同样禁止）。
 
 - 只要钱包对两笔不同的交易 $m_1, m_2$ 签过名，链上与内存池（Mempool）中就会暴露出两条消息在每条链上的较早节点 $\min(d_1[i], d_2[i])$。
 - 攻击者无需知道 `sk_seed`，即可在本地筛选出满足 $\forall i \in [0, 66],\; d_3[i] \ge \min(d_1[i], d_2[i])$ 的第三笔交易 $m_3$，通过继续向前哈希链构造出合法签名完成盗币。
@@ -273,23 +277,23 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 即使 Cell 在链上最多只能被消费一次，**交易在未上链前的重签（如手续费过低需要替换交易、或者与其他共享 Input 冲突后重新凑费组包）** 同样构成双签灾难。
 
 推荐缓解策略：
-1. **CPFP（Child Pays For Parent）提费**：绝不修改并重签已广播的 WOTS+ 交易，而是用新交易花掉其 Output 来补贴手续费。
+1. **CPFP（Child Pays For Parent）提费**：绝不修改并重签已广播的 WOTS+ 交易，而是用新交易花掉其 Output 来补贴手续费（前提：收款 Output 的地址也由你控制；付给外部商户/交易所地址时无法自行 CPFP）。
 2. **Lock Script 级 Partial Sighash（无需改动 CKB Layer 1）**：
    - 在 Bitcoin 中，`SIGHASH_*` 规则硬编码在 Layer 1 共识里；而在 **CKB 中，Layer 1 不规定 sighash 算法**——合约之所以默认锁死整笔交易，是因为脚本主动调用了 `load_tx_hash()`。
    - 因此，完全可以在 **Lock Script 应用层**（不调 `load_tx_hash()`，仅通过 syscalls 哈希指定交易子集）实现类似 `SIGHASH_SINGLE | ANYONECANPAY` 的 Partial 模式：
 
 ```text
-[WOTS+ 签名只锁死左半边]                  [热钱包/Sponsor 可无限次替换右半边]
-  Input[0]: WOTS+ Cell      ───┐          Input[1]: 热钱包手续费 Cell
-                               ├──► TX
-  Output[0]: 收款人 + 金额   ───┘          Output[1]: 热钱包找零（调低 = 加费）
+[WOTS+ 签名只锁死组输入与 Output[0]]           [热钱包/Sponsor 可按 RBF 规则替换其余部分]
+  GroupInput（组内全部输入） ────┐          追加的非组手续费 Input
+  绑定全局 Output[0]: 收款+金额 ──┴──► TX     Output[1..]: 手续费找零（调低 = 加费）
 ```
 
    - **Partial 模式安全不变量**：
      1. 必须绑定当前 `Source::GroupInput` 每个 Cell 的 `OutPoint`（`tx_hash + index`，防重放与防花错 Cell）、`CellOutput`、`CellData` 与 `since`；
-     2. 必须绑定索引对齐的目标 Output（`Output[i]`，并校验其确实存在，防止输入输出错位），锁死收款人 Lock 与精确金额/数据；
+     2. 必须绑定**全局 `Output[0]`**（`Source::Output, index = 0`，完整 `CellOutput` + `CellData`），并校验其存在（缺失返回错误码 16），锁死该单一收款出口；注意这里**不是** `Output[i]` 或按 `GroupInput` 在原交易中的绝对位置对齐的 `Output[input_pos]`，合约也不强制组输入排在 `inputs[0]`；
      3. 必须绑定当前 Witness 的 `input_type` 与 `output_type`；
-     4. 故意放开后续追加的手续费 Input 与找零 Output——Mempool 卡单时只需更换外部手续费 Cell 重新组包广播，**WOTS+ 冷钱包私钥永远只签一次名**。
+     4. 故意放开非组的后续手续费 Input 与 `Output[1..]` 找零——Mempool 卡单时在节点 RBF 策略允许范围内更换外部手续费 Cell 重新组包广播，**WOTS+ 冷钱包私钥无需再签**。
+     - **通用复用约束**：第三方若直接把本合约当作通用锁复用（例如 WOTS 组输入排在非 0 位置、一笔交易有多个目标收款输出，或未把 `Output[0]` 容量设为组输入总额），全局 `Output[0]` 规则既不直观也不支持多收款出口。在当前 App 路径下，WOTS 组输入排在交易最前且 `Output[0]` 容量等于组输入总额，因此外部 Sponsor 无法从金库本金中抽走资金；`Output[1..]` 与额外输入由 Sponsor 自己出资并自负盈亏。
 
 ### 4.3 地址复用与 Script Group 语义
 
@@ -342,7 +346,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 ### 5.3 演进路线（v1 → Devnet 狗粮 → v2 → Testnet → App 精修 → Mobile Guard）
 
 1. **v1 — 标准教学基线（M2 ~ M3，已完成）**：
-   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC 446）与官方 `xmss-reference` KAT / 双签伪造演示测试，实测 ELF `65.77 KiB`、CKB-VM `15.2M ~ 18.7M cycles`。
+   - 完整实现 RFC 8391 `WOTSP-SHA2_256`（`2,144 B`，0 `unsafe`、0 堆分配），结合 `CKB_TX_MESSAGE_ALL`（RFC PR #446 Proposal）与官方 `xmss-reference` KAT / 双签伪造演示测试，实测 ELF `65.77 KiB`、CKB-VM `15.2M ~ 18.7M cycles`。
 2. **Devnet 狗粮闭环与钱包 v1（M4，已完成）**：
    - 通过 `offckb` 部署至本地 devnet 并构建 `apps/wots-vault`（Tauri v2 + CCC）v1，打通真实注资、Sweep 扫空（devnet 实测 `15,981,962 cycles`）与 67 链原理透视。
 3. **v2 — 协议层区块链实战适配（M5，已完成）**：
@@ -355,11 +359,11 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
      - 多输入同 Script Group（292 B）：`0x05233e5bb34ef4e03e7df9beeb240e60b1da093915fb0cad67a210b3af208150`（`9,802,454 cycles`）；
      - Partial Sighash Bump Fee（293 B）：单次签名后广播 `txA`（`0x36e39815...`，`2,000` shannons，`11,444,597 cycles`），未重签 WOTS+C 直接替换 Sponsor 广播 `txB`（`0x8ba362b1ba3768b1f180e82c57e4a6ab4a5722f9ff7b13031adc56977eeadee0`，`500,000` shannons，`11,452,227 cycles`），成功 RBF 覆盖 `txA` 并上链确认。
 5. **桌面应用精修、安全加固与 Release 打包（M7 + `v0.2.2`，已完成）**：
-   - 在 `apps/wots-vault`（品牌正式定名为 **WOOV — WOTS One-Off Vault**）落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1）、冻结 Witness 持久化的一键 Partial Sighash Bump Fee、三层原理透视、EN（默认）/ 中文多语言切换、移除内置测试热钱包；并升级为 **Per-Vault `OsRng` 独立密钥 + `Argon2id + AES-256-GCM` 本地密钥库（`~/.woov/keystore.enc` `0600`）+ 签发物理擦除（`zeroize` + `RLIMIT_CORE=0`）+ `.woov` 加密导出/导入与密码修改**，完成 GitHub Actions 跨平台 Release 打包（`x86_64` Linux & `macOS ARM64`）。
-6. **高优先级下一阶段 — WOOV Mobile Guard（M8，设计定稿，待实现）**：
-   - 相比让一次性金库暴露给外部 dApp，解决 **“新建库防忘备份 + 防多台电脑误多开双签”** 优先级远高于远程签名。
-   - 采用 **「电脑持有加密主库 + 手机担任零私钥单活裁判与加密影子备份」** 架构，通过 **单向静态 QR + 6 位 HMAC 确认码** 完成配对（`PAIR`）、建库即自动增量备份（`BACKUP`）、签发单活审批（`APPROVE`）与换机交接（`HANDOVER`），不做批量预备份；完整协议与五大边缘漏洞防御见 [`docs/mobile-guard.md`](mobile-guard.md)。
-   - **关于 CCC Remote Signing（已降级 / 可能取消）**：原设想的 `@ckb-ccc/core` 远程签名扩展已被 Mobile Guard 取代优先级；由于 WOOV 定位于极简低频的抗量子一次性冷储蓄金库，对外暴露 dApp 远程签名交互会显著扩大风险面，后续大概率不再推进该方向。
+   - 在 `apps/wots-vault`（品牌正式定名为 **WOOV — WOTS One-Off Vault**）落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1）、冻结 Witness 持久化的一键 Partial Sighash Bump Fee、三层原理透视、EN（默认）/ 中文多语言切换、移除内置测试热钱包；并升级为 **Per-Vault `OsRng` 独立密钥 + `Argon2id + AES-256-GCM` 本地密钥库（`~/.woov/keystore.enc` `0600`）+ 签发后从本机活跃密钥库删除并 zeroize `sk_seed`（`RLIMIT_CORE=0`）+ `.woov` 加密导出/导入与密码修改**，完成 GitHub Actions 跨平台 Release 打包（`x86_64` Linux & `macOS ARM64`）。
+6. **WOOV Mobile Guard（M8，已完成，`v0.2.3` 起上线，协议 `v: 2`）**：
+   - 相比让一次性金库暴露给外部 dApp，解决 **“新建库防忘备份 + 防多台诚实电脑误操作双签”** 优先级远高于远程签名；M8 已落地 `v: 2` 紧凑二进制 QR 与加密增量 patch / burn tombstone、防复活链上核对隔离、Web Locks 互斥与配额防爆、`device.json` 绑定核对和内置局域网 HTTPS 静态页与入口码，完整协议与边缘场景见 [`docs/mobile-guard.md`](mobile-guard.md)。
+   - **威胁模型边界（P0-3）**：Mobile Guard 是**防误操作与加密影子备份工具**，不是硬件钱包，也不能在 PC 被恶意软件完全控制时充当可靠 2FA（PC `device.json` 持有对称 `pairing_secret`，重配对无需旧手机授权、6 位 APPROVE 无爆破限次、QR 展示字段与摘要未重算绑定）。
+   - **关于 CCC Remote Signing（已降级 / 大概率取消，不属于 M8）**：原设想的 `@ckb-ccc/core` 远程签名扩展已被 Mobile Guard 取代优先级；由于 WOOV 定位于极简低频的抗量子一次性冷储蓄金库，对外暴露 dApp 远程签名交互会显著扩大风险面，后续大概率不再推进该方向。
 7. **远期探索 — 向 XMSS 演进（v3）**：
    - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`；并探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`。
 
@@ -373,10 +377,10 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
   1. **Pudge Testnet / Devnet 与 v2/v1 切换**：自动读取 `deployment/scripts.json`（及编译期内嵌 fallback）中的 `testnet` 与 `devnet` 部署记录，支持自填 Sponsor（BYO Fee Payer）管理与 Pudge Explorer 直链；
   2. **一等公民 Partial Sighash 提费（Bump Fee）**：`WalletState` 在首次签名时持久化冻结的 `witnessLockHex`（293 B / 2,177 B）与 `partialInputs`，支持在 `BURNED` 回执面板中直接更换外部 Sponsor 手续费多次提费重发，**WOTS 密钥全程零二次接触**；
   3. **v1 / v2 Dual Inspector 对比**：新增 `DualChainInspection` 与 16 链字节视图（`ctr` + `SWN=2040`）、67 链 RFC 8391 视图及同摘要对比表；
-  4. **独立加密密钥库与物理销毁**：采用独立随机 `sk_seed`、Rust 后端 `Argon2id + AES-256-GCM` 持久化、签发即时零化擦除与加密 `.woov` 备份导入导出（前端 WebView 零私钥暴露）。
-- **Mobile Guard 协同防多开与自动影子备份（M8，高优先级下一阶段）**：
-  - 核心痛点：每库独立 `OsRng` 随机密钥虽支持物理真擦除，但带来“新建后忘手动备份丢币”与“多台电脑误共用同一 `.woov` 触发双签”两大风险。
-  - 核心方案：**电脑管主库、手机当裁判兼加密影子备份**——手机零密码零明文私钥，仅保存加密增量密文 + `activeDeviceId` / `revision` / `approvedVaults`。交互严格采用 **电脑出单张静态 QR → 手机一扫 → 电脑敲 6 位 HMAC 确认码**（不做批量预备份，穿透一切 VPN/公司内网隔离，也不依赖电脑摄像头），详见 [`docs/mobile-guard.md`](mobile-guard.md)。
+  4. **独立加密密钥库与本机私钥擦除**：采用独立随机 `sk_seed`、Rust 后端 `Argon2id + AES-256-GCM` 持久化、签发后从活跃密钥库删除私钥并在 RAM 中 `zeroize`（配合加密 `.woov` 备份导入导出，前端 WebView 不接触 WOTS 私钥）。
+- **Mobile Guard 协同防误双签与自动影子备份（M8，已完成，协议 `v: 2`）**：
+  - 核心痛点：每库独立 `OsRng` 随机密钥支持本机活跃私钥擦除，但带来“新建后忘手动备份丢币”与“多台电脑误共用同一 `.woov` 触发双签”两大风险。
+  - 核心方案：**电脑管主库、手机保管加密影子备份并做防误操作协同确认**——手机网页端不存解锁密码、只保存加密增量密文 + `activeDeviceId` / `revision` / `approvedVaults`。交互采用 **电脑出单张静态 QR → 手机扫码确认 → 电脑敲 6 位 HMAC 确认码**（具体初始 2 库预建与未配对自动 `backup_confirmed` 语义、LAN HTTPS 入口与威胁模型上限见 [`docs/mobile-guard.md`](mobile-guard.md)）。
 - **已降级 / 可能取消的探索：CCC Remote Signing**：
   - 原先曾参考 [`ckb-devrel/ccc#667`](https://github.com/ckb-devrel/ccc/pull/667) 规划过基于 `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 的远程 dApp 签名（含禁用 `sign_message`、单签熔断、单 Vault 配对三条护栏）。经评估与 WOOV 的“一次一库、低频冷金库”产品定位存在冲突且优先级远低于 Mobile Guard，目前已降级并大概率取消。
 
@@ -384,7 +388,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
 
 ## 6. 待确认的设计权衡（Open Questions）
 
-在进入核心代码实现前，以下几处权衡可按需要随时调整（交易摘要已确定采用 **`CKB_TX_MESSAGE_ALL` / RFC 446**）：
+在进入核心代码实现前，以下几处权衡可按需要随时调整（交易摘要已确定采用 **`CKB_TX_MESSAGE_ALL` 布局 / RFC PR #446 Proposal**，配私有域标签与 SHA-256）：
 
 1. **`CKB_TX_MESSAGE_ALL` 哈希函数：SHA-256 vs BLAKE2b**
    - 当前规范选 **SHA-256**，优点是合约只需一个密码原语（代码最简、RISC-V 体积最小）；若追求与 `shrincs-lock` 及 CKB 生态钱包基础设施完全同构，也可改为 `ckb-hash`（BLAKE2b）。

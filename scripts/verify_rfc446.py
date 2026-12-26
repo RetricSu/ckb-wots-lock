@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent reference calculator for SHA-256 CKB_TX_MESSAGE_ALL (RFC 446).
+"""Independent reference calculator for SHA-256 CKB_TX_MESSAGE_ALL (RFC PR #446 Proposal).
 
 Reads a JSON payload from stdin (or file path arg), independently parses
 Molecule `WitnessArgs` table offsets for the first witness in the script group,

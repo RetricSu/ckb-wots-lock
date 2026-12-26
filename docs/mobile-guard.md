@@ -2,7 +2,7 @@
 
 > 状态：**协议 `v: 2` 已实现并上线桌面端**（兼容解析旧 `v: 1` JSON QR 与旧 JSON patch / JSON tombstone 备份）。
 > 2026 修复要点：单张紧凑二进制二维码、加密二进制增量 patch / burn tombstone、防复活链上核对兜底、本地存储配额防爆与防白屏。实测与跨端互验脚本见 `apps/wots-vault/scripts/verify-guard-v2-qr.mjs`（`pnpm --dir apps/wots-vault verify:guard`）。
-> 核心模式：**双端加密互备，单端授权签名**——电脑持有主密文与本地签名权，手机不碰密码、不解密私钥，同时担任**自动加密影子备份**与**全局唯一单活裁判（Source of Truth）**。
+> 核心定位（校准后）：**电脑持主库 + 手机加密影子备份与防误操作协同确认**——电脑持有主密文、签名执行能力与对称 `pairing_secret`，手机不存解锁密码、只保管加密密文与已批准摘要记录，用于防忘备份与拦截**软件诚实**环境下的人为多机误双签。**Mobile Guard 不是硬件钱包，也不是能抵御“电脑已被恶意软件完全控制”的可靠 2FA（见 §1.3 第 3 条与 `product-security-review.md` P0-3）。**
 
 ---
 
@@ -10,10 +10,12 @@
 
 ### 1.1 为什么传统的“只备份一次”在 WOOV 上会丢币？
 
-传统 HD 钱包用一套静态助记词推导全部未来地址，因此只需备份一次；但 **WOOV** 为了实现真正的**单库隔离**与**签发即物理擦除（True Cryptographic Burn）**，每个一次性保险库均由桌面端 Rust 后端调用 `OsRng` 独立随机生成（见 [`keystore.rs`](../apps/wots-vault/src-tauri/src/keystore.rs)）：
+传统 HD 钱包用一套静态助记词推导全部未来地址，因此只需备份一次；但 **WOOV** 为了实现**单库密钥隔离**与**签发后本机活跃私钥擦除（删除 + RAM `zeroize`）**，每个一次性保险库均由桌面端 Rust 后端调用 `OsRng` 独立随机生成（见 [`keystore.rs`](../apps/wots-vault/src-tauri/src/keystore.rs)）：
 
 - **新建丢币风险**：一旦用户新建了保险库并收款，但忘记手动更新 `.woov` 备份，电脑损坏即永久丢币；
 - **多端双签风险（State Cloning）**：由于 WOTS / `WOTS+C` 属于严格一次性哈希签名，若用户把同一份 `.woov` 备份拷贝到两台电脑并先后对同一保险库签发两笔不同内容（或不同手续费）的交易，攻击者可利用两条暴露的哈希链节点构造第三笔伪造签名盗币；同时两台离线电脑分别新建保险库还会造成版本分叉覆盖。
+
+> **本机擦除的边界（P2-1）**：签发时 `wipe_secret()` 对内存中的 `sk_seed` hex 字符串执行 `zeroize` 并置 `None`，随后用**不变的 `enc_key`**（同一密码与 KDF 参数）重新 AES-GCM 封装并原子 rename 覆盖 `keystore.enc`。这保证了**本机活跃密钥库不再能对该库二次签名**（`burn_record` / `sk_seed` 检查），但**不等于物理介质擦除或 crypto-shredding**：旧 inode 数据块（SSD 磨损均衡）、APFS/Time Machine 快照、先前导出的旧 `.woov` 文件、以及手机上尚未 BURN 同步的 `incrementalPatches` 都可能继续保存旧密文，且可被同一密码派生的密钥解密。链共识保证已花费 OutPoint 不能重花（`DeadCell`），因此旧私钥在地址不复用时无币可偷；真正的残余风险是**地址被二次充值后误用残留私钥再签**或跨设备误用。请妥善处置历史备份并绝不复用已花地址。
 
 ### 1.2 为什么选择“手机裁判 + 影子备份”，而非中心化服务器或纯云盘？
 
@@ -27,25 +29,28 @@
 ### 1.3 架构原则与明确的非目标
 
 1. **职责彻底解耦**：
-   - **电脑（WOOV Desktop）**：主密钥库持有者，负责保存完整 `~/.woov/keystore.enc`（`Argon2id + AES-256-GCM`）、构造交易、WOTS+C 签名与物理擦除 `sk_seed`。
+   - **电脑（WOOV Desktop）**：主密钥库持有者，负责保存完整 `~/.woov/keystore.enc`（`Argon2id + AES-256-GCM`）、构造交易、WOTS+C 签名，并从本机活跃密钥库删除并 `zeroize` `sk_seed`。
    - **手机（WOOV Mobile Guard）**：零密码、零明文私钥。仅存储两份轻量持久化数据：
      1. **加密影子备份**：同步镜像最新 `.woov` 密文或增量 Vault 密文条目（仅几十 KB）；
      2. **单活仲裁状态**：`activeDeviceId`、`revision`、以及已批准清单 `approvedVaults`（`lock_args -> approved_digest`）。
-2. **不做批量预备份（No Batch Pre-Minting）**：
-   - 坚持 **建 1 个 → 备 1 个 → 用 1 个 → 毁 1 个** 的 1:1 极简模型。
+2. **增量 1:1 备份模型（含初始 2 库与未配对模式例外）**：
+   - 目标模型是 **建 1 个 → 备 1 个 → 用 1 个 → 毁 1 个** 的 1:1 增量备份（而非预生成大量密钥）。
+   - **当前代码口径（P1-4）**：`create_new` 初始化时会预建 `v2#0` 与 `v1#0` 两个金库（固定 2 个而非批量预生成，但与字面“零预生成”略有差异）；且**未配对 Guard 的默认模式下，新建库直接写入 `backup_confirmed = true`**，不会触发“先扫 BACKUP 再放行收款地址”的门禁（此时私钥仅在本机与手动导出的 `.woov` 中）。只有**已配对 Guard 且手机确认 BACKUP** 的路径，才保证“地址解锁前手机已落盘加密备份”。
    - `v: 2` 单库加密 patch 明文固定 **65 B**（`sk_seed` + `pub_seed` + `r`），AES-256-GCM 密文 **81 B**；整张 `BACKUP` URI 实测 **284 B（V12-M，65×65 模块）**，单张低密度大格子二维码秒扫，回填 6 位确认码全程约 5 秒。
-3. **安全边界声明（Threat Model Boundary）**：
-   - 本设计防的是**硬件损毁丢币**、**忘记更新备份**与**跨设备误操作双签 / 状态分叉**；
-   - **不防御**攻击者同时窃取电脑端加密 `.woov` 文件与用户高强度密码的场景（一旦同时丢失密文与密码，任何链下本地防呆机制都无法阻止离线破解并直接构造签名）。
+3. **安全边界声明（Threat Model Boundary，P0-3）**：
+   - **能防的**：在**两台电脑前端软件均诚实、由同一诚实用户操作**的前提下，防**硬件损毁丢币**（手机已有加密备份且浏览器存储未被清理）、**忘记手动更新备份**（配对模式下 BACKUP 门生效）、以及**人为跨设备误操作双签 / 状态分叉**。
+   - **不能防恶意软件控制的 PC（不是硬件钱包 / 不是可靠 2FA）**：根本原因是 `pairing_secret` 是对称 HMAC 密钥，且 PC 端 `~/.woov/device.json` 明文持有同一密钥（`0600`）。在已解锁且 `paired == true` 状态下，`begin_pairing` 只拦截 `needs_handover`，因此 PC 侧持有会话或调用权的代码可在不重新输入密码、不经旧手机确认的情况下更换配对秘密；同时 6 位 `APPROVE` 校验没有失败限次、退避或锁定，Lost-Phone 重置所依赖的部分状态参数由调用方自报，APPROVE QR 中的展示字段（地址/金额）也未与 `sighash_digest` 做交易级重算绑定。因此在“PC WebView / Tauri IPC 已被恶意软件控制”的威胁模型下，手机确认可以被绕过或误导（具体代码路径与核验证据见 [`product-security-review.md`](product-security-review.md) P0-3，此处不展开攻击步骤）。
+   - 此外，恢复库链上核对无法证明“旧电脑从未签署过未广播或已被淘汰的交易”，`confirm_restored_vaults_chain_status` 的一次用户点击仍存在跨机双签残余风险。
+   - **核验边界**：上述路径均经当前源码静态核实，但未在打包后的 `.app` 内动态注入绕过脚本，也未实测 IPC 爆破吞吐耗时。要真正抵御 PC 完全失陷，需要独立硬件/安全芯片保管非对称私钥并在签名设备本地重算交易摘要。
 
 ---
 
 ## 2. 传输协议：单向静态 QR + 6 位 HMAC 确认码
 
-为彻底消除局域网直连（VPN TUN 模式、公司 Wi-Fi AP 隔离、电脑插网线 + 手机走 5G）与电脑摄像头反光难扫的体验问题，本协议**只采用单一物理通道**：
+为彻底消除局域网直连（VPN TUN 模式、公司 Wi-Fi AP 隔离、电脑插网线 + 手机走 5G）与电脑摄像头反光难扫的体验问题，业务确认码与增量同步**以“扫码 + 手输 6 位码”这一光学/人工通道为主**（基座 `.woov` 首次同步可另走手动文件传输或配对窗口内的局域网 HTTPS）：
 
 - **PC → 手机**：电脑展示低密度**单张静态二维码**，手机扫一次；
-- **手机 → PC**：手机本地计算并显示 **6 位数字确认码**，用户在电脑键盘输入确认（类似 2FA 动态口令，台式机无摄像头亦可使用）。
+- **手机 → PC**：手机本地计算并显示 **6 位数字确认码**，用户在电脑键盘输入确认（体验上类似 2FA 口令输入，台式机无摄像头亦可使用；**仅交互类比，不代表密码学上独立的第二因子**，见 §1.3）。
 
 ### 2.1 配对密钥与 HMAC 确认码计算
 
@@ -59,7 +64,7 @@ tag = HMAC-SHA256(
 code_6 = uint32_be(tag[0..4]) % 1_000_000   // 格式化为 6 位十进制（补前导零）
 ```
 
-> 关键性质：6 位确认码虽然只有 6 位数字，但每次只对应**当前屏幕上这唯一一笔请求**；因为攻击者没有 `pairing_secret` 且电脑界面不无限重放不同请求，该短码足以提供可靠的抗手滑与设备身份绑定，同时免除了反向扫屏幕的硬件门槛。
+> 关键性质：6 位码本质是**共享对称密钥 `pairing_secret` 下的请求一致性核对与抗手滑确认**：手机与电脑各自基于该共享密钥和请求上下文算出短码，用于让用户核对“当前确认的是哪一笔请求”，并提供基本的主机标识绑定。它的码空间只有 1,000,000（6 位数字），安全性完全依赖共享密钥的保密性与验证端的限次/会话约束——而当前实现既把同一密钥明文放在 PC 端，又没有失败限次，所以它不构成独立于 PC 的第二认证因子。
 
 ### 2.2 五大交互流程（v2 实测与协议细则）
 
@@ -69,13 +74,15 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 
 `QRCode.create(uri, { errorCorrectionLevel: "M" })` 实测（脚本 `verify-guard-v2-qr.mjs` 输出 52 组生产 Rust 参数组合）：
 
-| Action | URI 字节数 | QR 版本（EC-M） | 模块数 | 桌面渲染 `size`（内层 SVG） | 模块 CSS px | `jsQR` 单码解码（1–4 ppm / 2x SVG） |
+| Action | URI 字节数 | QR 版本（EC-M） | 模块数 | 桌面 App `size`（内层 SVG 宽） | 模块 CSS px（含静区） | `jsQR` 单码解码（1–4 ppm / 2x SVG） |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `PAIR`（普通 / 64 ASCII 名 / 64 CJK 名） | 196–424 | V10–V16 | 57–81 | 356（330px） | 3.88–5.41 | 全部 100% 通过 |
-| `BACKUP`（v2/v1、多 index 位数） | **284** | **V12-M** | **65×65** | 356（330px） | **4.78** | 全部 100% 通过 |
+| `PAIR`（普通 / 64 ASCII 名 / 64 CJK 名） | 196–424 | V10–V16 | 57–81 | 324（298px） | 3.51–4.89 | 全部 100% 通过 |
+| `BACKUP`（v2/v1、多 index 位数） | **284** | **V12-M** | **65×65** | 324（298px） | **4.32** | 全部 100% 通过 |
 | `APPROVE`（97/45 字符地址、All/Partial、大额/小额） | 259–345 | V12–V14 | 65–73 | 336（310px） | **4.03–4.49** | 全部 100% 通过 |
-| `BURN`（v2/v1 × All/Partial，1/2/4 `partialInputs`） | **244** | **V11-M** | **61×61** | 356（330px） | **5.08** | 全部 100% 通过 |
-| `HANDOVER` | 199–256 | V10–V12 | 57–65 | 356（330px） | 4.78–5.41 | 全部 100% 通过 |
+| `BURN`（v2/v1 × All/Partial，1/2/4 `partialInputs`） | **244** | **V11-M** | **61×61** | 324（298px） | **4.58** | 全部 100% 通过 |
+| `HANDOVER` | 199–256 | V10–V12 | 57–65 | 324（298px） | 4.32–4.89 | 全部 100% 通过 |
+
+> 尺寸口径：`App.tsx` 当前给 `guardModal`（PAIR/BACKUP/BURN/HANDOVER）传 `size={324}`，给发送确认 `APPROVE` 传 `size={336}`；`.qr-frame` 为 border-box（12px padding + 1px border 各侧），内层 SVG 宽 = `size − 26`，单模块 CSS px = 内层宽 / (`count` + 4)（`quiet = 2` 两侧静区）。注：测试向量脚本 `guard_v2_vectors.rs` 里附带的合成参考字段 `render_size` 写的是 `356`（脚本据此算出 330px 内层宽），与 `App.tsx` 实际渲染 prop `324` 不一致；表中已按 `App.tsx` 真实渲染尺寸校准，URI 字节数、QR 版本、模块数与解码通过率来自脚本实测、不受影响。
 
 - 协议版本处理：`parseGuardUri` / `decode_guard_uri` 支持解析 `v: 2` 二进制与旧 `v: 1` JSON；遇到不支持版本（如 JSON `v: 99` 或二进制首字节 `0x03`）返回清晰报错（含版本号），不 panic、不白屏。
 - `QrCodeBox` 对 `QRCode.create` 使用 `try/catch` 并外加 React `ErrorBoundary`；即使传入超容字符串也只渲染带「复制 URI」按钮的错误卡片，不会白屏。SVG `quiet = 2` 叠加 `.qr-frame` 12px 白底内边距，总静区 ≥ 4 模块。
@@ -127,13 +134,13 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 - **内置局域网 HTTPS 服务（默认，无需用户自己部署）**：桌面端启动时自动启动 `src-tauri/src/lan_server.rs` 中的轻量 HTTPS 服务（`rcgen` 本地自签 ECDSA P-256 证书 + `rustls` `ring` provider，不依赖外部 openssl 进程），绑定 `0.0.0.0` 的固定优选端口 `17820–17829`（避开系统临时端口段，保证重启后 origin 尽量不变，手机 `localStorage` 得以保留；全占用时才回退临时端口）。服务只从编译期嵌入二进制的 `dist/`（`build.rs` 生成 `EMBEDDED_GUARD_ASSETS`）返回静态文件（仅 GET/HEAD，`Cache-Control: no-store`，`X-Content-Type-Options: nosniff`，`Cross-Origin-Resource-Policy: same-origin`、无 CORS 头，限制 16 KiB 请求头与 32 并发连接），不暴露任何密钥接口或 Tauri IPC。
 - **局域网入口二维码**：设置页 Mobile Guard 卡片直接展示局域网入口二维码与可复制/可编辑的 `https://<局域网IP>:<端口>/?mode=guard` 地址（多网卡/VPN 时可点击候选 IP 切换或手动修改），各业务弹窗（PAIR/BACKUP/BURN/HANDOVER）内也有可展开的「局域网入口码」。用户用手机自带相机扫这个 `https://` 入口码即可直接跳转到手机网页端，再在网页内扫业务二维码。
 - **为什么局域网也走自签 HTTPS 而非普通 `http://192.168.x.x`**：普通局域网 HTTP 不是安全上下文，浏览器会同时禁用摄像头 `getUserMedia`、WebCrypto `crypto.subtle` 和 Web Locks `navigator.locks`（本协议 fail-closed 要求无 Web Locks 绝不写入/发码）。自签 HTTPS 首次打开时手机浏览器会出现证书提示，用户点「高级 → 继续前往」（iOS Safari「显示详细信息 → 访问此网站」）后即进入完整安全上下文（已在桌面 Chrome 实测绕过自签提示后 `isSecureContext === true`、`crypto.subtle`/`navigator.locks`/`getUserMedia` 全部可用）。证书私钥持久化在 `~/.woov/guard-lan-key.pem`（`0600`），证书有效期 365 天（含当前局域网 IPv4 SAN，重启时重签以适应 DHCP IP 变化）。介意自签提示或需跨网络/异地使用时，仍可在「高级选项：使用外部 HTTPS 托管地址」把 `dist/` 放到任意公网 HTTPS 托管（GitHub Pages / Cloudflare Pages / Vercel 等）使用。
-- **局域网基座 `.woov` 自动获取的安全门控**：`/guard-pair-base.json` 仅在桌面端执行 `begin_guard_pairing` 后、尚未 `confirm_guard_pairing` 成功（或锁定密钥库 / Lost Phone 重置）时返回内容，其余时刻返回 `404`。返回的是 `Argon2id + AES-256-GCM` 已加密信封（与手动导出的 `.woov` 完全一致），且手机必须本地核对 SHA-256 `keystore_digest` 与 `kdfSaltB64` 与 PAIR 二维码内字段一致才会采用；无 CORS 头阻止其他网站跨源读取。
+- **局域网基座 `.woov` 自动获取的安全门控**：`/guard-pair-base.json` 在桌面端执行 `begin_guard_pairing` 后挂载到内存中的 LAN 服务；当前代码中清除它的时机是 `confirm_guard_pairing` 成功、`lock_keystore`、成功的 `import_encrypted_backup`（失败导入保留）或 `reset_guard_for_lost_phone`（`lib.rs` 中 `lan.clear_pair_base()` 调用点）。**注意**：仅关闭/取消配对弹窗不会清除该文件，也没有独立 TTL 倒计时——若用户一直开着解锁会话不确认配对，加密基座会持续挂在局域网直到上述清除事件或桌面进程退出（LAN 服务状态在内存中）。返回的是 `Argon2id + AES-256-GCM` 已加密信封（与手动导出的 `.woov` 完全一致），且手机必须本地核对 SHA-256 `keystore_digest` 与 `kdfSaltB64` 与 PAIR 二维码内字段一致才会采用；无 CORS 头阻止其他网站跨源读取，但同局域网直接下载密文的访问者不受 CORS 约束，只能依靠密码 KDF 强度保护机密性。
 - **手机 `localStorage` 与 origin 绑定提示**：浏览器存储按 `scheme://host:port` 隔离；若局域网 IP 因 DHCP 变化或端口回退改变，新地址下的页面会是全新存储，需要重新 `PAIR`（或用之前导出的 `.woov` 影子备份/裁判状态 JSON 恢复）。因此仍建议定期在手机上「保存 .woov 影子备份」和「导出裁判状态」。
 - **手机 `localStorage` 配额防爆（5 MiB 硬顶）**：
   - `persistState` 使用不抛异常的 `tryPersistMobileGuardState`，捕获 `QuotaExceededError` 等写入错误：**写失败绝不更新内存状态、绝不展示 6 位确认码**，并显示常驻红色告警卡片与一键「导出裁判状态 JSON」「保存 .woov 影子备份」自救按钮。
   - **所有写入共用 Web Locks 跨标签互斥锁（缺锁即 fail-closed）**：`withMobileGuardStateLock`（`navigator.locks` 排他锁 `woov-mobile-guard-state-lock-v1`，与安全上下文 WebCrypto 同可用域）包裹所有 `MobileGuardApp` 状态写入与 `commitAtomic` 提交。当浏览器不提供 `navigator.locks` 时直接抛错并拒绝执行任何写入/发码回调；所有非空 6 位码展示路径（含重扫幂等自动重显）都在该锁内执行，无锁浏览器重扫已批准 QR 也只显示存储错误横幅而不显示确认码（UI 提示需支持 Web Locks 的现代浏览器或先用「导出裁判状态」自救）；锁内同步从 `localStorage` 重读最新状态 → mutator 冲突检查/合并 → `setItem` 落盘 → 更新 React 状态并计算 6 位码，全程互斥。保存 `.woov` 影子备份只更新 `unsavedChanges/lastSavedAtUnix` 保存标记，绝不覆盖另一标签页刚写入的 `approvedVaults`/patch；并监听 `storage` 事件实时同步其他标签页变更。已有真实双 Chrome 标签并发验收脚本 `pnpm verify:guard-tabs`。 **TOCTOU 绑定一致性**：`BACKUP`/`APPROVE`/`BURN` 的 HMAC 验签、`cur` 绑定检查、冲突检查、落盘和 6 位码计算全部在同一个 Web Lock 任务内完成并共用锁内同一个 `cur.pairingSecretHex`（锁内多次检查 `scanId` 有效性），并发重配对换盐换密钥要么发生在锁前使旧 HMAC 失败，要么在锁后由重配对清理旧盐 patches，绝不混盐；独立「附加基础 `.woov`」在锁内拒绝与当前 `kdfSaltB64` 不一致的文件（换盐必须走 PAIR 流程）。
   - 页面显示当前估算存储占用（`~X.XX / 5.00 MiB`），超过 **3.5 MiB** 提前预警引导导出；紧凑 v2 回执使 `publicBurnReceipts` 单条 JSON 从约 2.2–4.2 KB 降到 **< 1 KB**（实测整态在 WebKit 5 MiB 配额下：备份+批准稳态可容纳约 **5,600 库**，完整 BURN 同步后约 **4,150 库**，较旧实现 ~1,907 提升约 2.2 倍）。
-  - PC 端 `mark_burn_synced_to_guard` 在确认已广播且手机已同步后清理 `prepared_tx_json`，减缓 PC `.woov` 长期增长。
+  - PC 端 BURN 回执 QR 生成（`get_burn_receipt_qr`）与 BURN 确认同步（`confirm_burn_receipt_sync`）在 Rust 中只检查 `record.broadcast_completed` 布尔标志（`lib.rs`），**不做实时链上 committed 核验**；`mark_burn_synced_to_guard` 同样在 `broadcast_completed` 为真时把 `prepared_tx_json = None` 清掉以减缓 PC `.woov` 增长。由于前端在交易仍 `pending` 时也会把该标志写成 `true`（P0-2），此处清理**不代表交易已验证上链**，可能连带删掉重推所需的未签名交易原文。
 
 ---
 
@@ -146,19 +153,18 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 
 #### 流程 B：新建保险库与自动影子备份（`BACKUP`）
 1. 用户点击「新建一次性保险库」，电脑本地用 `OsRng` 生成独立随机密钥，构造待备份条目（加密二进制增量 patch，AES-GCM 密文 81 B，整张 BACKUP URI 284 B）。
-2. **锁定态展示二维码**：在手机尚未确认备份收到前，**电脑暂不开放该 Vault 的收款地址复制与收款展示**（状态标记为 `PENDING_BACKUP`），屏幕上直接弹出该 Vault 的单张静态二维码（`deviceId`, `revision`, `lock_args`, `vault_entry_cipher_b64`, `content_hash`）。
+2. **锁定态展示二维码（已配对模式）**：在手机尚未确认备份收到前，**电脑暂不开放该 Vault 的收款地址复制与收款展示**（`backup_confirmed == false`），屏幕上直接弹出该 Vault 的单张静态二维码（`deviceId`, `revision`, `lock_args`, `vault_entry_cipher_b64`/`patch_cipher`, `contentHash`）。
 3. 手机扫码：校验 `deviceId == activeDeviceId`，以 `lock_args` 为主键幂等写入本地加密影子备份库并更新 `revision`，在屏幕显示 `domain = "BACKUP"` 对应的 6 位确认码。
 4. 用户在电脑敲入 6 位确认码并校验通过 → 电脑把该 Vault 标记为 `BACKED_UP` 并开放收款地址。
-   - **效果**：只要用户能看到并复制该地址去收钱，手机端就**百分百已经落盘了它的加密备份**，彻底根治“新建打钱忘备份”。
+   - **效果（已配对模式）**：当且仅当 Mobile Guard 已配对、该库通过 `BACKUP` 确认把 `backup_confirmed` 置为 `true` 时，用户看到并复制地址去收钱即代表手机浏览器 `localStorage` 已落盘对应加密 patch。**未配对默认模式下此门自动放行（P1-4）**，手机端并无备份；且手机 `localStorage` 仍受 iOS ITP / 清站点数据风险影响，必须定期手动导出影子 `.woov` 文件。
 
-#### 流程 C：签发审批与物理擦除（`APPROVE` + 烧毁同步）
-1. 用户在电脑填好转账交易并发起 Sweep，电脑生成预签摘要 `sighash_digest`，展示审批二维码：`woov://guard/approve?...`（含 `deviceId`、`lock_args`、`variant`、`sighash_digest`、`sighash_mode`、`recipient_short`、`amount_shannons`、`fee_shannons`）。
-2. 手机扫码核对两项硬条件：
-   - ① `deviceId == activeDeviceId`（拦截非活跃旧电脑）；
-   - ② 检查 `approvedVaults[lock_args]`（详见 §3.1 幂等规则：未批准过则放行；已批准过**不同** `sighash_digest` 则**直接红牌拦截**，提示双签危险）。
+#### 流程 C：签发审批与本机私钥擦除（`APPROVE` + 烧毁同步）
+1. 用户在电脑填好转账交易并发起 Sweep，电脑生成预签摘要 `sighash_digest`，展示审批二维码：`woov://guard/approve?...`（含 `deviceId`、`lock_args`、`variant`、`sighash_digest`、`sighash_mode`、`amount_shannons`、`fee_shannons`、`destination` 及 `auth_tag`）。
+2. 手机扫码核对 `deviceId == activeDeviceId` 与 `approvedVaults` 幂等/冲突规则（见下文「漏洞 1」的幂等规则与 §2.2.2 表），并检查 QR `auth_tag`。**注意**：界面展示的收款人与金额来自 QR 文本字段，手机不会从交易重算摘要核对它们（P0-3）。
 3. 手机界面展示清晰的交易要素供用户核对，用户点击「批准签发」，手机立刻持久化记录 `approvedVaults[lock_args] = sighash_digest`，并展示 `domain = "APPROVE"` 的 6 位确认码。
-4. 用户在电脑输入 6 位确认码校验通过后，电脑按 §3.1 顺序执行：**WOTS 签名 → 完整已签交易落盘 → 物理擦除 `sk_seed` → 广播交易**。
-5. （推荐收尾）签名广播后，电脑弹出轻量的**烧毁回执二维码**（含 `lock_args`、`tx_hash`、已擦除的 `burn_record`），手机顺手一扫即可把手机影子备份里对应的 `sk_seed_hex` 一并抹除并记入已归档记录（即使当时漏扫，也不影响防双签，因为 `approvedVaults` 已在步骤 3 永久锁死该 `lock_args`）。
+4. 用户在电脑输入 6 位确认码校验通过后，电脑按当前代码执行（`sign_once_and_burn_with_meta`）：内存签名并自验 → 构造 `burn_record`（含 `witness_lock_hex`、`prepared_tx_json`）与 `entry.wipe_secret()`（`sk_seed` zeroize 并置 `None`）→ **一次性原子写盘 + `fsync`（文件与目录）** 提交擦除后密钥库与冻结重推材料 → 返回前端组装并广播 witness。
+   - **当前未修复的 P0-2 时序缺口**：链上脚本预检（`estimateCycles`）发生在**擦私钥之后**（且 `finalizeAndBroadcastSweep` 会吞掉 `estimateCycles` 异常继续 `sendTransaction`）；同时 `App.tsx` 在确认轮询返回 `pending` 时也写入 `markBroadcastCompleted: true` 并弹出 BURN 同步二维码。若交易卡在低费率内存池后被淘汰，完成 BURN 同步会删掉 PC 冻结重推所需信息与手机私钥 patch，导致永久锁币。**在交易确认上链（committed）前，切勿执行 BURN 同步或删除旧备份。**
+5. （链上确认后推荐收尾）电脑弹出轻量的**烧毁回执二维码**（v2 紧凑 URI 实测约 244 B），手机扫完确认后会从 `incrementalPatches` 中删除该库 patch 并写入加密 burn tombstone 回执（`approvedVaults` 与 tombstone 仍防止手机侧复活私钥）。这只能清理当前手机存储中的活跃 patch，**不会抹除用户先前手动导出的 `.woov` 文件、系统快照或其他未同步设备上的旧副本**。
 
 #### 流程 D：换电脑 / 电脑损毁全量恢复（`HANDOVER`）
 当历史 Vault 积累较多（例如 50 个 Vault ≈ 15 KB），全量 `.woov` 超过单张静态二维码舒适容量时：
@@ -175,27 +181,26 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 
 - **风险**：手机在步骤 3 批准并锁定 `lock_args` 后，电脑在签名刚完成、正准备广播时断电或 RPC 超时。若电脑没保存已签交易而直接把密钥擦除，资金被锁死；若电脑没擦除密钥并尝试用新 `fee` 重签，手机因已锁定该 `lock_args` 会拒绝（若硬放行则构成 WOTS 双签）。
 - **防御补丁**：
-  1. **电脑严格四步写顺序**：
+  1. **当前代码实际写顺序**（`sign_once_and_burn_with_meta`，单次原子落盘提交而非两次分开 fsync）：
      ```text
-     (1) Rust 签名得到 292B witness
-      -> (2) 将完整已签 Transaction + witness 原子 fsync 写入 pending_broadcast 状态
-      -> (3) 擦除内存与 keystore.enc 中的 sk_seed
-      -> (4) 广播交易
+     (1) Rust 内存签名并自验，构造 burn_record（witness_lock_hex + prepared_tx_json）
+      -> (2) 同批执行 entry.wipe_secret()（zeroize + None），将“无私钥条目 + burn_record”一次性原子 rename 并 fsync
+      -> (3) 返回 witness_lock_hex 给前端，拼入交易并广播（Retry 时用 unsignedTxBytesHex + witness_lock_hex 重组原交易）
      ```
-     若步骤 4 因网络/RPC 失败，重启后只需按原封不动的已签交易重推广播，**绝不触发二次签名**。
+     这样正常落盘成功后，本地既不会留下可重签的活跃私钥，也保留了原样重推材料（`unsignedTxBytesHex` 与冻结 `witness_lock_hex`）。但需注意 P0-2 两处代码现实：① 链上脚本预检在该落盘之后才发生；② `waitForTxCommitted` 超时返回 `pending` 时前端也会写 `broadcast_completed: true` 并触发 BURN QR，且 `getTxStatus` 使用带内存缓存的 `client.getTransaction`，交易被淘汰后可能仍读到缓存 `sent`。因此“已上链”不能只看 `broadcast_completed` 标志。
   2. **手机按 `(lock_args -> approved_digest)` 幂等**：
      若电脑在步骤 1 前意外重启导致没拿到签名、用户重新发起**收款人/输入/手续费完全一致**的同一笔请求（`sighash_digest` 逐字节相等），手机检测到 `approvedVaults[lock_args] == incoming_digest` 时允许重新展示同一组 `APPROVE` 确认码；只要 `sighash_digest` 有一比特不同，立即红牌封死。
 
 ### 漏洞 2：纯通道切换对现实网络环境的兼容性
 
 - **结论**：放弃容易在 VPN / 企业 Wi-Fi AP 隔离 / 跨网段下频繁失灵的局域网 HTTP 通道，直接把 **“单向静态 QR + 6 位 HMAC 确认码”** 作为日常唯一通道，仅在低频“换机全量恢复”时辅以系统级 `.woov` 文件传输。
-- **效果**：100% 无视一切代理、防火墙与断网环境，桌面端无需监听任何本地网络端口。
+- **效果**：业务确认数据（`PAIR`/`BACKUP`/`APPROVE`/`BURN`/`HANDOVER` 密文与 6 位码）不依赖局域网直连，不受业务端口代理干扰，也不依赖电脑摄像头。但需注意 **PR #4 之后桌面端确实默认监听了局域网端口**（内置自签 HTTPS `0.0.0.0:17820–17829`，见 §2.2.6 与 `lan-guard-security-review.md`）：它只用于给手机下发静态网页与配对窗口期的加密基座 `.woov`，不接收业务签名 IPC。若手机每次冷启动网页都要从该 LAN 地址实时拉取（`Cache-Control: no-store`、无 Service Worker 离线缓存），切 5G / AP 隔离 / VPN TUN 时网页本身可能打不开；外部 HTTPS 托管或保留已打开标签可缓解网页分发问题，但业务码确认仍只走二维码。
 
 ### 漏洞 3：PWA / 手机浏览器存储被系统静默清理（iOS ITP）
 
 - **风险**：iOS Safari 对普通网页有 7 天不访问清空 `IndexedDB` 的回收机制（ITP）；即便添加到主屏幕，手机空间紧张时缓存依然存在被系统清理风险。若手机扛“加密影子备份”责任，绝对不能单押浏览器缓存。
 - **防御补丁**：
-  1. **正式形态使用原生 App 沙盒**：复用本仓库已有的 Rust / Tauri v2 技术栈（`Tauri v2 Mobile`），把影子备份写入原生 App 持久化文件沙盒（受系统加密备份保护）；
+  1. **正式形态使用原生 App 沙盒（尚未落地的规划，非当前实现）**：复用本仓库已有的 Rust / Tauri v2 技术栈（`Tauri v2 Mobile`），把影子备份写入原生 App 持久化文件沙盒。**当前线上实现仍是浏览器网页 `localStorage`**（非原生 App 沙盒，无 iOS 原生文件保护）。
   2. **若早期做轻量验证**：每次增量备份同步后，必须引导/触发一次系统「存储到文件 / iCloud Drive」导出 `.woov`，绝不依赖易失浏览器存储作为唯一副本。
 
 ### 漏洞 4：手机摔坏换新机时的「幽灵主库（Zombie PC）」误绑定
@@ -218,7 +223,7 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 
 | 场景 | 会不会丢币 | 恢复 / 处理方式 |
 | :--- | :---: | :--- |
-| **电脑摔坏 / 硬盘报废** | **不会** | 手机把最新 `.woov` 分享给新电脑 → 输原密码解锁 → 扫一次 `HANDOVER` 码完成主设备交接（5 分钟前刚建的库也完好无损） |
-| **手机摔坏 / 丢失** | **不会** | 私钥一直在电脑本地主库；换新手机后在主力电脑核对 `deviceName / revision` 与链上历史后重新 `PAIR` 绑定，捡到旧手机的人没有密码无法解密密文 |
-| **两台电脑误多开同时使用** | **不会双签** | 手机只认唯一 `activeDeviceId` 且对每个 `lock_args` 仅批准一次 `sighash_digest`，旧电脑请求直接被拒 |
-| **电脑与手机同一天同时毁坏** | 极端唯一风险 | 建议用户定期或重要入金后把 `.woov` 密文（本身已是 `Argon2id + AES-256-GCM`）在 NAS / U 盘 / 加密云盘多留一份冷备，密码单独保管 |
+| **电脑摔坏 / 硬盘报废** | **仅当手机存有覆盖该库的有效备份且未丢失时不会** | 需手机已在该库 `BACKUP` 确认时保存对应 `incrementalPatches`（或 `.woov` 基座已含该库）且 `localStorage` 未被清理，或用户已导出影子 `.woov` 文件：手机导出最新 `.woov` → 传给新电脑导入并输原密码解锁 → 走 `HANDOVER` 交接。若库建于未配对模式、或手机存储已被 ITP 清理且从未导出文件，仍会永久丢币 |
+| **手机摔坏 / 丢失** | **电脑主库完好时可恢复** | 私钥在电脑本地主库时，可在核对 `deviceName / revision` 与链上历史后重新 `PAIR` 绑定新手机（捡到旧手机的人没有密码难以离线解密密文，但密码仅 8 位起步时仍需防离线爆破）；若随后电脑也损毁且唯一备份随旧手机丢失，同样丢币 |
+| **两台电脑误多开同时使用** | **软件诚实、手机 `localStorage` 完好时不会双签** | 手机只认唯一 `activeDeviceId` 且对每个 `lock_args` 仅批准一次 `sighash_digest`，拒绝另一台电脑的旧状态请求（但若两台电脑各自独立重配对劫持或共享明文 `pairing_secret` 被控，不在此保障内，见 §1.3） |
+| **电脑与手机同一天同时毁坏** | 若无第三方冷备则丢币 | 建议用户定期或重要入金后把 `.woov` 密文（本身已是 `Argon2id + AES-256-GCM`）在 NAS / U 盘 / 加密云盘多留一份冷备，密码单独保管 |
