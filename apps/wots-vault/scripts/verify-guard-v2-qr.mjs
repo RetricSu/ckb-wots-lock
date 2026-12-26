@@ -177,7 +177,7 @@ const pinnedExpected = {
   pair: { code6: "634346" },
   backup: { code6: "302637", tag: "0x91cc148aa8688ffb0db8003fce697a165770aa7e4e4a4700f72ba27274a015a5" },
   approve: { code6: "564955", tag: "0x33cf0d87bf11aa7c982be735b3f68a8042c2ed95043b4b5d6e7d36a33932f0e6" },
-  burn: { code6: "123428", tag: "0xcf1235324c404efd52ce70086253608f96ce73ec3287e2d826829cc14eabf497" },
+  burn: { code6: "123428", tag: "0xcb030d2c98dc45fb42f6e9457014bf1e11340524e48c421bffcf2e1697970def" },
   handover: { code6: "907623" },
 };
 for (const p of parityUris) {
@@ -380,13 +380,15 @@ const previewMock = await viteServer.ssrLoadModule("/src/previewMock.ts");
       destination: DEST_97(), cycles: 1000, witnessBytes: 293, signedAtUnix: Math.floor(Date.now() / 1000),
       variant: "wots-c", sighashMode: "partial", witnessLockHex: null, ctr: 10, bumpCount: 0,
       lastFeeShannons: 2000, partialInputs: [], partialOutputShannons: "10000000000",
-      burnSyncedToGuard: false, preparedTxJson: null, broadcastCompleted: true,
+      burnSyncedToGuard: false, preparedTxJson: null, lifecycle: "confirmed_on_chain", broadcastCompleted: true,
     },
   };
   const burnSess = await previewMock.previewBuildBurnQr(pairedSt, burnedVault);
   QRCode.create(burnSess.uri, { errorCorrectionLevel: "M" });
   const parsedBurn = await parseGuardUri(burnSess.uri);
   assert.equal(await verifyQrAuthTagHex(pairedSt.activePairingSecretHex, buildBurnQrAuthMessage(parsedBurn.payload), parsedBurn.payload.authTagHex), true);
+  assert.equal(parsedBurn.payload.confirmedOnChain, true);
+  assert.equal(proto.isBurnReceiptConfirmedOnChain(parsedBurn.payload), true);
 
   const { session: handoverSess } = await previewMock.previewBeginHandover(pairedSt);
   QRCode.create(handoverSess.uri, { errorCorrectionLevel: "M" });
@@ -402,6 +404,41 @@ function DEST_97() {
 // ---------------------------------------------------------------------------
 // 2. QRCode.create (EC level M) capacity & module density checks
 // ---------------------------------------------------------------------------
+// BURN flag 0x08 gate: legacy 0x04-only and forged flag flips must fail closed.
+{
+  const burnCase = rustData.qr_cases.find((c) => c.action === "burn");
+  const parsed = await parseGuardUri(burnCase.uri);
+  const secret = burnCase.pairing_secret_hex;
+  assert.equal(proto.isBurnReceiptConfirmedOnChain(parsed.payload), true);
+  assert.equal(await verifyQrAuthTagHex(secret, buildBurnQrAuthMessage(parsed.payload), parsed.payload.authTagHex), true);
+
+  // Strip 0x08 and re-sign with the real pairing secret (simulates an old buggy desktop
+  // that truthfully authenticated a broadcast-only receipt): phone gate MUST still reject.
+  const legacyBody = {
+    ...parsed.payload,
+    confirmedOnChain: false,
+    burnRecord: { ...parsed.payload.burnRecord, lifecycle: "rpc_accepted_pending", broadcastCompleted: true },
+  };
+  legacyBody.authTagHex = await computeQrAuthTagHex(secret, buildBurnQrAuthMessage(legacyBody));
+  const legacyParsed = await parseGuardUri(proto.encodeGuardUri("burn", legacyBody));
+  assert.equal(legacyParsed.payload.burnRecord.broadcastCompleted, true);
+  assert.equal(await verifyQrAuthTagHex(secret, buildBurnQrAuthMessage(legacyParsed.payload), legacyParsed.payload.authTagHex), true);
+  assert.equal(proto.isBurnReceiptConfirmedOnChain(legacyParsed.payload), false);
+
+  // Raw 1-bit flip of flag 0x08 in the original authenticated URI fails HMAC verification.
+  const raw = Buffer.from(burnCase.uri.split("p=")[1], "base64url");
+  // flags byte sits after 2-byte header + 17-byte deviceId + 8-byte rev = index 27
+  const flagsOffset = 2 + 17 + 8;
+  assert.equal(raw[flagsOffset] & 0x08, 0x08);
+  raw[flagsOffset] ^= 0x08;
+  const tamperedUri = `woov://guard/burn?p=${raw.toString("base64url")}`;
+  const tampered = await parseGuardUri(tamperedUri);
+  assert.equal(proto.isBurnReceiptConfirmedOnChain(tampered.payload), false);
+  assert.equal(await verifyQrAuthTagHex(secret, buildBurnQrAuthMessage(tampered.payload), tampered.payload.authTagHex), false);
+  assert.equal(proto.isBurnReceiptConfirmedOnChain({ v: 1, burnRecord: { broadcastCompleted: true } }), false);
+  console.log("PASS: BURN 0x08 confirmation gate rejects authenticated legacy 0x04-only, bit-flip, and v1 receipts.");
+}
+
 console.log("\n=== 2. Real QRCode.create(..., { errorCorrectionLevel: 'M' }) density ===");
 const qrRows = [];
 const models = new Map();
@@ -863,6 +900,7 @@ const sf = rustData.shadow_fixture;
       assert.equal(parsedBurn.action, "burn");
       const p = parsedBurn.payload;
       assert.equal(p.burnRecord.broadcastCompleted, true);
+      assert.equal(proto.isBurnReceiptConfirmedOnChain(p), true, "BURN QR must carry authenticated 0x08 confirmation flag");
       assert.equal(await verifyQrAuthTagHex(sf.pairing_secret_hex, buildBurnQrAuthMessage(p), p.authTagHex), true);
       const burnCode = await computeGuardCode6(sf.pairing_secret_hex, "BURN", p.deviceId, p.lockArgsHex, p.burnRecord.txHash);
       assert.match(burnCode, /^\d{6}$/);

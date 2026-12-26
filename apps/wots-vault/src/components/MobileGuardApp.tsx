@@ -35,6 +35,7 @@ import {
   createEmptyMobileGuardState,
   estimateMobileGuardStateBytes,
   formatGuardCode6,
+  isBurnReceiptConfirmedOnChain,
   loadMobileGuardState,
   MOBILE_GUARD_STORAGE_KEY,
   parseGuardUri,
@@ -882,7 +883,7 @@ export function MobileGuardApp() {
   const handleConfirmBurn = async () => {
     if (pendingScan?.action !== "burn" || scanAuthFailed) return;
     const p = pendingScan.payload;
-    if (p.burnRecord.broadcastCompleted !== true) return;
+    if (!isBurnReceiptConfirmedOnChain(p)) return;
     const myScanId = scanIdRef.current;
     const key = p.lockArgsHex.toLowerCase();
 
@@ -931,6 +932,7 @@ export function MobileGuardApp() {
                 partialInputs: [],
                 partialOutputShannons: null,
                 burnSyncedToGuard: true,
+                lifecycle: "guard_burn_archived" as const,
                 broadcastCompleted: true,
               },
             }
@@ -947,6 +949,7 @@ export function MobileGuardApp() {
               burnRecord: {
                 ...p.burnRecord,
                 burnSyncedToGuard: true,
+                lifecycle: "guard_burn_archived" as const,
                 broadcastCompleted: true,
               },
             };
@@ -1772,7 +1775,7 @@ export function MobileGuardApp() {
             {pendingScan.action === "burn" && (() => {
               const p = pendingScan.payload;
               const inactiveBlock = !guardState.paired || p.deviceId !== guardState.activeDeviceId;
-              const unbroadcastBlock = !inactiveBlock && !scanAuthFailed && p.burnRecord.broadcastCompleted !== true;
+              const unbroadcastBlock = !inactiveBlock && !scanAuthFailed && !isBurnReceiptConfirmedOnChain(p);
 
               if (inactiveBlock) {
                 return (

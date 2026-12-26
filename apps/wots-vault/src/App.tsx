@@ -29,6 +29,7 @@ import {
   DEFAULT_PARTIAL_FEE_RATE_SH_PER_KB,
   DEVNET_ACCOUNT_1_ADDRESS,
   assertApprovedPartialFeeUnchanged,
+  broadcastFrozenSignedTxHex,
   broadcastSponsoredPartialTx,
   buildVaultLockScript,
   createNetworkClient,
@@ -41,12 +42,18 @@ import {
   getTxStatus,
   planSponsoredPartialTx,
   prepareSweepTx,
-  retryBroadcastFrozenAllTx,
+  resolveFrozenSignedTxHex,
   serializePreparedAllTx,
   vaultLockToAddress,
-  waitForTxCommitted,
   type PreparedSweepTx,
 } from "./ckb";
+import {
+  canRetryFrozenBurn,
+  canSyncBurnToGuard,
+  getBurnLifecycle,
+  isBurnConfirmedOnChain,
+  uiTxStatusForBurn,
+} from "./burnLifecycle";
 import { ChainInspector } from "./components/ChainInspector";
 import { CopyButton } from "./components/CopyButton";
 import { GuardLanConnectBox } from "./components/GuardLanConnectBox";
@@ -347,7 +354,7 @@ export function App() {
           const { status, liveCells } = await fetchVaultChainStatus(
             ckbClient,
             lockScript,
-            v.burnRecord !== null,
+            v.burnRecord,
           );
           return {
             ...v,
@@ -719,6 +726,70 @@ export function App() {
     selectedVault?.burnRecord?.ctr,
   ]);
 
+  // Keep unconfirmed burned vaults synchronized via uncached node RPC (never CCC cache).
+  // Pending/timeout/dropped/unknown/RPC-error states stay in a retryable lifecycle.
+  useEffect(() => {
+    const burn = selectedVault?.burnRecord;
+    if (
+      previewMode ||
+      !client ||
+      !activeDeployment ||
+      !keystoreStatus?.unlocked ||
+      !burn ||
+      !canRetryFrozenBurn(burn)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const tick = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const rec = await invoke<BurnRecord>("check_burn_tx_status", {
+          variant: burn.variant,
+          index: burn.index,
+          rpcUrl: activeDeployment.rpcUrl,
+        });
+        if (cancelled) return;
+        setBurnedTxStatus(uiTxStatusForBurn(rec));
+        setVaultViews((prev) =>
+          prev.map((v) =>
+            v.index === rec.index && v.variant === rec.variant ? { ...v, burnRecord: rec } : v,
+          ),
+        );
+        setWallet((prev) =>
+          prev
+            ? {
+                ...prev,
+                vaults: prev.vaults.map((v) =>
+                  v.index === rec.index && v.variant === rec.variant ? { ...v, burnRecord: rec } : v,
+                ),
+              }
+            : prev,
+        );
+      } catch {
+        // Transient local errors never alter persisted recovery state.
+      } finally {
+        inFlight = false;
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    previewMode,
+    activeDeployment?.rpcUrl,
+    keystoreStatus?.unlocked,
+    selectedVault?.index,
+    selectedVault?.burnRecord?.variant,
+    selectedVault?.burnRecord?.lifecycle,
+    selectedVault?.burnRecord?.txHash,
+  ]);
+
   const activityItems = useMemo(() => {
     return vaultViews
       .filter((v): v is VaultView & { burnRecord: BurnRecord } => v.burnRecord !== null)
@@ -731,7 +802,7 @@ export function App() {
         return {
           vault: v,
           record: v.burnRecord,
-          status: previewStatus ?? "committed",
+          status: previewStatus ?? uiTxStatusForBurn(v.burnRecord),
         };
       })
       .sort((a, b) => b.record.signedAtUnix - a.record.signedAtUnix);
@@ -778,9 +849,18 @@ export function App() {
       if (!stillCurrent()) return;
       setWallet(freshWallet);
       await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey, stillCurrent);
-      if (selectedVault?.burnRecord?.txHash) {
-        const st = await getTxStatus(client, selectedVault.burnRecord.txHash);
-        if (stillSameVault()) setBurnedTxStatus(st);
+      if (selectedVault?.burnRecord) {
+        const updatedRec = await invoke<BurnRecord>("check_burn_tx_status", {
+          variant: selectedVault.burnRecord.variant,
+          index: selectedVault.burnRecord.index,
+          rpcUrl: activeDeployment.rpcUrl,
+        });
+        if (stillSameVault()) setBurnedTxStatus(uiTxStatusForBurn(updatedRec));
+        const refreshedWallet = await invoke<WalletSnapshot>("load_wallet", { variant: reqVar });
+        if (stillCurrent()) {
+          setWallet(refreshedWallet);
+          await syncChain(refreshedWallet, activeDeployment, client, feePayerPrivKey, stillCurrent);
+        }
       }
       if (stillCurrent()) await runChainSafetyCheck();
     } catch (err) {
@@ -854,7 +934,7 @@ export function App() {
       const target =
         explicitVault ??
         previewStore[variant]?.find((v) => v.info.index === index)?.info;
-      if (!target?.burnRecord || target.burnRecord.broadcastCompleted === false) return;
+      if (!target?.burnRecord || !canSyncBurnToGuard(target.burnRecord)) return;
       try {
         const session = await previewBuildBurnQr(previewGuard, target);
         setGuardModal({ kind: "burn", session, variant, index });
@@ -867,6 +947,7 @@ export function App() {
       const session = await invoke<GuardQrSession>("get_burn_receipt_qr", {
         variant,
         index,
+        rpcUrl: activeDeployment?.rpcUrl ?? null,
       });
       setGuardModal({ kind: "burn", session, variant, index });
     } catch (err) {
@@ -997,7 +1078,12 @@ export function App() {
                     ...v,
                     info: {
                       ...v.info,
-                      burnRecord: { ...v.info.burnRecord, burnSyncedToGuard: true },
+                      burnRecord: {
+                        ...v.info.burnRecord,
+                        burnSyncedToGuard: true,
+                        lifecycle: "guard_burn_archived",
+                        broadcastCompleted: true,
+                      },
                     },
                   }
                 : v,
@@ -1053,6 +1139,7 @@ export function App() {
           variant: guardModal.variant,
           index: guardModal.index,
           code,
+          rpcUrl: activeDeployment?.rpcUrl ?? null,
         });
         const snap = await invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant });
         setWallet(snap);
@@ -1161,9 +1248,13 @@ export function App() {
     }
   };
 
-  const handleRetryFrozenBroadcast = async (vault: VaultView) => {
+  const handleRetryFrozenBroadcast = async (vault: VaultView, forcePartialResponsor = false) => {
     const burn = vault.burnRecord;
-    if (!burn || !burn.witnessLockHex) return;
+    if (!burn || !canRetryFrozenBurn(burn)) return;
+    if (!burn.witnessLockHex) {
+      setNotice({ kind: "err", text: "Missing frozen witness lock bytes" });
+      return;
+    }
     if (previewMode) {
       setPreviewStore((prev) => ({
         ...prev,
@@ -1173,20 +1264,64 @@ export function App() {
                 ...v,
                 info: {
                   ...v.info,
-                  burnRecord: { ...v.info.burnRecord, broadcastCompleted: true },
+                  burnRecord: {
+                    ...v.info.burnRecord,
+                    lifecycle: "confirmed_on_chain",
+                    lastObservedStatus: "committed",
+                    confirmations: 6,
+                    broadcastCompleted: true,
+                  },
                 },
                 txStatus: "committed",
               }
             : v,
         ),
       }));
-      setNotice({ kind: "ok", text: t.guard.retryBroadcastOk("committed", burn.txHash) });
+      setNotice({ kind: "ok", text: t.guard.retryBroadcastOk("confirmed_on_chain", burn.txHash) });
       return;
     }
     if (!client || !activeDeployment) return;
+
+    const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
+    const exactSignedHex = resolveFrozenSignedTxHex(burn);
     try {
       setBusyAction(t.messages.waitingCommit);
-      if (burn.sighashMode === "partial") {
+      let res: { txHash: string; cycles: number | null; status: TxOnChainStatus; fee: number };
+
+      if (exactSignedHex && !forcePartialResponsor) {
+        // Exact byte-for-byte rebroadcast of the frozen signed transaction. Zero signing.
+        try {
+          const exact = await broadcastFrozenSignedTxHex(
+            client,
+            exactSignedHex,
+            true,
+            timeoutMs,
+          );
+          res = {
+            txHash: exact.txHash,
+            cycles: exact.cycles,
+            status: exact.status,
+            fee: burn.lastFeeShannons ?? 0,
+          };
+        } catch (sendErr) {
+          await invoke("update_burn_receipt", {
+            variant: burn.variant,
+            index: burn.index,
+            txHash: burn.txHash,
+            incrementBump: false,
+            broadcastOutcome: "rpc_error",
+          }).catch(() => {});
+          const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
+            variant: selectedVariant,
+          }).catch(() => null);
+          if (freshWallet) setWallet(freshWallet);
+          setBurnedTxStatus("unknown");
+          setNotice({ kind: "err", text: t.guard.retryBroadcastErrorKept(String(sendErr)) });
+          return;
+        }
+      } else if (burn.sighashMode === "partial") {
+        // Legacy fallback when no full signed bytes were saved: reuses the SAME frozen WOTS
+        // witness (never a second WOTS signature) with a freshly signed sponsor input.
         if (!hasValidFeePayer) {
           setNotice({ kind: "err", text: t.messages.partialKeyMissingErr });
           return;
@@ -1195,82 +1330,121 @@ export function App() {
           setNotice({ kind: "err", text: t.messages.missingPartialPayloadErr });
           return;
         }
-        const prevFee = BigInt(burn.lastFeeShannons ?? 0);
-        const res = await broadcastSponsoredPartialTx(client, {
-          deployment: activeDeployment,
-          partialInputs: burn.partialInputs,
-          destinationAddress: burn.destination,
-          outputShannons: BigInt(burn.partialOutputShannons),
-          frozenWitnessLockHex: burn.witnessLockHex,
-          sponsorPrivKeyHex: feePayerPrivKey.trim(),
-          fee: {
-            feeRateShannonsPerKb: DEFAULT_PARTIAL_FEE_RATE_SH_PER_KB,
-            minFeeShannons: prevFee,
-            replaceTxHash: burn.txHash || undefined,
-            excludeTxHashes: burn.txHash ? [burn.txHash] : [],
-          },
-        });
-        await invoke("update_burn_receipt", {
-          variant: burn.variant,
-          index: burn.index,
-          txHash: res.txHash,
-          cycles: res.cycles,
-          feeShannons: Number(res.feeShannons),
-          incrementBump: false,
-          markBroadcastCompleted: true,
-        });
-        const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
-          variant: selectedVariant,
-        });
-        setWallet(freshWallet);
-        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
-        const st = await getTxStatus(client, res.txHash);
-        setBurnedTxStatus(st);
-        setNotice({ kind: "ok", text: t.guard.retryBroadcastOk(st, res.txHash) });
-        if (guardStatus?.paired) {
-          await handleOpenBurnSyncQr(burn.variant, burn.index);
-        }
-      } else {
-        const parsed = burn.preparedTxJson
-          ? (JSON.parse(burn.preparedTxJson) as { unsignedTxBytesHex?: string })
-          : null;
-        if (!parsed?.unsignedTxBytesHex) {
-          setNotice({ kind: "err", text: "Missing frozen signed transaction payload" });
-          return;
-        }
-        const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
-        const { txHash, cycles, status } = await retryBroadcastFrozenAllTx(
+        const fee = BigInt(burn.lastFeeShannons ?? 2000);
+        const partialRes = await broadcastSponsoredPartialTx(
           client,
-          parsed.unsignedTxBytesHex,
-          burn.witnessLockHex,
-          true,
-          timeoutMs,
+          {
+            deployment: activeDeployment,
+            partialInputs: burn.partialInputs,
+            destinationAddress: burn.destination,
+            outputShannons: BigInt(burn.partialOutputShannons),
+            frozenWitnessLockHex: burn.witnessLockHex,
+            sponsorPrivKeyHex: feePayerPrivKey.trim(),
+            fee: {
+              feeRateShannonsPerKb: DEFAULT_PARTIAL_FEE_RATE_SH_PER_KB,
+              minFeeShannons: fee,
+              ...(forcePartialResponsor
+                ? {}
+                : { replaceTxHash: burn.txHash || undefined }),
+              excludeTxHashes: burn.txHash ? [burn.txHash] : [],
+            },
+          },
+          {
+            beforeSend: async (signedTxBytesHex) => {
+              await invoke("update_burn_receipt", {
+                variant: burn.variant,
+                index: burn.index,
+                txHash: burn.txHash,
+                feeShannons: Number(fee),
+                incrementBump: forcePartialResponsor,
+                signedTxBytesHex,
+              });
+            },
+          },
         );
-        await invoke("update_burn_receipt", {
-          variant: burn.variant,
-          index: burn.index,
-          txHash,
-          cycles,
-          feeShannons: burn.lastFeeShannons ?? 0,
-          incrementBump: false,
-          markBroadcastCompleted: true,
-        });
-        const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
-          variant: selectedVariant,
-        });
-        setWallet(freshWallet);
-        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
-        setBurnedTxStatus(status);
-        setNotice({ kind: "ok", text: t.guard.retryBroadcastOk(status, txHash) });
-        if (guardStatus?.paired) {
-          await handleOpenBurnSyncQr(burn.variant, burn.index);
-        }
+        res = {
+          txHash: partialRes.txHash,
+          cycles: partialRes.cycles,
+          status: "pending",
+          fee: Number(partialRes.feeShannons),
+        };
+      } else {
+        setNotice({ kind: "err", text: t.guard.missingFrozenTxHexErr });
+        return;
+      }
+
+      // RPC accepted the exact bytes — this is rpc_accepted_pending, NOT confirmed_on_chain.
+      await invoke("update_burn_receipt", {
+        variant: burn.variant,
+        index: burn.index,
+        txHash: res.txHash,
+        cycles: res.cycles,
+        feeShannons: res.fee,
+        incrementBump: false,
+        broadcastOutcome:
+          res.status === "rejected"
+            ? "rejected"
+            : res.status === "pending"
+              ? "rpc_accepted"
+              : res.status === "unknown"
+                ? "rpc_accepted"
+                : "rpc_accepted",
+      });
+      // Direct uncached Rust RPC verification (>= 6 confirmations required for confirmed_on_chain).
+      const checked = await invoke<BurnRecord>("check_burn_tx_status", {
+        variant: burn.variant,
+        index: burn.index,
+        rpcUrl: activeDeployment.rpcUrl,
+      }).catch(() => null);
+      const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
+        variant: selectedVariant,
+      });
+      setWallet(freshWallet);
+      await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
+      const effective =
+        checked ??
+        freshWallet.vaults.find((v) => v.index === burn.index && v.variant === burn.variant)
+          ?.burnRecord ??
+        null;
+      const lastStatus = effective?.lastObservedStatus ?? res.status;
+      setBurnedTxStatus(effective ? uiTxStatusForBurn(effective) : res.status);
+      const confirmed = effective ? isBurnConfirmedOnChain(effective) : false;
+      setNotice({
+        kind: confirmed ? "ok" : "err",
+        text: t.guard.retryBroadcastOk(
+          confirmed ? "confirmed_on_chain" : lastStatus,
+          res.txHash,
+        ),
+      });
+      if (confirmed && effective && getBurnLifecycle(effective) === "confirmed_on_chain" && guardStatus?.paired) {
+        await handleOpenBurnSyncQr(burn.variant, burn.index);
       }
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setNotice({ kind: "err", text: t.guard.retryBroadcastErrorKept(String(err)) });
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleExportFrozenTxHex = (vault: VaultView) => {
+    const burn = vault.burnRecord;
+    if (!burn) return;
+    const hex = resolveFrozenSignedTxHex(burn);
+    if (!hex) {
+      setNotice({ kind: "err", text: t.guard.missingFrozenTxHexErr });
+      return;
+    }
+    const filename = `woov-signed-tx-${burn.variant}-${burn.index}-${burn.txHash.slice(2, 12)}.hex`;
+    const blob = new Blob([hex + "\n"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setNotice({ kind: "ok", text: t.guard.exportTxHexOk(filename) });
   };
 
   const handleCreateVault = async () => {
@@ -1530,7 +1704,7 @@ export function App() {
   const handleConfirmSignAndSend = async () => {
     if (!selectedVault || !prepared || !activeDeployment) return;
     setSendError(null);
-    if (selectedVault.chainStatus.lifecycle === "BURNED") {
+    if (selectedVault.chainStatus.lifecycle === "BURNED" || selectedVault.burnRecord) {
       reportSendError(t.messages.vaultBurnedErr);
       return;
     }
@@ -1580,7 +1754,10 @@ export function App() {
         partialInputs: prepared.partialInputs,
         partialOutputShannons: isPartial ? prepared.outputShannons.toString() : null,
         burnSyncedToGuard: !previewGuard.paired,
-        broadcastCompleted: true,
+        lifecycle: isPartial ? "rpc_accepted_pending" : "confirmed_on_chain",
+        lastObservedStatus: isPartial ? "pending" : "committed",
+        confirmations: isPartial ? null : 6,
+        broadcastCompleted: !isPartial,
       };
       const updatedVaultInfo: VaultInfo = {
         ...selectedVault,
@@ -1623,7 +1800,7 @@ export function App() {
           ? t.messages.broadcastPreviewPartialOk(witnessBytes)
           : t.messages.broadcastPreviewCommittedOk(simTxHash),
       });
-      if (nextGuard.paired) {
+      if (nextGuard.paired && !isPartial) {
         const burnSession = await previewBuildBurnQr(nextGuard, updatedVaultInfo);
         setGuardCodeInput("");
         setGuardModal({
@@ -1638,6 +1815,7 @@ export function App() {
 
     if (!client) return;
 
+    let keyAlreadyBurned = false;
     try {
       const feeRateBigInt = parseWholeBigInt(partialFeeRate) ?? 1_000n;
       const plannedInitFee = partialFeeQuote?.feeShannons ?? null;
@@ -1710,94 +1888,158 @@ export function App() {
         preparedTxJson,
         scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
       });
+      keyAlreadyBurned = true;
 
-      if (prepared.sighashMode === "partial") {
-        setBusyAction(t.messages.broadcastingPartial);
-        const res = await broadcastSponsoredPartialTx(client, {
-          deployment: activeDeployment,
-          partialInputs: prepared.partialInputs,
-          destinationAddress: destAddress.trim(),
-          outputShannons: prepared.outputShannons,
-          frozenWitnessLockHex: signRes.witnessLockHex,
-          sponsorPrivKeyHex: feePayerPrivKey.trim(),
-          fee: {
-            // Exact approved fee; never silently charge a different amount than UI/Guard showed.
-            targetFeeShannons: plannedInitFee ?? undefined,
-            feeRateShannonsPerKb: feeRateBigInt,
-          },
-        });
+      const persistSignedBeforeSend = async (signedTxBytesHex: string) => {
         await invoke("update_burn_receipt", {
           variant: selectedVariant,
           index: selectedVault.index,
-          txHash: res.txHash,
-          cycles: res.cycles,
-          feeShannons: Number(res.feeShannons),
+          txHash: signRes.burnRecord.txHash,
+          feeShannons: Number(prepared.feeShannons || plannedInitFee || 0n),
           incrementBump: false,
-          markBroadcastCompleted: true,
+          signedTxBytesHex,
         });
-        const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
-          variant: selectedVariant,
-        });
-        setWallet(freshWallet);
-        await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
-        await refreshGuardStatus();
-        const st = await getTxStatus(client, res.txHash);
-        setBurnedTxStatus(st);
-        setPrepared(null);
-        setSendApproveSession(null);
-        setSendApproveCode("");
-        setActiveSheet("none");
-        setSendStep("form");
-        setNotice({
-          kind: "ok",
-          text: t.messages.broadcastPartialOk(
-            st,
-            res.txHash,
-            res.feeShannons.toLocaleString(),
-            res.feeRateShannonsPerKb.toLocaleString(),
-            res.cycles?.toLocaleString() ?? "?",
-          ),
-        });
-        if (guardStatus?.paired) {
-          await handleOpenBurnSyncQr(selectedVariant, selectedVault.index);
-        }
-      } else {
-        setBusyAction(t.messages.waitingCommit);
-        const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
-        const { txHash, cycles, status } = await finalizeAndBroadcastSweep(
-          client,
-          prepared,
-          signRes.witnessLockHex,
-          true,
-          timeoutMs,
-        );
+      };
+
+      const recordAndCheckChain = async (
+        txHash: string,
+        cycles: number | null,
+        feeShannons: number,
+        waitedStatus: TxOnChainStatus,
+      ) => {
         await invoke("update_burn_receipt", {
           variant: selectedVariant,
           index: selectedVault.index,
           txHash,
           cycles,
-          feeShannons: Number(prepared.feeShannons),
+          feeShannons,
           incrementBump: false,
-          markBroadcastCompleted: true,
+          broadcastOutcome:
+            waitedStatus === "rejected"
+              ? "rejected"
+              : waitedStatus === "unknown"
+                ? "unknown"
+                : waitedStatus === "pending" || waitedStatus === "proposed"
+                  ? "pending_timeout"
+                  : "rpc_accepted",
         });
+        try {
+          return await invoke<BurnRecord>("check_burn_tx_status", {
+            variant: selectedVariant,
+            index: selectedVault.index,
+            rpcUrl: activeDeployment.rpcUrl,
+          });
+        } catch {
+          const snap = await invoke<WalletSnapshot>("load_wallet", {
+            variant: selectedVariant,
+          });
+          const stored = snap.vaults.find((v) => v.index === selectedVault.index)?.burnRecord;
+          return {
+            ...(stored ?? signRes.burnRecord),
+            lifecycle: "rpc_accepted_pending" as const,
+            lastObservedStatus: stored?.lastObservedStatus ?? "rpc_accepted",
+            txHash,
+            cycles,
+          };
+        }
+      };
+
+      const finishAfterSend = async (
+        checked: BurnRecord,
+        txHash: string,
+        cycles: number | null,
+      ) => {
         const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
           variant: selectedVariant,
         });
         setWallet(freshWallet);
         await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
         await refreshGuardStatus();
-        setBurnedTxStatus(status);
+        setBurnedTxStatus(uiTxStatusForBurn(checked));
         setPrepared(null);
         setSendApproveSession(null);
         setSendApproveCode("");
         setActiveSheet("none");
         setSendStep("form");
+        const confirmed = isBurnConfirmedOnChain(checked);
         setNotice({
-          kind: "ok",
-          text: t.messages.broadcastOk(status, txHash, cycles?.toLocaleString() ?? "?"),
+          kind: confirmed ? "ok" : "err",
+          text: t.messages.broadcastOk(
+            confirmed ? "confirmed_on_chain" : (checked.lastObservedStatus ?? "pending"),
+            txHash,
+            cycles?.toLocaleString() ?? "?",
+          ),
         });
-        if (guardStatus?.paired) {
+        if (confirmed && getBurnLifecycle(checked) === "confirmed_on_chain" && guardStatus?.paired) {
           await handleOpenBurnSyncQr(selectedVariant, selectedVault.index);
+        }
+      };
+
+      if (prepared.sighashMode === "partial") {
+        setBusyAction(t.messages.broadcastingPartial);
+        try {
+          // PR #10: preserves approved fee, uncached tx-pool precheck, and conflict-safe sponsor selection.
+          const res = await broadcastSponsoredPartialTx(
+            client,
+            {
+              deployment: activeDeployment,
+              partialInputs: prepared.partialInputs,
+              destinationAddress: destAddress.trim(),
+              outputShannons: prepared.outputShannons,
+              frozenWitnessLockHex: signRes.witnessLockHex,
+              sponsorPrivKeyHex: feePayerPrivKey.trim(),
+              fee: {
+                targetFeeShannons: plannedInitFee ?? undefined,
+                feeRateShannonsPerKb: feeRateBigInt,
+              },
+            },
+            { beforeSend: persistSignedBeforeSend },
+          );
+          const checked = await recordAndCheckChain(
+            res.txHash,
+            res.cycles,
+            Number(res.feeShannons),
+            "pending",
+          );
+          await finishAfterSend(checked, res.txHash, res.cycles);
+        } catch (sendErr) {
+          await invoke("update_burn_receipt", {
+            variant: selectedVariant,
+            index: selectedVault.index,
+            txHash: signRes.burnRecord.txHash,
+            incrementBump: false,
+            broadcastOutcome: "rpc_error",
+          }).catch(() => {});
+          throw sendErr;
+        }
+      } else {
+        setBusyAction(t.messages.waitingCommit);
+        const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
+        try {
+          const { txHash, cycles, status } = await finalizeAndBroadcastSweep(
+            client,
+            prepared,
+            signRes.witnessLockHex,
+            true,
+            timeoutMs,
+            { beforeSend: persistSignedBeforeSend },
+          );
+          const checked = await recordAndCheckChain(
+            txHash,
+            cycles,
+            Number(prepared.feeShannons),
+            status,
+          );
+          await finishAfterSend(checked, txHash, cycles);
+        } catch (sendErr) {
+          await invoke("update_burn_receipt", {
+            variant: selectedVariant,
+            index: selectedVault.index,
+            txHash: signRes.burnRecord.txHash,
+            incrementBump: false,
+            broadcastOutcome: "rpc_error",
+          }).catch(() => {});
+          throw sendErr;
         }
       }
     } catch (err) {
@@ -1819,6 +2061,10 @@ export function App() {
       }
       await refreshGuardStatus();
       const rawErr = String(err);
+      if (keyAlreadyBurned) {
+        reportSendError(t.messages.postSignBroadcastError(rawErr));
+        return;
+      }
       reportSendError(
         rawErr.includes("invalid 6-digit APPROVE confirmation code")
           ? t.guard.sendApproveInvalidCodeErr
@@ -1897,19 +2143,33 @@ export function App() {
 
     try {
       setBusyAction(t.messages.bumpingFeeBusy(feeShannons.toLocaleString()));
-      const res = await broadcastSponsoredPartialTx(client, {
-        deployment: activeDeployment,
-        partialInputs: burn.partialInputs,
-        destinationAddress: burn.destination,
-        outputShannons: BigInt(burn.partialOutputShannons),
-        frozenWitnessLockHex: burn.witnessLockHex,
-        sponsorPrivKeyHex: feePayerPrivKey.trim(),
-        fee: {
-          targetFeeShannons: feeShannons,
-          replaceTxHash: burn.txHash || undefined,
-          excludeTxHashes: burn.txHash ? [burn.txHash] : [],
+      const res = await broadcastSponsoredPartialTx(
+        client,
+        {
+          deployment: activeDeployment,
+          partialInputs: burn.partialInputs,
+          destinationAddress: burn.destination,
+          outputShannons: BigInt(burn.partialOutputShannons),
+          frozenWitnessLockHex: burn.witnessLockHex,
+          sponsorPrivKeyHex: feePayerPrivKey.trim(),
+          fee: {
+            targetFeeShannons: feeShannons,
+            replaceTxHash: burn.txHash || undefined,
+            excludeTxHashes: burn.txHash ? [burn.txHash] : [],
+          },
         },
-      });
+        {
+          beforeSend: async (signedTxBytesHex) => {
+            await invoke("update_burn_receipt", {
+              variant: burn.variant,
+              index: burn.index,
+              txHash: burn.txHash,
+              incrementBump: true, // permits replacing the previous sponsor tx bytes
+              signedTxBytesHex,
+            });
+          },
+        },
+      );
 
       await invoke("update_burn_receipt", {
         variant: burn.variant,
@@ -1917,22 +2177,21 @@ export function App() {
         txHash: res.txHash,
         cycles: res.cycles,
         feeShannons: Number(res.feeShannons),
-        incrementBump: true,
+        incrementBump: false,
+        broadcastOutcome: "rpc_accepted",
       });
 
+      const checked = await invoke<BurnRecord>("check_burn_tx_status", {
+        variant: burn.variant,
+        index: burn.index,
+        rpcUrl: activeDeployment.rpcUrl,
+      });
       const freshWallet = await invoke<WalletSnapshot>("load_wallet", {
         variant: selectedVariant,
       });
       setWallet(freshWallet);
-
-      const postStatus = await waitForTxCommitted(
-        client,
-        res.txHash,
-        activeDeployment.network === "testnet" ? 20_000 : 10_000,
-      ).catch(() => "pending" as const);
       await syncChain(freshWallet, activeDeployment, client, feePayerPrivKey);
-      const latestSt =
-        postStatus === "committed" ? "committed" : await getTxStatus(client, res.txHash);
+      const latestSt = uiTxStatusForBurn(checked);
       setBurnedTxStatus(latestSt);
       setActiveSheet("none");
       setSpeedupTarget(null);
@@ -2219,11 +2478,18 @@ export function App() {
     });
   };
 
+  const describeStatusLabel = (record: BurnRecord): string => {
+    const lc = getBurnLifecycle(record);
+    const obs = record.lastObservedStatus;
+    return obs ? `${lc} / ${obs}` : lc;
+  };
+
   const canSpeedupSelected = Boolean(
     selectedVault?.burnRecord &&
       selectedVault.burnRecord.sighashMode === "partial" &&
       selectedVault.burnRecord.witnessLockHex &&
       selectedVault.burnRecord.partialInputs.length > 0 &&
+      !isBurnConfirmedOnChain(selectedVault.burnRecord) &&
       burnedTxStatus !== "committed",
   );
 
@@ -2235,7 +2501,7 @@ export function App() {
     if (selectedVault.chainStatus.lifecycle === "UNUSED") {
       return { cls: "ok-badge-unused", label: t.badge.unused };
     }
-    if (burnedTxStatus === "pending" || burnedTxStatus === "proposed") {
+    if (!selectedVault.burnRecord || !isBurnConfirmedOnChain(selectedVault.burnRecord)) {
       return { cls: "ok-badge-pending", label: t.badge.pending };
     }
     return { cls: "ok-badge-burned", label: t.badge.burned };
@@ -2575,6 +2841,7 @@ export function App() {
               const isPendingBackup = v.backupConfirmed === false && !v.burnRecord;
               const isPending =
                 isPendingBackup ||
+                (v.burnRecord && !isBurnConfirmedOnChain(v.burnRecord)) ||
                 (v.chainStatus.lifecycle === "BURNED" &&
                   (pSt === "pending" || pSt === "proposed"));
               const dotCls = isPending
@@ -2811,9 +3078,11 @@ export function App() {
                     </div>
                   )}
 
-                  {selectedVault.burnRecord?.broadcastCompleted === false && (
+                  {selectedVault.burnRecord && canRetryFrozenBurn(selectedVault.burnRecord) && (
                     <div className="ok-inline-info">
-                      <span>{t.guard.retryBroadcastSub}</span>
+                      <span>
+                        {t.guard.retryBroadcastSub} [{selectedVault.burnRecord ? describeStatusLabel(selectedVault.burnRecord) : ""}]
+                      </span>
                       <button
                         type="button"
                         className="ok-btn ok-btn-sm ok-btn-amber"
@@ -2822,6 +3091,25 @@ export function App() {
                       >
                         <RefreshCw size={13} />
                         <span>{t.guard.retryBroadcastBtn}</span>
+                      </button>
+                      {selectedVault.burnRecord.sighashMode === "partial" &&
+                        selectedVault.burnRecord.signedTxBytesHex && (
+                          <button
+                            type="button"
+                            className="ok-btn ok-btn-sm ok-btn-secondary"
+                            disabled={!!busyAction}
+                            onClick={() => void handleRetryFrozenBroadcast(selectedVault, true)}
+                          >
+                            <span>{t.guard.retryWithNewSponsorBtn}</span>
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-secondary"
+                        onClick={() => handleExportFrozenTxHex(selectedVault)}
+                      >
+                        <Download size={13} />
+                        <span>{t.guard.exportTxHexBtn}</span>
                       </button>
                     </div>
                   )}
@@ -2836,9 +3124,10 @@ export function App() {
                       {selectedVault.chainStatus.lifecycle === "FUNDED" &&
                         t.hero.fundedSub(selectedVault.chainStatus.liveCellCount)}
                       {selectedVault.chainStatus.lifecycle === "BURNED" &&
-                        (burnedTxStatus === "pending" || burnedTxStatus === "proposed"
-                          ? t.hero.burnedPendingSub
-                          : t.hero.burnedConfirmedSub)}
+                        (selectedVault.burnRecord &&
+                        isBurnConfirmedOnChain(selectedVault.burnRecord)
+                          ? t.hero.burnedConfirmedSub
+                          : t.hero.burnedPendingSub)}
                     </div>
                   </div>
 
@@ -2848,6 +3137,7 @@ export function App() {
                       className="ok-btn ok-btn-primary"
                       disabled={
                         selectedVault.chainStatus.lifecycle !== "FUNDED" ||
+                        !!selectedVault.burnRecord ||
                         selectedVault.backupConfirmed === false ||
                         guardStatus?.recoveryPending ||
                         guardStatus?.needsHandover ||
@@ -2870,7 +3160,7 @@ export function App() {
                     <button
                       type="button"
                       className="ok-btn ok-btn-secondary"
-                      disabled={selectedVault.chainStatus.lifecycle === "BURNED" || !!busyAction}
+                      disabled={selectedVault.chainStatus.lifecycle === "BURNED" || !!selectedVault.burnRecord || !!busyAction}
                       onClick={() => {
                         if (selectedVault.backupConfirmed === false && !selectedVault.burnRecord) {
                           void handleOpenBackupQr(selectedVault.variant, selectedVault.index);
@@ -2905,8 +3195,7 @@ export function App() {
 
                     {guardStatus?.paired &&
                       selectedVault.burnRecord &&
-                      selectedVault.burnRecord.broadcastCompleted !== false &&
-                      !selectedVault.burnRecord.burnSyncedToGuard && (
+                      canSyncBurnToGuard(selectedVault.burnRecord) && (
                         <button
                           type="button"
                           className="ok-btn ok-btn-secondary"
@@ -3059,7 +3348,9 @@ export function App() {
                                       : "ok-badge-muted"
                                 }`}
                               >
-                                {burnedTxStatus === "committed"
+                                {burnedTxStatus === "committed" &&
+                                selectedVault.burnRecord &&
+                                isBurnConfirmedOnChain(selectedVault.burnRecord)
                                   ? t.common.confirmed
                                   : burnedTxStatus}
                               </span>
@@ -3140,18 +3431,22 @@ export function App() {
                                       ? "ok-badge-pending"
                                       : v.chainStatus.lifecycle === "FUNDED"
                                         ? "ok-badge-funded"
-                                        : v.chainStatus.lifecycle === "BURNED"
-                                          ? "ok-badge-burned"
-                                          : "ok-badge-unused"
+                                        : v.burnRecord && !isBurnConfirmedOnChain(v.burnRecord)
+                                            ? "ok-badge-pending"
+                                            : v.chainStatus.lifecycle === "BURNED"
+                                              ? "ok-badge-burned"
+                                              : "ok-badge-unused"
                                   }`}
                                 >
                                   {isPendingBackup
                                     ? t.badge.pendingBackup
                                     : v.chainStatus.lifecycle === "FUNDED"
                                       ? t.badge.funded
-                                      : v.chainStatus.lifecycle === "BURNED"
-                                        ? t.badge.burned
-                                        : t.badge.unused}
+                                      : v.burnRecord && !isBurnConfirmedOnChain(v.burnRecord)
+                                        ? t.badge.pending
+                                        : v.chainStatus.lifecycle === "BURNED"
+                                          ? t.badge.burned
+                                          : t.badge.unused}
                                 </span>
                               </div>
                               <div className="ok-row-sub mono">
@@ -3234,7 +3529,9 @@ export function App() {
                                         : "ok-badge-muted"
                                   }`}
                                 >
-                                  {status === "committed" ? t.common.confirmed : status}
+                                  {status === "committed" && isBurnConfirmedOnChain(record)
+                                    ? t.common.confirmed
+                                    : status}
                                 </span>
                               </div>
                               <div className="ok-row-sub num-tabular">
@@ -3261,18 +3558,35 @@ export function App() {
                           </div>
 
                           <div className="ok-row-right">
-                            {record.broadcastCompleted === false && (
-                              <button
-                                type="button"
-                                className="ok-btn ok-btn-sm ok-btn-amber"
-                                onClick={() => void handleRetryFrozenBroadcast(vault)}
-                              >
-                                {t.guard.retryBroadcastBtn}
-                              </button>
+                            {canRetryFrozenBurn(record) && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="ok-btn ok-btn-sm ok-btn-amber"
+                                  onClick={() => void handleRetryFrozenBroadcast(vault)}
+                                >
+                                  {t.guard.retryBroadcastBtn}
+                                </button>
+                                {record.sighashMode === "partial" && record.signedTxBytesHex && (
+                                  <button
+                                    type="button"
+                                    className="ok-btn ok-btn-sm ok-btn-secondary"
+                                    onClick={() => void handleRetryFrozenBroadcast(vault, true)}
+                                  >
+                                    {t.guard.retryWithNewSponsorBtn}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="ok-btn ok-btn-sm ok-btn-secondary"
+                                  onClick={() => handleExportFrozenTxHex(vault)}
+                                >
+                                  {t.guard.exportTxHexBtn}
+                                </button>
+                              </>
                             )}
                             {guardStatus?.paired &&
-                              record.broadcastCompleted !== false &&
-                              !record.burnSyncedToGuard && (
+                              canSyncBurnToGuard(record) && (
                                 <button
                                   type="button"
                                   className="ok-btn ok-btn-sm ok-btn-secondary"

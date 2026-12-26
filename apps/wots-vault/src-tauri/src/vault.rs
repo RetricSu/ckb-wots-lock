@@ -63,7 +63,31 @@ pub struct FrozenInputRef {
     pub output_data_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Explicit lifecycle of a frozen, one-time-signed transaction and its recovery materials.
+///
+/// Never infer this from the legacy `broadcast_completed` boolean alone: legacy `true` could
+/// mean anything from "sent to RPC" to "pending timeout" and is migrated only to
+/// `RpcAcceptedPending` until uncached node RPC proves `committed` with enough confirmations.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BurnLifecycle {
+    /// Private key erased; frozen tx reconstruction material fsynced; not confirmed on chain.
+    SignedFrozen,
+    /// RPC accepted the tx (or legacy broadcast-completed flag); still pending/unverified on chain.
+    RpcAcceptedPending,
+    /// Uncached node RPC returned `committed` with >= `BURN_MIN_CONFIRMATIONS` confirmations.
+    ConfirmedOnChain,
+    /// Guard BURN receipt archived; PC prepared tx and phone incremental patch deleted.
+    GuardBurnArchived,
+}
+
+impl BurnLifecycle {
+    pub fn is_confirmed_or_archived(self) -> bool {
+        matches!(self, Self::ConfirmedOnChain | Self::GuardBurnArchived)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BurnRecord {
     pub index: u32,
@@ -93,8 +117,110 @@ pub struct BurnRecord {
     pub burn_synced_to_guard: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_tx_json: Option<String>,
+    /// Full signed transaction hex persisted before RPC broadcast. Cleared only after
+    /// `GuardBurnArchived` (or omitted from compact public receipts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_tx_bytes_hex: Option<String>,
+    pub lifecycle: BurnLifecycle,
+    /// Last uncached/transport observation (`pending`, `committed`, `unknown`, `dropped`,
+    /// `rejected`, `rpc_error`). Informational; lifecycle gates destructive actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at_unix: Option<u64>,
+    /// LEGACY mirror only (kept for old readers and compact tombstone AAD compatibility).
+    /// For new writes it is true iff lifecycle is confirmed/archived. Authorization code
+    /// must NEVER branch on this boolean — use `lifecycle` and uncached chain checks.
     #[serde(default = "default_true")]
     pub broadcast_completed: bool,
+}
+
+impl<'de> Deserialize<'de> for BurnRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            index: u32,
+            message_digest_hex: String,
+            tx_hash: String,
+            destination: String,
+            cycles: Option<u64>,
+            witness_bytes: usize,
+            signed_at_unix: u64,
+            #[serde(default = "default_legacy_variant")]
+            variant: VaultVariant,
+            #[serde(default)]
+            sighash_mode: SighashModeArg,
+            #[serde(default)]
+            witness_lock_hex: Option<String>,
+            #[serde(default)]
+            ctr: Option<u32>,
+            #[serde(default)]
+            bump_count: u32,
+            #[serde(default)]
+            last_fee_shannons: Option<u64>,
+            #[serde(default)]
+            partial_inputs: Vec<FrozenInputRef>,
+            #[serde(default)]
+            partial_output_shannons: Option<String>,
+            #[serde(default)]
+            burn_synced_to_guard: bool,
+            #[serde(default)]
+            prepared_tx_json: Option<String>,
+            #[serde(default)]
+            signed_tx_bytes_hex: Option<String>,
+            #[serde(default)]
+            lifecycle: Option<BurnLifecycle>,
+            #[serde(default)]
+            last_observed_status: Option<String>,
+            #[serde(default)]
+            confirmations: Option<u64>,
+            #[serde(default)]
+            confirmed_at_unix: Option<u64>,
+            #[serde(default = "default_true")]
+            broadcast_completed: bool,
+        }
+
+        let w = Wire::deserialize(deserializer)?;
+        // Legacy migration: `broadcast_completed=false` was definitely pre-confirmation;
+        // `true` was ambiguous (RPC accepted / pending timeout), so fail closed to
+        // `rpc_accepted_pending` and require fresh uncached chain proof before cleanup.
+        let lifecycle = w.lifecycle.unwrap_or(if w.broadcast_completed {
+            BurnLifecycle::RpcAcceptedPending
+        } else {
+            BurnLifecycle::SignedFrozen
+        });
+        Ok(BurnRecord {
+            index: w.index,
+            message_digest_hex: w.message_digest_hex,
+            tx_hash: w.tx_hash,
+            destination: w.destination,
+            cycles: w.cycles,
+            witness_bytes: w.witness_bytes,
+            signed_at_unix: w.signed_at_unix,
+            variant: w.variant,
+            sighash_mode: w.sighash_mode,
+            witness_lock_hex: w.witness_lock_hex,
+            ctr: w.ctr,
+            bump_count: w.bump_count,
+            last_fee_shannons: w.last_fee_shannons,
+            partial_inputs: w.partial_inputs,
+            partial_output_shannons: w.partial_output_shannons,
+            burn_synced_to_guard: w.burn_synced_to_guard,
+            prepared_tx_json: w.prepared_tx_json,
+            signed_tx_bytes_hex: w.signed_tx_bytes_hex,
+            lifecycle,
+            last_observed_status: w.last_observed_status,
+            confirmations: w.confirmations,
+            confirmed_at_unix: w.confirmed_at_unix,
+            broadcast_completed: w.broadcast_completed,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,7 +329,13 @@ pub struct BurnReceiptUpdate {
     pub cycles: Option<u64>,
     pub fee_shannons: Option<u64>,
     pub increment_bump: bool,
+    /// Legacy IPC parameter: `Some(true)` is interpreted only as RPC-accepted/pending,
+    /// never as on-chain confirmation.
     pub mark_broadcast_completed: Option<bool>,
+    pub signed_tx_bytes_hex: Option<String>,
+    /// Broadcast transport outcome: `rpc_accepted`, `pending_timeout`, `dropped`,
+    /// `unknown`, `rejected`, or `rpc_error`. None leaves lifecycle unchanged.
+    pub broadcast_outcome: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +527,48 @@ mod tests {
         assert!(rec.witness_lock_hex.is_none());
         assert!(!rec.burn_synced_to_guard);
         assert!(rec.prepared_tx_json.is_none());
+        // Legacy boolean is preserved verbatim, but lifecycle fails closed to pending.
         assert!(rec.broadcast_completed);
+        assert_eq!(rec.lifecycle, BurnLifecycle::RpcAcceptedPending);
+    }
+
+    #[test]
+    fn test_legacy_pending_and_new_lifecycle_migration_preserves_fields() {
+        let legacy_pending = r#"{
+          "index": 3,
+          "messageDigestHex": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "txHash": "0x1234",
+          "destination": "ckt1dest",
+          "cycles": 42,
+          "witnessBytes": 292,
+          "signedAtUnix": 1700000123,
+          "witnessLockHex": "0xabcd",
+          "ctr": 77,
+          "bumpCount": 2,
+          "lastFeeShannons": 9999,
+          "partialOutputShannons": "123456789",
+          "burnSyncedToGuard": false,
+          "preparedTxJson": "{\"unsignedTxBytesHex\":\"0x0102\"}",
+          "broadcastCompleted": true
+        }"#;
+        let rec: BurnRecord = serde_json::from_str(legacy_pending).unwrap();
+        assert_eq!(rec.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert_eq!(rec.bump_count, 2);
+        assert_eq!(rec.ctr, Some(77));
+        assert_eq!(rec.last_fee_shannons, Some(9999));
+        assert_eq!(
+            rec.prepared_tx_json.as_deref(),
+            Some("{\"unsignedTxBytesHex\":\"0x0102\"}")
+        );
+
+        let mut confirmed = rec.clone();
+        confirmed.lifecycle = BurnLifecycle::ConfirmedOnChain;
+        confirmed.signed_tx_bytes_hex = Some("0xdeadbeef".into());
+        confirmed.confirmations = Some(6);
+        confirmed.confirmed_at_unix = Some(1_700_001_000);
+        confirmed.broadcast_completed = true;
+        let roundtrip: BurnRecord =
+            serde_json::from_str(&serde_json::to_string(&confirmed).unwrap()).unwrap();
+        assert_eq!(roundtrip, confirmed);
     }
 }

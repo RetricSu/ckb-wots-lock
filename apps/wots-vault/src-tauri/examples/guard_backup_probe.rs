@@ -91,9 +91,13 @@ fn burn_one(
             fee_shannons: Some(2000),
             increment_bump: false,
             mark_broadcast_completed: Some(true),
-        },
+                signed_tx_bytes_hex: None,
+                broadcast_outcome: None,
+            },
     )
     .expect("update_burn_receipt");
+    ks.record_tx_observation(ks_path, variant, idx, "committed", Some(6), 1_760_001_100, None)
+        .unwrap();
 
     let (tomb_nonce, tomb_cipher) = ks.seal_entry_burn_tombstone(variant, idx).unwrap();
     let entry_ref = ks.get_entry_summary(variant, idx).unwrap();
@@ -646,8 +650,11 @@ fn main() {
                 fee_shannons: Some(2000),
                 increment_bump: false,
                 mark_broadcast_completed: Some(true),
+                signed_tx_bytes_hex: None,
+                broadcast_outcome: None,
             },
         ).unwrap();
+        ks.record_tx_observation(&rec_ks_path, VaultVariant::WotsC, idx, "committed", Some(6), now + 1100 + tx_tag, None).unwrap();
         let (tn, tc) = ks.seal_entry_burn_tombstone(VaultVariant::WotsC, idx).unwrap();
         let entry_ref = ks.get_entry_summary(VaultVariant::WotsC, idx).unwrap();
         let sess = guard.build_burn_qr_session(entry_ref, entry_ref.burn_record.as_ref().unwrap(), tn, tc).unwrap();

@@ -175,6 +175,8 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             ],
             partialOutputShannons: "15000000000",
             burnSyncedToGuard: true,
+            lifecycle: "rpc_accepted_pending",
+            lastObservedStatus: "pending",
             broadcastCompleted: true,
           },
         },
@@ -218,6 +220,9 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
             partialInputs: [],
             partialOutputShannons: null,
             burnSyncedToGuard: true,
+            lifecycle: "confirmed_on_chain",
+            lastObservedStatus: "committed",
+            confirmations: 6,
             broadcastCompleted: true,
           },
         },
@@ -647,8 +652,8 @@ export async function previewBuildBurnQr(
     throw new Error("Mobile Guard is not paired");
   }
   if (!vault.burnRecord) throw new Error("Vault has no burn record");
-  if (vault.burnRecord.broadcastCompleted === false) {
-    throw new Error("Cannot sync burn receipt before transaction broadcast completes");
+  if (vault.burnRecord.lifecycle !== "confirmed_on_chain") {
+    throw new Error("Cannot sync burn receipt before uncached chain confirmation (>= 6 confirmations)");
   }
   const tombNonce = new Uint8Array(12);
   const tombCipher = new Uint8Array(21);
@@ -670,8 +675,10 @@ export async function previewBuildBurnQr(
       ...vault.burnRecord,
       preparedTxJson: null,
       burnSyncedToGuard: true,
+      lifecycle: "confirmed_on_chain",
       broadcastCompleted: true,
     },
+    confirmedOnChain: true,
   };
   const authTagHex = await computeQrAuthTagHex(
     st.activePairingSecretHex,

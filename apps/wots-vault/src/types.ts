@@ -1,6 +1,18 @@
 export type VaultVariant = "wots-c" | "wots-plus";
 export type SighashMode = "all" | "partial";
-export type TxOnChainStatus = "pending" | "proposed" | "committed" | "rejected" | "unknown";
+export type TxOnChainStatus =
+  | "pending"
+  | "proposed"
+  | "committed"
+  | "rejected"
+  | "unknown"
+  | "dropped";
+
+export type BurnLifecycle =
+  | "signed_frozen"
+  | "rpc_accepted_pending"
+  | "confirmed_on_chain"
+  | "guard_burn_archived";
 
 export interface FrozenInputRef {
   txHash: string;
@@ -27,6 +39,14 @@ export interface BurnRecord {
   partialOutputShannons: string | null;
   burnSyncedToGuard?: boolean;
   preparedTxJson?: string | null;
+  /** Full signed transaction bytes persisted before RPC broadcast. */
+  signedTxBytesHex?: string | null;
+  /** Authoritative lifecycle state machine field. */
+  lifecycle?: BurnLifecycle;
+  lastObservedStatus?: string | null;
+  confirmations?: number | null;
+  confirmedAtUnix?: number | null;
+  /** LEGACY mirror only — never use alone to decide BURN sync or cleanup. */
   broadcastCompleted?: boolean;
 }
 

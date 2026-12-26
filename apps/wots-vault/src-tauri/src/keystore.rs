@@ -1,8 +1,9 @@
+use crate::chain::{apply_broadcast_outcome, apply_tx_observation};
 use crate::guard::{
     DeviceGuardState, compute_patch_content_hash_hex, sighash_mode_wire_str, variant_wire_str,
 };
 use crate::vault::{
-    BurnReceiptUpdate, BurnRecord, ChainSafetyReport, DualChainInspection, SighashModeArg, SignRequest,
+    BurnLifecycle, BurnReceiptUpdate, BurnRecord, ChainSafetyReport, DualChainInspection, SighashModeArg, SignRequest,
     SignVaultResult, VaultChainObservation, VaultInfo, VaultVariant, WalletSnapshot, decode_hex_32,
     default_true, encode_0x, inspect_message_with_mode, inspect_wots_c_message,
 };
@@ -154,7 +155,10 @@ pub struct BurnTombstonePayload {
 pub fn compact_burn_record_for_sync(record: &BurnRecord) -> BurnRecord {
     let mut compact = record.clone();
     compact.prepared_tx_json = None;
+    compact.signed_tx_bytes_hex = None;
     compact.burn_synced_to_guard = true;
+    compact.lifecycle = BurnLifecycle::ConfirmedOnChain;
+    compact.broadcast_completed = true;
     if compact.sighash_mode == SighashModeArg::All
         || compact
             .witness_lock_hex
@@ -186,7 +190,9 @@ fn burn_tombstone_aad_bytes(
 /// All public receipt fields (variant, index, lock_args, created_at, tx_hash, mode, broadcast_completed)
 /// are bound cryptographically via AAD so tampering any outer field fails AEAD verification.
 pub const COMPACT_TOMBSTONE_CT_LEN: usize = 21;
-const COMPACT_TOMBSTONE_PT_TAG: u8 = 0x02;
+/// Tag 0x03: sealed ONLY after uncached committed + >=6 confirmations.
+const COMPACT_TOMBSTONE_PT_TAG: u8 = 0x03;
+const LEGACY_COMPACT_TOMBSTONE_PT_TAG: u8 = 0x02;
 
 #[allow(clippy::too_many_arguments)]
 fn burn_tombstone_aad_v2_bytes(
@@ -234,9 +240,9 @@ pub fn seal_burn_tombstone(
     key: &[u8; 32],
     kdf_salt_b64: &str,
 ) -> Result<(String, String), String> {
-    if !record.broadcast_completed {
+    if record.lifecycle != BurnLifecycle::ConfirmedOnChain {
         return Err(
-            "cannot seal burn tombstone before transaction broadcast completes".into(),
+            "cannot seal burn tombstone before uncached chain confirmation (confirmed_on_chain)".into(),
         );
     }
     let signed_at_u32 = u32::try_from(record.signed_at_unix)
@@ -313,7 +319,10 @@ pub fn open_burn_tombstone(
                     receipt.index
                 )
             })?;
-        if pt.len() != 5 || pt[0] != COMPACT_TOMBSTONE_PT_TAG {
+        let confirmed_tombstone = pt[0] == COMPACT_TOMBSTONE_PT_TAG;
+        if pt.len() != 5
+            || (!confirmed_tombstone && pt[0] != LEGACY_COMPACT_TOMBSTONE_PT_TAG)
+        {
             return Err(format!(
                 "corrupt compact burn tombstone payload for vault #{}",
                 receipt.index
@@ -385,7 +394,20 @@ pub fn open_burn_tombstone(
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
-                broadcast_completed: true,
+                signed_tx_bytes_hex: None,
+                lifecycle: if confirmed_tombstone {
+                    BurnLifecycle::ConfirmedOnChain
+                } else {
+                    BurnLifecycle::RpcAcceptedPending
+                },
+                last_observed_status: if confirmed_tombstone {
+                    Some("committed".into())
+                } else {
+                    Some("unknown".into())
+                },
+                confirmations: None,
+                confirmed_at_unix: None,
+                broadcast_completed: confirmed_tombstone,
             },
         });
     }
@@ -868,7 +890,16 @@ impl EncryptedEnvelope {
             let ext_burns: Vec<BurnRecord> = group.iter().map(|t| t.burn_record.clone()).collect();
             let mut ext_rec = fold_external_burn_records(&ext_burns)
                 .map_err(|e| format!("envelope external receipt conflict for {}: {e}", t0.lock_args_hex))?;
-            ext_rec.burn_synced_to_guard = true;
+            let group_confirmed = group
+                .iter()
+                .any(|t| t.burn_record.lifecycle.is_confirmed_or_archived());
+            ext_rec.burn_synced_to_guard = group_confirmed;
+            ext_rec.lifecycle = if group_confirmed {
+                BurnLifecycle::GuardBurnArchived
+            } else {
+                BurnLifecycle::RpcAcceptedPending
+            };
+            ext_rec.broadcast_completed = group_confirmed;
 
             let list = match t0.variant {
                 VaultVariant::WotsC => &mut plaintext.entries_c,
@@ -877,6 +908,22 @@ impl EncryptedEnvelope {
             let target_idx = list
                 .iter()
                 .position(|e| e.lock_args_hex.eq_ignore_ascii_case(&t0.lock_args_hex));
+            if !group_confirmed {
+                // Legacy tag 0x02 / v1 tombstone: authenticated but unverified on chain.
+                // Never brick import, never wipe a still-present secret, never discard
+                // local frozen recovery material. Keep any live secret quarantined.
+                if let Some(pos) = target_idx {
+                    let entry = &mut list[pos];
+                    if entry.sk_seed_hex.is_some() {
+                        entry.chain_unverified = true;
+                        entry.restored_from_backup = true;
+                        entry.chain_verified_script_ids.clear();
+                        entry.chain_confirmed_script_ids.clear();
+                    }
+                }
+                continue;
+            }
+
             if let Some(pos) = target_idx {
                 let entry = &mut list[pos];
                 entry.wipe_secret();
@@ -892,6 +939,8 @@ impl EncryptedEnvelope {
                         // (broadcast_completed OR, burn_synced_to_guard OR) from phone receipt.
                         let mut merged = merge_base_with_external_burn(base_rec, ext_rec)?;
                         merged.index = entry.index;
+                        merged.lifecycle = BurnLifecycle::GuardBurnArchived;
+                        merged.broadcast_completed = true;
                         entry.burn_record = Some(merged);
                     } else {
                         // Divergent tx_hash (e.g. desktop fee bump vs older phone receipt): prefer the
@@ -1647,22 +1696,38 @@ impl UnlockedKeystore {
         index: u32,
         meta: Option<EnvelopeMetadata>,
     ) -> Result<BurnRecord, String> {
-        let entry = self
-            .entry_by_index_mut(variant, index)
-            .ok_or_else(|| format!("vault #{index} ({variant:?}) does not exist"))?;
-        let record = entry
+        let previous = self
+            .entry_by_index(variant, index)
+            .ok_or_else(|| format!("vault #{index} ({variant:?}) does not exist"))?
             .burn_record
-            .as_mut()
+            .clone()
             .ok_or_else(|| format!("vault #{index} ({variant:?}) has no burn record"))?;
-        record.burn_synced_to_guard = true;
-        // Once broadcast has completed and the phone has archived the burn receipt, the frozen
-        // unsigned tx JSON is no longer needed for rebroadcast — drop it to curb .woov growth.
-        if record.broadcast_completed {
-            record.prepared_tx_json = None;
+        if previous.lifecycle != BurnLifecycle::ConfirmedOnChain {
+            return Err(format!(
+                "vault #{index} transaction is not confirmed_on_chain; refusing BURN archive and recovery material cleanup"
+            ));
         }
-        let updated = record.clone();
-        self.save_durable_with_meta(path, meta)?;
-        Ok(updated)
+
+        {
+            let entry = self.entry_by_index_mut(variant, index).unwrap();
+            let record = entry.burn_record.as_mut().unwrap();
+            record.burn_synced_to_guard = true;
+            record.lifecycle = BurnLifecycle::GuardBurnArchived;
+            record.broadcast_completed = true;
+            record.prepared_tx_json = None;
+            record.signed_tx_bytes_hex = None;
+        }
+
+        if let Err(err) = self.save_durable_with_meta(path, meta) {
+            if let Some(entry) = self.entry_by_index_mut(variant, index) {
+                entry.burn_record = Some(previous);
+            }
+            return Err(err);
+        }
+        Ok(self
+            .entry_by_index(variant, index)
+            .and_then(|e| e.burn_record.clone())
+            .expect("burn record preserved after save"))
     }
 
     fn entries_for(&self, variant: VaultVariant) -> &Vec<VaultEntry> {
@@ -1879,6 +1944,27 @@ impl UnlockedKeystore {
                 }
             };
 
+            // Persist frozen recovery bytes BEFORE removing `sk_seed`.
+            if req.sighash_mode == SighashModeArg::All {
+                let unsigned_hex = req
+                    .prepared_tx_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                    .and_then(|v| v.get("unsignedTxBytesHex").and_then(|x| x.as_str()).map(str::to_string))
+                    .filter(|v| !v.trim().trim_start_matches("0x").is_empty())
+                    .ok_or_else(|| {
+                        "All sweep requires unsignedTxBytesHex in prepared_tx_json before key removal so frozen recovery material is durable".to_string()
+                    })?;
+                let clean = unsigned_hex.trim().trim_start_matches("0x");
+                hex::decode(clean)
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| "unsignedTxBytesHex must be non-empty valid hex".to_string())?;
+            }
+            if req.prepared_tx_json.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                return Err("prepared_tx_json recovery payload is required before key removal".into());
+            }
+
             let witness_lock_hex = encode_0x(&witness_bytes);
             let record = BurnRecord {
                 index: req.index,
@@ -1898,6 +1984,11 @@ impl UnlockedKeystore {
                 partial_output_shannons: req.partial_output_shannons,
                 burn_synced_to_guard: false,
                 prepared_tx_json: req.prepared_tx_json,
+                signed_tx_bytes_hex: None,
+                lifecycle: BurnLifecycle::SignedFrozen,
+                last_observed_status: None,
+                confirmations: None,
+                confirmed_at_unix: None,
                 broadcast_completed: false,
             };
 
@@ -1966,6 +2057,15 @@ impl UnlockedKeystore {
         update: BurnReceiptUpdate,
         meta: Option<EnvelopeMetadata>,
     ) -> Result<BurnRecord, String> {
+        let now_unix = meta
+            .as_ref()
+            .map(|m| m.updated_at_unix)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
         let entry = self
             .entry_by_index_mut(variant, index)
             .ok_or_else(|| format!("vault #{index} ({variant:?}) does not exist"))?;
@@ -1973,23 +2073,87 @@ impl UnlockedKeystore {
             .burn_record
             .as_mut()
             .ok_or_else(|| format!("vault #{index} ({variant:?}) has no burn record"))?;
-        record.tx_hash = update.tx_hash;
+        let archived = record.lifecycle == BurnLifecycle::GuardBurnArchived;
+
+        if let Some(signed_hex) = update
+            .signed_tx_bytes_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if archived {
+                return Err("cannot replace signed transaction after guard_burn_archived".into());
+            }
+            if let Some(existing) = record.signed_tx_bytes_hex.as_deref()
+                && existing != signed_hex
+                && !update.increment_bump
+            {
+                return Err("frozen signed transaction bytes are immutable for All/Retry".into());
+            }
+            record.signed_tx_bytes_hex = Some(signed_hex.to_string());
+        }
+
+        if record.sighash_mode == SighashModeArg::All
+            && !update.tx_hash.trim().is_empty()
+            && update.tx_hash != record.tx_hash
+        {
+            return Err(
+                "All mode tx_hash is bound to frozen unsigned transaction bytes and cannot be changed"
+                    .into(),
+            );
+        }
+        if record.lifecycle.is_confirmed_or_archived() {
+            if !update.tx_hash.trim().is_empty() && update.tx_hash != record.tx_hash {
+                return Err("cannot change tx_hash after confirmed_on_chain".into());
+            }
+        } else if !update.tx_hash.trim().is_empty() {
+            record.tx_hash = update.tx_hash;
+        }
         if update.cycles.is_some() {
             record.cycles = update.cycles;
         }
         if update.fee_shannons.is_some() {
             record.last_fee_shannons = update.fee_shannons;
         }
-        if update.increment_bump {
+        if update.increment_bump && !archived {
             record.bump_count = record.bump_count.saturating_add(1);
         }
-        if let Some(done) = update.mark_broadcast_completed {
-            record.broadcast_completed = done;
-        } else {
-            record.broadcast_completed = true;
+        if let Some(outcome) = update.broadcast_outcome.as_deref() {
+            apply_broadcast_outcome(record, outcome, now_unix)?;
+        } else if update.mark_broadcast_completed == Some(true) {
+            apply_broadcast_outcome(record, "rpc_accepted", now_unix)?;
+        } else if update.mark_broadcast_completed == Some(false) {
+            record.broadcast_completed = record.lifecycle.is_confirmed_or_archived();
         }
         let updated = record.clone();
         self.save_durable_with_meta(path, meta)?;
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tx_observation(
+        &mut self,
+        path: &Path,
+        variant: VaultVariant,
+        index: u32,
+        observation: &str,
+        confirmations: Option<u64>,
+        now_unix: u64,
+        meta: Option<EnvelopeMetadata>,
+    ) -> Result<BurnRecord, String> {
+        let entry = self
+            .entry_by_index_mut(variant, index)
+            .ok_or_else(|| format!("vault #{index} ({variant:?}) does not exist"))?;
+        let record = entry
+            .burn_record
+            .as_mut()
+            .ok_or_else(|| format!("vault #{index} ({variant:?}) has no burn record"))?;
+        let before = record.clone();
+        apply_tx_observation(record, observation, confirmations, now_unix);
+        let updated = record.clone();
+        if updated != before {
+            self.save_durable_with_meta(path, meta)?;
+        }
         Ok(updated)
     }
 
@@ -2450,6 +2614,11 @@ impl UnlockedKeystore {
                     partial_output_shannons: None,
                     burn_synced_to_guard: false,
                     prepared_tx_json: None,
+                    signed_tx_bytes_hex: None,
+                    lifecycle: BurnLifecycle::RpcAcceptedPending,
+                    last_observed_status: Some("committed".into()),
+                    confirmations: None,
+                    confirmed_at_unix: None,
                     broadcast_completed: true,
                 });
                 wiped_on_chain_lock_args.push(entry.lock_args_hex.to_lowercase());
@@ -3184,6 +3353,9 @@ pub fn evaluate_vault_chain_safety(
 
 #[cfg(test)]
 mod tests {
+    fn confirm_for_test(ks: &mut UnlockedKeystore, path: &std::path::Path, variant: VaultVariant, index: u32) {
+        ks.record_tx_observation(path, variant, index, "committed", Some(6), 1_800_000_000, None).unwrap();
+    }
     use super::*;
     use crate::vault::SighashModeArg;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3236,7 +3408,7 @@ mod tests {
                     partial_inputs: vec![],
                     partial_output_shannons: Some("10000000000".into()),
                     fee_shannons: Some(2000),
-                    prepared_tx_json: None,
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 1_700_000_010,
             )
@@ -3274,7 +3446,7 @@ mod tests {
                     partial_inputs: vec![],
                     partial_output_shannons: None,
                     fee_shannons: None,
-                    prepared_tx_json: None,
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 1_700_000_020,
             )
@@ -3325,9 +3497,9 @@ mod tests {
         };
 
         let path_a = temp_keystore_path("guard_a");
-        let dev_a_path = path_a.with_file_name("guard_a_device.json");
+        let dev_a_path = path_a.with_file_name(format!("{}_device.json", path_a.file_name().unwrap().to_str().unwrap()));
         let path_b = temp_keystore_path("guard_b");
-        let dev_b_path = path_b.with_file_name("guard_b_device.json");
+        let dev_b_path = path_b.with_file_name(format!("{}_device.json", path_b.file_name().unwrap().to_str().unwrap()));
 
         // 1. Create fresh keystore on PC-A & init device state.
         let mut ks_a = UnlockedKeystore::create_new(&path_a, "guard-pass-2026", 1_700_000_000)
@@ -3499,23 +3671,23 @@ mod tests {
         assert!(!signed_v0.burn_record.broadcast_completed);
         assert!(signed_v0.burn_record.prepared_tx_json.is_some());
 
-        // Broadcast completes -> update_burn_receipt flips broadcast_completed = true
-        let updated_burn = ks_a
+        // RPC accepted -> legacy mark true only reaches rpc_accepted_pending, then confirm on chain.
+        let _rpc_burn0 = ks_a
             .update_burn_receipt(
                 &path_a,
                 VaultVariant::WotsC,
                 0,
                 BurnReceiptUpdate {
-                    tx_hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    tx_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .into(),
                     cycles: Some(9_793_226),
                     fee_shannons: Some(1164),
                     increment_bump: false,
-                    mark_broadcast_completed: Some(true),
-                },
+                    mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None},
             )
             .expect("update receipt");
-        assert!(updated_burn.broadcast_completed);
+        assert_eq!(_rpc_burn0.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert!(!_rpc_burn0.broadcast_completed);
 
         // 5. Simulate Phone assembling a shadow backup `.woov` from original base_env_a
         //    + incremental patch for Vault #1 + public burn receipt for Vault #0!
@@ -3529,7 +3701,9 @@ mod tests {
             guard_enabled: true,
         });
         phone_assembled.incremental_patches.push(patch_v1.clone());
+        confirm_for_test(&mut ks_a, &path_a, VaultVariant::WotsC, 0);
         let vault0_entry = ks_a.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let updated_burn = vault0_entry.burn_record.clone().unwrap();
         let (v0_tomb_nonce, v0_tomb_cipher) = ks_a
             .seal_entry_burn_tombstone(VaultVariant::WotsC, 0)
             .expect("seal v0 burn tombstone");
@@ -3681,12 +3855,12 @@ mod tests {
                     partial_inputs: vec![],
                     partial_output_shannons: None,
                     fee_shannons: Some(1164),
-                    prepared_tx_json: None,
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 1_700_000_030,
             )
             .expect("burn v1");
-        let confirmed_v1_burn = ks_a
+        let _rpc_v1_burn = ks_a
             .update_burn_receipt(
                 &path_a,
                 VaultVariant::WotsC,
@@ -3696,11 +3870,12 @@ mod tests {
                     cycles: Some(9_800_000),
                     fee_shannons: Some(1164),
                     increment_bump: false,
-                    mark_broadcast_completed: Some(true),
-                },
+                    mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None},
             )
             .expect("mark v1 broadcast completed");
+        confirm_for_test(&mut ks_a, &path_a, VaultVariant::WotsC, 1);
         let v1_entry = ks_a.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
+        let confirmed_v1_burn = v1_entry.burn_record.clone().unwrap();
         let (v1_tomb_nonce, v1_tomb_cipher) = ks_a
             .seal_entry_burn_tombstone(VaultVariant::WotsC, 1)
             .expect("seal v1 burn tombstone");
@@ -3788,7 +3963,7 @@ mod tests {
                     partial_inputs: vec![],
                     partial_output_shannons: None,
                     fee_shannons: Some(1164),
-                    prepared_tx_json: None,
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 1_700_000_040,
             )
@@ -3845,8 +4020,7 @@ mod tests {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
-                broadcast_completed: true,
-            },
+                broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None},
         });
         let forged_missing_json = serde_json::to_string_pretty(&env).unwrap();
         assert!(
@@ -4025,13 +4199,16 @@ mod tests {
                     cycles: Some(9_800_000),
                     fee_shannons: Some(1164),
                     increment_bump: false,
-                    mark_broadcast_completed: Some(true),
-                },
+                    mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None},
             )
             .unwrap();
+        assert_eq!(confirmed.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert!(ks.mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None).is_err());
+        confirm_for_test(&mut ks, &path, VaultVariant::WotsC, 0);
+        let confirmed = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.clone().unwrap();
         let (nonce, cipher) = ks
             .seal_entry_burn_tombstone(VaultVariant::WotsC, 0)
-            .expect("seal succeeds after broadcast");
+            .expect("seal succeeds after chain confirmation");
         let entry_after = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
         let qr = guard
             .build_burn_qr_session(&entry_after, &confirmed, nonce, cipher)
@@ -4150,8 +4327,7 @@ mod tests {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
-                broadcast_completed: true,
-            },
+                broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None},
         }
     }
 
@@ -4232,17 +4408,18 @@ mod tests {
                     partial_inputs: vec![],
                     partial_output_shannons: None,
                     fee_shannons: Some(1200),
-                    prepared_tx_json: Some("{\"mode\":\"all\"}".into()),
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 now + 1000 + tag,
             ).unwrap();
-            let updated = ks.update_burn_receipt(
+            let _rpc_update = ks.update_burn_receipt(
                 &path_a, VaultVariant::WotsC, entry.index,
                 BurnReceiptUpdate {
                     tx_hash: tx_hash.clone(), cycles: Some(9_800_000), fee_shannons: Some(1200),
-                    increment_bump: false, mark_broadcast_completed: Some(true),
-                },
+                    increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None},
             ).unwrap();
+            confirm_for_test(ks, &path_a, VaultVariant::WotsC, entry.index);
+            let updated = ks.get_entry_summary(VaultVariant::WotsC, entry.index).unwrap().burn_record.clone().unwrap();
             let (tn, tc) = ks.seal_entry_burn_tombstone(VaultVariant::WotsC, entry.index).unwrap();
             let entry_after = ks.get_entry_summary(VaultVariant::WotsC, entry.index).unwrap().clone();
             let sess = guard.build_burn_qr_session(&entry_after, &updated, tn, tc).unwrap();
@@ -4263,6 +4440,7 @@ mod tests {
         let (_tx_b, receipt_b_json) = burn_on_pc(&mut ks, &la_b, 11);
         let (tx_c, _receipt_c_not_on_phone) = burn_on_pc(&mut ks, &la_c, 22);
         let (_tx_d, _receipt_d_not_on_phone) = burn_on_pc(&mut ks, &la_d, 33);
+        confirm_for_test(&mut ks, &path_a, VaultVariant::WotsC, patches["B"].index);
         ks.mark_burn_synced_to_guard(&path_a, VaultVariant::WotsC, patches["B"].index, None).unwrap();
 
         // Phone assembles shadow .woov: base_envelope + patches for A, C, D + B's compact public burn receipt.
@@ -4306,7 +4484,7 @@ mod tests {
                     variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: idx,
                     msg_hex: encode_0x(&[0x99; 32]), tx_hash: encode_0x(&[0x98; 32]),
                     destination: "ckt1x".into(), partial_inputs: vec![], partial_output_shannons: None,
-                    fee_shannons: Some(1200), prepared_tx_json: None,
+                    fee_shannons: Some(1200), prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 now + 3000,
             ).unwrap_err();
@@ -4367,7 +4545,7 @@ mod tests {
                 variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: idx_a,
                 msg_hex: encode_0x(&[0x77; 32]), tx_hash: encode_0x(&[0x76; 32]),
                 destination: "ckt1a".into(), partial_inputs: vec![], partial_output_shannons: None,
-                fee_shannons: Some(1200), prepared_tx_json: None,
+                fee_shannons: Some(1200), prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
             },
             now + 4000,
         );
@@ -4387,7 +4565,7 @@ mod tests {
                 variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: idx_c,
                 msg_hex: encode_0x(&[0x99; 32]), tx_hash: encode_0x(&[0x98; 32]),
                 destination: "ckt1x".into(), partial_inputs: vec![], partial_output_shannons: None,
-                fee_shannons: Some(1200), prepared_tx_json: None,
+                fee_shannons: Some(1200), prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
             },
             now + 5000,
         ).is_err());
@@ -4465,14 +4643,14 @@ mod tests {
                 variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::Partial, index: 1,
                 msg_hex: encode_0x(&[0x12; 32]), tx_hash: encode_0x(&[0x34; 32]),
                 destination: "ckt1dest".into(), partial_inputs: vec![], partial_output_shannons: Some("1000".into()),
-                fee_shannons: Some(1000), prepared_tx_json: None,
+                fee_shannons: Some(1000), prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
             },
             1_700_000_200,
         ).unwrap();
         ks.update_burn_receipt(&path, VaultVariant::WotsC, 1, BurnReceiptUpdate {
             tx_hash: encode_0x(&[0x34; 32]), cycles: None, fee_shannons: Some(1000),
-            increment_bump: false, mark_broadcast_completed: Some(true),
-        }).unwrap();
+            increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None}).unwrap();
+        confirm_for_test(&mut ks, &path, VaultVariant::WotsC, 1);
         let (tn, tc) = ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 1).unwrap();
         assert_eq!(B64.decode(&tc).unwrap().len(), COMPACT_TOMBSTONE_CT_LEN);
         let v1_entry = ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
@@ -4744,7 +4922,7 @@ mod tests {
             partial_inputs: vec![],
             partial_output_shannons: None,
             fee_shannons: None,
-            prepared_tx_json: None,
+            prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
         }
     }
 
@@ -4867,6 +5045,7 @@ mod tests {
         l1.create_next_vault(&path_l1, VaultVariant::WotsC, 1_700_000_005).unwrap();
         let old_backup_json = l1.export_encrypted_backup(&path_l1).unwrap();
         l1.sign_once_and_burn(&path_l1, burn_req(0, 11), 1_700_000_020).unwrap();
+        confirm_for_test(&mut l1, &path_l1, VaultVariant::WotsC, 0);
         l1.mark_burn_synced_to_guard(&path_l1, VaultVariant::WotsC, 0, None).unwrap();
         let local_burn_rec_before = l1.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.clone();
         let bytes_before = fs::read(&path_l1).unwrap();
@@ -4894,6 +5073,7 @@ mod tests {
         fs::copy(&path_l2, &path_clone).unwrap();
         let mut cloned = UnlockedKeystore::unlock(&path_clone, pass).unwrap();
         cloned.sign_once_and_burn(&path_clone, burn_req(0, 33), 1_700_000_030).unwrap();
+        confirm_for_test(&mut cloned, &path_clone, VaultVariant::WotsC, 0);
         cloned.mark_burn_synced_to_guard(&path_clone, VaultVariant::WotsC, 0, None).unwrap();
         let burned_backup_json = cloned.export_encrypted_backup(&path_clone).unwrap();
         assert!(cloned.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().burn_synced_to_guard);
@@ -4941,9 +5121,9 @@ mod tests {
                 cycles: None,
                 fee_shannons: None,
                 increment_bump: false,
-                mark_broadcast_completed: Some(true),
-            },
+                mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None},
         ).unwrap();
+        confirm_for_test(&mut phone_base_ks, &path_phone_src, VaultVariant::WotsC, 1);
         let entry1 = phone_base_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
         let rec1 = entry1.burn_record.clone().unwrap();
         let (nonce_b64, cipher_b64) = phone_base_ks
@@ -4977,8 +5157,7 @@ mod tests {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
-                broadcast_completed: true,
-            },
+                broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None},
         };
         let empty_base_pt = KeystorePlaintext {
             entries_c: vec![], // vault not in phone base (was incremental patch, now deleted)
@@ -5399,8 +5578,7 @@ mod tests {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
-                broadcast_completed: true,
-            }).unwrap());
+                broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None}).unwrap());
 
         for perm in [
             vec![burn_copy.clone(), base_e.clone(), live_b.clone()],
@@ -5642,8 +5820,7 @@ mod tests {
             destination: "d".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
             variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
             ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
-            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
-        };
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None};
         b1.burn_record = Some(mk_rec(0x11));
         let mut b2 = b1.clone();
         b2.burn_record = Some(mk_rec(0x22));
@@ -5709,8 +5886,8 @@ mod tests {
         src_ks.sign_once_and_burn(&src_path, burn_req(1, 88), 1_700_000_020).unwrap();
         src_ks.update_burn_receipt(&src_path, VaultVariant::WotsC, 1, BurnReceiptUpdate {
             tx_hash: src_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
-            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),
-        }).unwrap();
+            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None}).unwrap();
+        confirm_for_test(&mut src_ks, &src_path, VaultVariant::WotsC, 1);
         let actual_rec = src_ks.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.clone().unwrap();
         let (nonce_b64, cipher_b64) = src_ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 1).unwrap();
         let receipt = PublicBurnReceipt {
@@ -5719,8 +5896,7 @@ mod tests {
             created_at_unix: vault1.created_at_unix, tombstone_nonce_b64: nonce_b64, tombstone_cipher_b64: cipher_b64,
             burn_record: BurnRecord {
                 tx_hash: actual_rec.tx_hash.clone(), message_digest_hex: actual_rec.tx_hash.clone(),
-                ..actual_rec.clone()
-            },
+                ..actual_rec.clone()},
         };
         let mut phone_env = EncryptedEnvelope::seal(
             &KeystorePlaintext { entries_c: vec![], entries_plus: vec![], guard_enabled: false, guard_revision: 0, bound_device_id: None },
@@ -5855,8 +6031,7 @@ mod tests {
             destination: "destA".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
             variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
             ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
-            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
-        };
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None};
         let local = UnlockedKeystore::unlock(&path, pass).unwrap();
 
         // 1. Malformed rec.index != entry.index -> reject.
@@ -5898,8 +6073,8 @@ mod tests {
         src.sign_once_and_burn(&path_src, burn_req(1, 21), 1_700_000_020).unwrap();
         src.update_burn_receipt(&path_src, VaultVariant::WotsC, 1, BurnReceiptUpdate {
             tx_hash: src.get_entry_summary(VaultVariant::WotsC, 1).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
-            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),
-        }).unwrap();
+            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None}).unwrap();
+        confirm_for_test(&mut src, &path_src, VaultVariant::WotsC, 1);
         let e1 = src.get_entry_summary(VaultVariant::WotsC, 1).unwrap().clone();
         let (nonce1, ct1) = src.seal_entry_burn_tombstone(VaultVariant::WotsC, 1).unwrap();
 
@@ -5970,8 +6145,7 @@ mod tests {
             destination: "destA".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
             variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: Some("0x11".into()),
             ctr: Some(3), bump_count: 0, last_fee_shannons: Some(1000), partial_inputs: vec![],
-            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: Some("txA".into()), broadcast_completed: false,
-        };
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: Some("txA".into()), broadcast_completed: false,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::SignedFrozen, last_observed_status: None, confirmations: None, confirmed_at_unix: None};
         let mut e1 = base_e.clone(); e1.wipe_secret(); e1.burn_record = Some(base_rec.clone());
         let mut r2 = base_rec.clone();
         r2.signed_at_unix = 20; r2.broadcast_completed = true;
@@ -6069,8 +6243,7 @@ mod tests {
             signed_at_unix: 1_700_000_030, variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All,
             witness_lock_hex: Some("0x1234".into()), ctr: Some(1), bump_count: 1, last_fee_shannons: Some(5000),
             partial_inputs: vec![], partial_output_shannons: None, burn_synced_to_guard: true,
-            prepared_tx_json: None, broadcast_completed: true,
-        };
+            prepared_tx_json: None, broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None};
         let mut burned_e = live_e.clone();
         burned_e.wipe_secret();
         burned_e.burn_record = Some(b_rec.clone());
@@ -6082,8 +6255,7 @@ mod tests {
             destination: String::new(), cycles: None, witness_bytes: 293,
             signed_at_unix: 1_700_000_020, variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All,
             witness_lock_hex: None, ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
-            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
-        };
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None};
         let dummy_entry_for_tomb = VaultEntry { burn_record: Some(phone_rec_for_seal.clone()), ..burned_e.clone() };
         // seal_burn_tombstone requires record.broadcast_completed == true (ok):
         let (tn, tc) = seal_burn_tombstone(&dummy_entry_for_tomb, &phone_rec_for_seal, &src.enc_key, src.kdf_salt_b64()).unwrap();
@@ -6133,11 +6305,12 @@ mod tests {
         src.sign_once_and_burn(&path, burn_req(0, 30), 1_700_000_020).unwrap();
         src.update_burn_receipt(&path, VaultVariant::WotsC, 0, BurnReceiptUpdate {
             tx_hash: src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
-            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),
-        }).unwrap();
+            cycles: None, fee_shannons: None, increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None}).unwrap();
+        confirm_for_test(&mut src, &path, VaultVariant::WotsC, 0);
         let e_burned = src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
         let mut base_unbcast_rec = e_burned.burn_record.clone().unwrap();
         base_unbcast_rec.broadcast_completed = false;
+        base_unbcast_rec.lifecycle = BurnLifecycle::RpcAcceptedPending;
         base_unbcast_rec.burn_synced_to_guard = false;
         let (tn, tc) = seal_burn_tombstone(&e_burned, &e_burned.burn_record.clone().unwrap(), &src.enc_key, src.kdf_salt_b64()).unwrap();
         let r_true = PublicBurnReceipt {
@@ -6193,8 +6366,7 @@ mod tests {
                 destination: dest.to_string(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
                 variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
                 ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
-                partial_output_shannons: None, burn_synced_to_guard: false, prepared_tx_json: None, broadcast_completed: true,
-            });
+                partial_output_shannons: None, burn_synced_to_guard: false, prepared_tx_json: None, broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None});
             e
         };
         let arr = [mk(""), mk("destA"), mk("destB")];
@@ -6244,8 +6416,7 @@ mod tests {
         src.sign_once_and_burn(&path, burn_req(0, 41), 1_700_000_020).unwrap();
         src.update_burn_receipt(&path, VaultVariant::WotsC, 0, BurnReceiptUpdate {
             tx_hash: src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().tx_hash.clone(),
-            cycles: Some(12345), fee_shannons: Some(777), increment_bump: false, mark_broadcast_completed: Some(true),
-        }).unwrap();
+            cycles: Some(12345), fee_shannons: Some(777), increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None}).unwrap();
         // Craft base burn record with later signed_at (50) and fuller desktop fields, unbroadcasted:
         {
             let r = src.plaintext.entries_c[0].burn_record.as_mut().unwrap();
@@ -6253,6 +6424,7 @@ mod tests {
             r.destination = "ckt1_authoritative_base_dest".to_string();
             r.signed_at_unix = 1_700_000_050;
             r.broadcast_completed = false;
+            r.lifecycle = BurnLifecycle::RpcAcceptedPending;
         }
         src.save_durable(&path).unwrap();
         let base_e = src.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
@@ -6262,6 +6434,7 @@ mod tests {
         let mut earlier_rec = base_rec.clone();
         earlier_rec.signed_at_unix = 1_700_000_010;
         earlier_rec.broadcast_completed = true;
+        earlier_rec.lifecycle = BurnLifecycle::ConfirmedOnChain;
         let earlier_e = VaultEntry {
             burn_record: Some(earlier_rec.clone()),
             created_at_unix: 1_700_000_010,
@@ -6276,8 +6449,7 @@ mod tests {
             burn_record: BurnRecord {
                 destination: "ckt1_tampered_outer_destination".to_string(),
                 last_fee_shannons: Some(999_999_999),
-                ..earlier_rec
-            },
+                ..earlier_rec},
         };
         let mut env = EncryptedEnvelope::seal(&src.plaintext, &src.enc_key, &src.kdf, None).unwrap();
         env.public_burn_receipts = vec![receipt];
@@ -6304,8 +6476,7 @@ mod tests {
             destination: "d".into(), cycles: None, witness_bytes: 292, signed_at_unix: 10,
             variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, witness_lock_hex: None,
             ctr: None, bump_count: 0, last_fee_shannons: None, partial_inputs: vec![],
-            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,
-        };
+            partial_output_shannons: None, burn_synced_to_guard: true, prepared_tx_json: None, broadcast_completed: true,signed_tx_bytes_hex: None, lifecycle: BurnLifecycle::ConfirmedOnChain, last_observed_status: None, confirmations: None, confirmed_at_unix: None};
         // Valid legacy baseline:
         let valid_payload = BurnTombstonePayload {
             variant: VaultVariant::WotsC, index: 0, lock_args_hex: la.clone(),
@@ -6336,5 +6507,469 @@ mod tests {
         bad_receipt.tombstone_cipher_b64 = B64.encode(ct2);
         let err = open_burn_tombstone(&bad_receipt, &key, &kdf.salt_b64).expect_err("inner variant mismatch must fail");
         assert!(err.contains("inner burn variant mismatch"), "{err}");
+    }
+
+
+    #[test]
+    fn test_burn_lifecycle_fault_injection_restart_and_archive_cleanup() {
+        let path = temp_keystore_path("lifecycle_fault");
+        let pass = "lifecycle-pass-123";
+        let mut ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let signed = ks
+            .sign_once_and_burn(
+                &path,
+                SignRequest {
+                    variant: VaultVariant::WotsC,
+                    sighash_mode: SighashModeArg::All,
+                    index: 0,
+                    msg_hex: encode_0x(&[0x21; 32]),
+                    tx_hash: encode_0x(&[0x22; 32]),
+                    destination: "ckt1dest".into(),
+                    partial_inputs: vec![],
+                    partial_output_shannons: None,
+                    fee_shannons: Some(1200),
+                    prepared_tx_json: Some(
+                        "{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x010203\"}".into(),
+                    ),
+                },
+                1_700_000_010,
+            )
+            .unwrap();
+        assert_eq!(signed.burn_record.lifecycle, BurnLifecycle::SignedFrozen);
+
+        // Persist full signed bytes BEFORE any RPC broadcast and reload from disk (crash/restart).
+        let persisted = ks
+            .update_burn_receipt(
+                &path,
+                VaultVariant::WotsC,
+                0,
+                BurnReceiptUpdate {
+                    tx_hash: encode_0x(&[0x22; 32]),
+                    cycles: Some(123),
+                    fee_shannons: Some(1200),
+                    increment_bump: false,
+                    mark_broadcast_completed: None,
+                    signed_tx_bytes_hex: Some("0x010203abcd".into()),
+                    broadcast_outcome: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            persisted.signed_tx_bytes_hex.as_deref(),
+            Some("0x010203abcd")
+        );
+        let reloaded = UnlockedKeystore::unlock(&path, pass).unwrap();
+        let r = reloaded
+            .get_entry_summary(VaultVariant::WotsC, 0)
+            .unwrap()
+            .burn_record
+            .as_ref()
+            .unwrap();
+        assert_eq!(r.lifecycle, BurnLifecycle::SignedFrozen);
+        assert_eq!(
+            r.prepared_tx_json.as_deref(),
+            Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x010203\"}")
+        );
+        assert_eq!(r.signed_tx_bytes_hex.as_deref(), Some("0x010203abcd"));
+        assert!(r.witness_lock_hex.is_some());
+
+        // Frozen tx bytes cannot be mutated by a normal Retry.
+        let mut ks = UnlockedKeystore::unlock(&path, pass).unwrap();
+        assert!(
+            ks.update_burn_receipt(
+                &path,
+                VaultVariant::WotsC,
+                0,
+                BurnReceiptUpdate {
+                    tx_hash: encode_0x(&[0x22; 32]),
+                    cycles: None,
+                    fee_shannons: None,
+                    increment_bump: false,
+                    mark_broadcast_completed: None,
+                    signed_tx_bytes_hex: Some("0xdeadbeef".into()),
+                    broadcast_outcome: None,
+                }
+            )
+            .is_err()
+        );
+
+        // pending timeout, dropped, unknown, rejected, RPC error ALL fail closed and preserve recovery bytes.
+        for outcome in [
+            "pending_timeout",
+            "dropped",
+            "unknown",
+            "rejected",
+            "rpc_error",
+        ] {
+            let after = ks
+                .update_burn_receipt(
+                    &path,
+                    VaultVariant::WotsC,
+                    0,
+                    BurnReceiptUpdate {
+                        tx_hash: encode_0x(&[0x22; 32]),
+                        cycles: None,
+                        fee_shannons: None,
+                        increment_bump: false,
+                        mark_broadcast_completed: None,
+                        signed_tx_bytes_hex: None,
+                        broadcast_outcome: Some(outcome.into()),
+                    },
+                )
+                .unwrap();
+            assert!(
+                !after.lifecycle.is_confirmed_or_archived(),
+                "outcome {outcome}"
+            );
+            assert!(after.prepared_tx_json.is_some() && after.signed_tx_bytes_hex.is_some());
+            assert!(
+                ks.mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None)
+                    .is_err()
+            );
+            assert!(
+                ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 0)
+                    .is_err()
+            );
+            assert_eq!(after.lifecycle, BurnLifecycle::SignedFrozen);
+            // Drop in-memory state and reload from disk to prove failure state is durable too.
+            ks = UnlockedKeystore::unlock(&path, pass).unwrap();
+        }
+
+        // RPC accepted -> rpc_accepted_pending, still cannot archive.
+        let accepted = ks
+            .update_burn_receipt(
+                &path,
+                VaultVariant::WotsC,
+                0,
+                BurnReceiptUpdate {
+                    tx_hash: encode_0x(&[0x22; 32]),
+                    cycles: None,
+                    fee_shannons: None,
+                    increment_bump: false,
+                    mark_broadcast_completed: None,
+                    signed_tx_bytes_hex: None,
+                    broadcast_outcome: Some("rpc_accepted".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(accepted.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert!(!accepted.broadcast_completed);
+        assert!(
+            ks.mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None)
+                .is_err()
+        );
+
+        // Committed but only 5 confirmations -> still pending lifecycle and materials retained.
+        let c5 = ks
+            .record_tx_observation(
+                &path,
+                VaultVariant::WotsC,
+                0,
+                "committed",
+                Some(5),
+                1_700_000_100,
+                None,
+            )
+            .unwrap();
+        assert_eq!(c5.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert!(
+            ks.mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None)
+                .is_err()
+        );
+
+        // Committed with 6 confirmations -> confirmed_on_chain; materials retained until BURN sync.
+        let c6 = ks
+            .record_tx_observation(
+                &path,
+                VaultVariant::WotsC,
+                0,
+                "committed",
+                Some(6),
+                1_700_000_110,
+                None,
+            )
+            .unwrap();
+        assert_eq!(c6.lifecycle, BurnLifecycle::ConfirmedOnChain);
+        assert!(c6.prepared_tx_json.is_some() && c6.signed_tx_bytes_hex.is_some());
+
+        // Regression (k3.1-pro Reviewer Blocker): a prior confirmed_on_chain must NOT stick
+        // across a later fresh non-committed / dropped / reorg observation.
+        let after_unknown = ks
+            .record_tx_observation(
+                &path, VaultVariant::WotsC, 0, "unknown", None, 1_700_000_115, None,
+            )
+            .unwrap();
+        assert_eq!(after_unknown.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert!(!after_unknown.broadcast_completed);
+        assert!(after_unknown.prepared_tx_json.is_some() && after_unknown.signed_tx_bytes_hex.is_some());
+        assert!(ks.mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None).is_err());
+        assert!(ks.seal_entry_burn_tombstone(VaultVariant::WotsC, 0).is_err());
+        // Re-confirm >=6 restores confirmed_on_chain for this test's archive step.
+        ks.record_tx_observation(&path, VaultVariant::WotsC, 0, "committed", Some(6), 1_700_000_118, None).unwrap();
+
+        assert!(
+            ks.mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None)
+                .is_ok()
+        );
+        let archived = ks
+            .get_entry_summary(VaultVariant::WotsC, 0)
+            .unwrap()
+            .burn_record
+            .clone()
+            .unwrap();
+        assert_eq!(archived.lifecycle, BurnLifecycle::GuardBurnArchived);
+        assert!(archived.burn_synced_to_guard);
+        assert!(archived.prepared_tx_json.is_none() && archived.signed_tx_bytes_hex.is_none());
+        let disk = UnlockedKeystore::unlock(&path, pass).unwrap();
+        assert_eq!(
+            disk.get_entry_summary(VaultVariant::WotsC, 0)
+                .unwrap()
+                .burn_record
+                .as_ref()
+                .unwrap()
+                .lifecycle,
+            BurnLifecycle::GuardBurnArchived
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_legacy_encrypted_burn_record_migration_preserves_fields_and_stays_fail_closed() {
+        let path = temp_keystore_path("legacy_migrate");
+        let pass = "legacy-pass-12345";
+        let mut ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        ks.sign_once_and_burn(
+            &path,
+            SignRequest {
+                variant: VaultVariant::WotsC,
+                sighash_mode: SighashModeArg::All,
+                index: 0,
+                msg_hex: encode_0x(&[0x31; 32]),
+                tx_hash: encode_0x(&[0x32; 32]),
+                destination: "ckt1legacy".into(),
+                partial_inputs: vec![],
+                partial_output_shannons: None,
+                fee_shannons: Some(1500),
+                prepared_tx_json: Some(
+                    "{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0xbeef\"}".into(),
+                ),
+            },
+            1_700_000_010,
+        )
+        .unwrap();
+
+        // Build an actual legacy ciphertext payload with NO `lifecycle` field and
+        // legacy `broadcastCompleted: true` (the old pending-timeout ambiguity).
+        let mut pt = serde_json::to_value(&ks.plaintext).unwrap();
+        let rec_json = &mut pt["entriesC"][0]["burnRecord"];
+        rec_json.as_object_mut().unwrap().remove("lifecycle");
+        rec_json.as_object_mut().unwrap().remove("signedTxBytesHex");
+        rec_json["broadcastCompleted"] = serde_json::json!(true);
+        rec_json["bumpCount"] = serde_json::json!(4);
+        let mut json_bytes = serde_json::to_vec(&pt).unwrap();
+
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let mut env = EncryptedEnvelope {
+            format: ENVELOPE_FORMAT.into(),
+            version: ENVELOPE_VERSION,
+            kdf: ks.kdf.clone(),
+            cipher: CIPHER_NAME.into(),
+            nonce_b64: B64.encode(nonce_bytes),
+            ciphertext_b64: String::new(),
+            meta: None,
+            incremental_patches: Vec::new(),
+            public_burn_receipts: Vec::new(),
+        };
+        let aad = env.aad_bytes();
+        let cipher = Aes256Gcm::new_from_slice(&ks.enc_key[..]).unwrap();
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &json_bytes,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        json_bytes.zeroize();
+        env.ciphertext_b64 = B64.encode(ct);
+        write_atomic_secure(&path, &serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+
+        let mut migrated = UnlockedKeystore::unlock(&path, pass).unwrap();
+        let r = migrated
+            .get_entry_summary(VaultVariant::WotsC, 0)
+            .unwrap()
+            .burn_record
+            .clone()
+            .unwrap();
+        assert_eq!(r.lifecycle, BurnLifecycle::RpcAcceptedPending);
+        assert!(
+            r.broadcast_completed,
+            "legacy field preserved verbatim on load"
+        );
+        assert_eq!(r.bump_count, 4);
+        assert_eq!(r.last_fee_shannons, Some(1500));
+        assert_eq!(r.destination, "ckt1legacy");
+        assert_eq!(
+            r.prepared_tx_json.as_deref(),
+            Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0xbeef\"}")
+        );
+        assert!(
+            migrated
+                .mark_burn_synced_to_guard(&path, VaultVariant::WotsC, 0, None)
+                .is_err()
+        );
+        assert!(
+            migrated
+                .seal_entry_burn_tombstone(VaultVariant::WotsC, 0)
+                .is_err()
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_all_sign_rejects_missing_frozen_unsigned_bytes_before_wiping_key() {
+        let path = temp_keystore_path("missing_unsigned");
+        let pass = "missing-unsigned-pass";
+        let mut ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let err = ks
+            .sign_once_and_burn(
+                &path,
+                SignRequest {
+                    variant: VaultVariant::WotsC,
+                    sighash_mode: SighashModeArg::All,
+                    index: 0,
+                    msg_hex: encode_0x(&[0x41; 32]),
+                    tx_hash: encode_0x(&[0x42; 32]),
+                    destination: "ckt1dest".into(),
+                    partial_inputs: vec![],
+                    partial_output_shannons: None,
+                    fee_shannons: Some(1200),
+                    prepared_tx_json: Some("{\"mode\":\"all\"}".into()),
+                },
+                1_700_000_010,
+            )
+            .unwrap_err();
+        assert!(err.contains("unsignedTxBytesHex"));
+        assert!(
+            ks.get_entry_summary(VaultVariant::WotsC, 0)
+                .unwrap()
+                .sk_seed_hex
+                .is_some()
+        );
+        assert!(
+            UnlockedKeystore::unlock(&path, pass)
+                .unwrap()
+                .get_entry_summary(VaultVariant::WotsC, 0)
+                .unwrap()
+                .sk_seed_hex
+                .is_some()
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_all_tx_hash_immutable_and_failed_archive_save_rolls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_archive_rollback_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ks.enc");
+        let pass = "archive-rollback-pass";
+        let mut ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let original_hash = encode_0x(&[0x51; 32]);
+        ks.sign_once_and_burn(&path, SignRequest {
+            variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: 0,
+            msg_hex: encode_0x(&[0x52; 32]), tx_hash: original_hash.clone(),
+            destination: "ckt1dest".into(), partial_inputs: vec![], partial_output_shannons: None,
+            fee_shannons: Some(1200),
+            prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x0102\"}".into()),
+        }, 1_700_000_010).unwrap();
+
+        // A different tx hash (even one that is committed on chain) cannot be injected via update_burn_receipt.
+        let swap_err = ks.update_burn_receipt(&path, VaultVariant::WotsC, 0, BurnReceiptUpdate {
+            tx_hash: encode_0x(&[0x99; 32]), cycles: None, fee_shannons: None, increment_bump: false,
+            mark_broadcast_completed: None, signed_tx_bytes_hex: None, broadcast_outcome: None,
+        });
+        assert!(swap_err.is_err());
+        assert_eq!(ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.as_ref().unwrap().tx_hash, original_hash);
+
+        ks.update_burn_receipt(&path, VaultVariant::WotsC, 0, BurnReceiptUpdate {
+            tx_hash: original_hash.clone(), cycles: None, fee_shannons: None, increment_bump: false,
+            mark_broadcast_completed: None, signed_tx_bytes_hex: Some("0x0102abcd".into()), broadcast_outcome: None,
+        }).unwrap();
+        ks.record_tx_observation(&path, VaultVariant::WotsC, 0, "committed", Some(6), 1_700_000_020, None).unwrap();
+        // Fault-inject durable write failure: pass a directory path where the keystore file is expected.
+        // write_atomic_secure creates `<dir>.tmp` then `rename` onto an existing non-empty directory fails.
+        let bad_target = dir.join("existing_dir_target");
+        fs::create_dir_all(&bad_target).unwrap();
+        fs::write(bad_target.join("keep"), b"non-empty").unwrap();
+        let err = ks.mark_burn_synced_to_guard(&bad_target, VaultVariant::WotsC, 0, None);
+        assert!(err.is_err(), "archive to unwritable target must fail");
+        let mem_rec = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.clone().unwrap();
+        assert_eq!(mem_rec.lifecycle, BurnLifecycle::ConfirmedOnChain, "RAM lifecycle must roll back on failed save");
+        assert!(mem_rec.prepared_tx_json.is_some(), "RAM prepared_tx_json must not be lost on failed save");
+        assert!(mem_rec.signed_tx_bytes_hex.is_some());
+        assert!(!mem_rec.burn_synced_to_guard);
+        let disk_rec = UnlockedKeystore::unlock(&path, pass).unwrap()
+            .get_entry_summary(VaultVariant::WotsC, 0).unwrap().burn_record.clone().unwrap();
+        assert_eq!(disk_rec.lifecycle, BurnLifecycle::ConfirmedOnChain);
+        assert!(disk_rec.prepared_tx_json.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_tag02_tombstone_imports_without_wiping_secret() {
+        let path = temp_keystore_path("legacy_t02_a");
+        let import_path = temp_keystore_path("legacy_t02_b");
+        let pass = "legacy-t02-pass-123";
+        let ks = UnlockedKeystore::create_new(&path, pass, 1_700_000_000).unwrap();
+        let entry = ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap().clone();
+        let orig_sk = entry.sk_seed_hex.clone().unwrap();
+
+        // Seal a valid legacy tag-0x02 compact tombstone (broadcast-only AAD).
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce_b64 = B64.encode(nonce_bytes);
+        let tx_hash = encode_0x(&[0x71; 32]);
+        let aad = burn_tombstone_aad_v2_bytes(
+            ks.kdf_salt_b64(), entry.variant, entry.index, entry.created_at_unix,
+            &entry.lock_args_hex, &tx_hash, SighashModeArg::All, true,
+        );
+        let mut pt = [0u8; 5];
+        pt[0] = LEGACY_COMPACT_TOMBSTONE_PT_TAG;
+        pt[1..5].copy_from_slice(&(1_700_000_010u32).to_le_bytes());
+        let cipher = Aes256Gcm::new_from_slice(&ks.enc_key[..]).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &pt, aad: &aad }).unwrap();
+
+        let burn_rec = BurnRecord {
+            index: entry.index, message_digest_hex: tx_hash.clone(), tx_hash,
+            destination: "ckt1legacy".into(), cycles: None, witness_bytes: 292,
+            signed_at_unix: 1_700_000_010, variant: entry.variant, sighash_mode: SighashModeArg::All,
+            witness_lock_hex: None, ctr: None, bump_count: 0, last_fee_shannons: None,
+            partial_inputs: vec![], partial_output_shannons: None, burn_synced_to_guard: true,
+            prepared_tx_json: None, signed_tx_bytes_hex: None,
+            lifecycle: BurnLifecycle::RpcAcceptedPending, last_observed_status: Some("pending".into()),
+            confirmations: None, confirmed_at_unix: None, broadcast_completed: true,
+        };
+        let mut env = ks.read_or_seal_envelope(&path, None).unwrap();
+        env.public_burn_receipts.push(PublicBurnReceipt {
+            variant: entry.variant, index: entry.index, lock_args_hex: entry.lock_args_hex.clone(),
+            pk_root_hex: entry.pk_root_hex.clone(), pub_seed_hex: entry.pub_seed_hex.clone(),
+            randomizer_hex: entry.randomizer_hex.clone(), created_at_unix: entry.created_at_unix,
+            tombstone_nonce_b64: nonce_b64, tombstone_cipher_b64: B64.encode(ct), burn_record: burn_rec,
+        });
+        let imported = UnlockedKeystore::import_encrypted_backup_with_meta(
+            &import_path, &serde_json::to_string(&env).unwrap(), pass,
+        );
+        assert!(imported.is_ok(), "legacy receipt must not brick backup import: {:?}", imported.err());
+        let (imported_ks, _) = imported.unwrap();
+        let restored = imported_ks.get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+        assert_eq!(restored.sk_seed_hex.as_deref(), Some(orig_sk.as_str()), "secret must NOT be wiped by tag 0x02");
+        assert!(restored.chain_unverified, "unverified legacy tombstone keeps secret quarantined");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&import_path);
     }
 }

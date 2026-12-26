@@ -2,6 +2,7 @@ import { ccc } from "@ckb-ccc/core";
 import { TESTNET_SCRIPTS } from "@ckb-ccc/core/advanced";
 import { computeCkbTxMessageAll, computeCkbTxPartialMessage } from "./rfc446";
 import type {
+  BurnRecord,
   DeploymentConfig,
   FrozenInputRef,
   SighashMode,
@@ -102,7 +103,7 @@ export function vaultLockToAddress(
 export async function fetchVaultChainStatus(
   client: ccc.Client,
   lockScript: ccc.Script,
-  hasLocalBurnRecord: boolean,
+  burnRecord: BurnRecord | null,
 ): Promise<{ status: VaultChainStatus; liveCells: ccc.Cell[] }> {
   const liveCells: ccc.Cell[] = [];
   let balanceShannons = 0n;
@@ -124,7 +125,7 @@ export async function fetchVaultChainStatus(
   }
 
   let lifecycle: VaultChainStatus["lifecycle"] = "UNUSED";
-  if (hasLocalBurnRecord) {
+  if (burnRecord !== null) {
     lifecycle = "BURNED";
   } else if (liveCells.length > 0) {
     lifecycle = "FUNDED";
@@ -370,29 +371,88 @@ export async function prepareSweepTx(
   };
 }
 
+export interface FrozenBroadcastHooks {
+  /** Called with complete signed tx bytes BEFORE any RPC broadcast. */
+  beforeSend?: (signedTxBytesHex: string) => Promise<void>;
+}
+
+export function buildSignedAllTxBytesHex(
+  unsignedTxBytesHex: string,
+  witnessLockHex: string,
+): string {
+  const tx = ccc.Transaction.fromBytes(ccc.bytesFrom(unsignedTxBytesHex));
+  const signedWitness = ccc.WitnessArgs.from({
+    lock: witnessLockHex as ccc.Hex,
+  }).toBytes();
+  tx.witnesses[0] = ccc.hexFrom(signedWitness);
+  return ccc.hexFrom(tx.toBytes());
+}
+
+/** Reconstruct exact frozen signed tx HEX from durable record fields (zero signing). */
+export function resolveFrozenSignedTxHex(burn: BurnRecord): string | null {
+  if (burn.signedTxBytesHex && burn.signedTxBytesHex.startsWith("0x")) {
+    return burn.signedTxBytesHex;
+  }
+  if (burn.sighashMode === "all" && burn.witnessLockHex && burn.preparedTxJson) {
+    try {
+      const parsed = JSON.parse(burn.preparedTxJson) as { unsignedTxBytesHex?: string };
+      if (parsed.unsignedTxBytesHex) {
+        return buildSignedAllTxBytesHex(parsed.unsignedTxBytesHex, burn.witnessLockHex);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Exact rebroadcast of already-signed bytes — never invokes any WOTS or sponsor signer. */
+export async function broadcastFrozenSignedTxHex(
+  client: ccc.Client,
+  signedTxBytesHex: string,
+  waitCommit = true,
+  commitTimeoutMs = 30_000,
+): Promise<{ txHash: string; cycles: number | null; status: TxOnChainStatus; signedTxBytesHex: string }> {
+  const tx = ccc.Transaction.fromBytes(ccc.bytesFrom(signedTxBytesHex));
+  let cycles: number | null = null;
+  try {
+    const est = await client.estimateCycles(tx);
+    cycles = Number(est);
+  } catch {
+    // Keep retry available even when cycle estimation RPC is unavailable; BURN stays gated by chain status.
+  }
+  // sendTransactionNoCache avoids populating CCC's optimistic `status: "sent"` cache.
+  const txHash = await client.sendTransactionNoCache(tx);
+  const status = waitCommit ? await waitForTxCommitted(client, txHash, commitTimeoutMs) : "pending";
+  return { txHash, cycles, status, signedTxBytesHex };
+}
+
 export async function finalizeAndBroadcastSweep(
   client: ccc.Client,
   prepared: PreparedSweepTx,
   witnessLockHex: string,
   waitCommit = true,
   commitTimeoutMs = 30_000,
-): Promise<{ txHash: string; cycles: number | null; status: TxOnChainStatus }> {
-  const signedWitness = ccc.WitnessArgs.from({
-    lock: witnessLockHex as ccc.Hex,
-  }).toBytes();
-  prepared.tx.witnesses[0] = ccc.hexFrom(signedWitness);
+  hooks?: FrozenBroadcastHooks,
+): Promise<{ txHash: string; cycles: number | null; status: TxOnChainStatus; signedTxBytesHex: string }> {
+  const signedTxBytesHex = buildSignedAllTxBytesHex(
+    ccc.hexFrom(prepared.tx.toBytes()),
+    witnessLockHex,
+  );
+  await hooks?.beforeSend?.(signedTxBytesHex);
 
+  const tx = ccc.Transaction.fromBytes(ccc.bytesFrom(signedTxBytesHex));
   let cycles: number | null = null;
   try {
-    const est = await client.estimateCycles(prepared.tx);
+    const est = await client.estimateCycles(tx);
     cycles = Number(est);
   } catch {
-    // Fallback if node RPC rejects cycle estimation
+    // Fallback if node RPC rejects cycle estimation; tx lifecycle still fail-closed.
   }
 
-  const txHash = await client.sendTransaction(prepared.tx);
+  const txHash = await client.sendTransactionNoCache(tx);
   const status = waitCommit ? await waitForTxCommitted(client, txHash, commitTimeoutMs) : "pending";
-  return { txHash, cycles, status };
+  return { txHash, cycles, status, signedTxBytesHex };
 }
 
 export function serializePreparedAllTx(prepared: PreparedSweepTx): string {
@@ -410,24 +470,9 @@ export async function retryBroadcastFrozenAllTx(
   witnessLockHex: string,
   waitCommit = true,
   commitTimeoutMs = 30_000,
-): Promise<{ txHash: string; cycles: number | null; status: TxOnChainStatus }> {
-  const tx = ccc.Transaction.fromBytes(ccc.bytesFrom(unsignedTxBytesHex));
-  const signedWitness = ccc.WitnessArgs.from({
-    lock: witnessLockHex as ccc.Hex,
-  }).toBytes();
-  tx.witnesses[0] = ccc.hexFrom(signedWitness);
-
-  let cycles: number | null = null;
-  try {
-    const est = await client.estimateCycles(tx);
-    cycles = Number(est);
-  } catch {
-    // Fallback if node RPC rejects cycle estimation
-  }
-
-  const txHash = await client.sendTransaction(tx);
-  const status = waitCommit ? await waitForTxCommitted(client, txHash, commitTimeoutMs) : "pending";
-  return { txHash, cycles, status };
+): Promise<{ txHash: string; cycles: number | null; status: TxOnChainStatus; signedTxBytesHex: string }> {
+  const signedTxBytesHex = buildSignedAllTxBytesHex(unsignedTxBytesHex, witnessLockHex);
+  return broadcastFrozenSignedTxHex(client, signedTxBytesHex, waitCommit, commitTimeoutMs);
 }
 
 export interface PartialPoolPolicy {
@@ -495,6 +540,7 @@ export interface SponsoredPartialBroadcastResult {
   sizeBytes: number;
   sponsorInputCount: number;
   rbfMode: SponsoredPartialPlan["rbfMode"];
+  signedTxBytesHex: string;
 }
 
 function outPointKey(outPoint: { txHash: ccc.HexLike | string; index: ccc.NumLike }): string {
@@ -1095,6 +1141,7 @@ export function assertApprovedPartialFeeUnchanged(
 export async function broadcastSponsoredPartialTx(
   client: ccc.Client,
   request: SponsoredPartialRequest,
+  hooks?: FrozenBroadcastHooks,
 ): Promise<SponsoredPartialBroadcastResult> {
   const plan = await planSponsoredPartialTx(client, request);
   const destAddr = await ccc.Address.fromString(request.destinationAddress.trim(), client);
@@ -1144,6 +1191,10 @@ export async function broadcastSponsoredPartialTx(
     throw new Error(`Partial precheck failed (fee/RBF/script policy): ${String(err)}`);
   }
 
+  const signedTxBytesHex = ccc.hexFrom(signedTx.toBytes());
+  // Persist the exact prechecked signed bytes durably BEFORE RPC broadcast.
+  await hooks?.beforeSend?.(signedTxBytesHex);
+
   let txHash: string;
   try {
     // sendTransactionNoCache avoids polluting CCC's cache with unconfirmed Sponsor change.
@@ -1160,6 +1211,7 @@ export async function broadcastSponsoredPartialTx(
     sizeBytes: signedSize,
     sponsorInputCount: plan.sponsorCells.length,
     rbfMode: plan.rbfMode,
+    signedTxBytesHex,
   };
 }
 
@@ -1167,19 +1219,23 @@ export async function waitForTxCommitted(
   client: ccc.Client,
   txHash: string,
   timeoutMs = 30_000,
-): Promise<"committed" | "pending"> {
+): Promise<TxOnChainStatus> {
   const start = Date.now();
+  let lastObserved: TxOnChainStatus = "pending";
   while (Date.now() - start < timeoutMs) {
-    const res = await client.getTransactionNoCache(txHash);
-    if (res?.status === "committed") {
-      return "committed";
+    try {
+      const st = await getTxStatus(client, txHash);
+      if (st === "committed") return "committed";
+      if (st === "rejected") return "rejected";
+      lastObserved = st === "pending" || st === "proposed" ? st : "unknown";
+    } catch {
+      lastObserved = "unknown";
     }
-    if (res?.status === "rejected") {
-      throw new Error(`Transaction ${txHash} rejected: ${res.reason ?? "unknown"}`);
-    }
-    await new Promise((r) => setTimeout(r, 1200));
+    const remaining = timeoutMs - (Date.now() - start);
+    if (remaining <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(1200, remaining)));
   }
-  return "pending";
+  return lastObserved === "proposed" ? "pending" : lastObserved;
 }
 
 /** Pure serialized-size estimate for displaying a fee rate before/around broadcast. */

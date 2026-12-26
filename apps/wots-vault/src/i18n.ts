@@ -244,6 +244,7 @@ export interface Translations {
     broadcastPreviewPartialOk: (bytes: number) => string;
     broadcastPreviewCommittedOk: (hash: string) => string;
     broadcastOk: (status: string, hash: string, cycles: string) => string;
+    postSignBroadcastError: (err: string) => string;
     broadcastPartialOk: (status: string, hash: string, feeShannons: string, feeRate: string, cycles: string) => string;
     newFeeTooLowErr: (nextFee: string, currFee: string) => string;
     missingPartialPayloadErr: string;
@@ -363,6 +364,11 @@ export interface Translations {
     syncBurnBtn: string;
     retryBroadcastBtn: string;
     retryBroadcastSub: string;
+    retryWithNewSponsorBtn: string;
+    exportTxHexBtn: string;
+    exportTxHexOk: (filename: string) => string;
+    missingFrozenTxHexErr: string;
+    retryBroadcastErrorKept: (err: string) => string;
     modalPairTitle: string;
     modalPairSubInline: string;
     modalPairSubExternal: string;
@@ -636,8 +642,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       vaultName: (i) => `Vault #${i}`,
       unusedSub: "Fresh one-off post-quantum address · Not funded yet",
       fundedSub: (cells) => `${cells} Live Cell${cells === 1 ? "" : "s"} · Single-spend sweep only`,
-      burnedPendingSub: "Signed · local active key removed/zeroized · Pending in mempool",
-      burnedConfirmedSub: "Signed · local active key removed/zeroized",
+      burnedPendingSub: "Local active key removed/zeroized · Transaction NOT confirmed on chain yet; frozen recovery materials retained",
+      burnedConfirmedSub: "Transaction confirmed on chain (>= 6 blocks) · Safe for optional Guard receipt archive",
       send: "Send",
       receive: "Receive",
       speedUp: "Speed Up",
@@ -789,7 +795,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       broadcastPreviewPartialOk: (bytes) =>
         `Signed and froze ${bytes} B signature; tx confirming (keyless RBF allowed within node policy)`,
       broadcastPreviewCommittedOk: (hash) => `Transaction signed and confirmed: ${hash}`,
-      broadcastOk: (st, hash, cycles) => `Broadcast (${st}): ${hash} (${cycles} cycles)`,
+      broadcastOk: (st, hash, cycles) =>
+        st === "confirmed_on_chain"
+          ? `Transaction confirmed on chain (>= 6 blocks): ${hash} (${cycles} cycles)`
+          : `Submitted to RPC / not confirmed for burn cleanup (status: ${st}): ${hash} (${cycles} cycles)`,
+      postSignBroadcastError: (err) =>
+        `Local active key was removed after signing, but broadcast/RPC step failed. Frozen transaction and witness are preserved on disk — use Retry (zero re-signing) or Export Signed HEX. Error: ${err}`,
       broadcastPartialOk: (st, hash, fee, rate, cycles) =>
         `Broadcast (${st}): ${hash} · fee ${fee} shannons (${rate} sh/KB) · ${cycles} cycles`,
       newFeeTooLowErr: (nextFee, currFee) =>
@@ -926,7 +937,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       syncBurnBtn: "Sync Burn Receipt",
       retryBroadcastBtn: "Retry Broadcast (Frozen Signed Tx)",
       retryBroadcastSub:
-        "Local active key was removed after signing, but broadcast did not finish. Retry using the frozen signed transaction — zero re-signing.",
+        "Local active key removed; transaction is NOT confirmed on chain. Retry broadcasts the exact frozen signed bytes (zero re-signing); Export HEX saves an offline copy.",
+      retryWithNewSponsorBtn: "Re-pick Sponsor & Retry (Same WOTS Sig)",
+      exportTxHexBtn: "Export Signed HEX",
+      exportTxHexOk: (f) => `Saved frozen signed transaction HEX to ${f}`,
+      missingFrozenTxHexErr:
+        "No reconstructible signed transaction HEX on this device (legacy record may already have been cleaned).",
+      retryBroadcastErrorKept: (err) =>
+        `Rebroadcast failed — frozen transaction and recovery materials were NOT deleted and NO re-sign occurred. ${err}`,
       modalPairTitle: "Pair WOOV Mobile Guard",
       modalPairSubInline:
         "Scan this QR with WOOV Mobile Guard (includes compact encrypted base .woov snapshot), then enter the 6-digit PAIR code shown on your phone.",
@@ -937,7 +955,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "Scan with the Guard page on your phone to save the encrypted backup, then enter the 6-digit code to unlock receiving.",
       modalBurnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
       modalBurnSub:
-        "Only confirm BURN sync AFTER verifying this tx is committed on-chain (e.g. block explorer). If still pending, click Skip for Now — syncing removes frozen rebroadcast data and the phone key patch. Scan on your phone to proceed:",
+        "Generated only after uncached node RPC confirmed >= 6 blocks. Scan on phone to archive the receipt and remove the shadow patch, then enter the 6-digit code.",
       modalHandoverTitle: "Handover Active PC to This Machine",
       modalHandoverSub:
         "Scan with your paired phone to move active control to this PC, then enter the 6-digit code shown on phone.",
@@ -1107,9 +1125,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockUnauthenticatedQrTitle: "UNAUTHENTICATED OR FORGED QR BLOCKED",
       blockUnauthenticatedQrDesc:
         "The QR origin HMAC authentication tag is missing or invalid for the active PC's pairing secret. This QR may have been forged or tampered with.",
-      blockUnbroadcastBurnTitle: "UNBROADCAST BURN SYNC BLOCKED",
+      blockUnbroadcastBurnTitle: "UNCONFIRMED TRANSACTION — BURN SYNC BLOCKED",
       blockUnbroadcastBurnDesc:
-        "This burn receipt is marked broadcastCompleted=false. Do not wipe the shadow backup until desktop finishes broadcasting the frozen signed transaction.",
+        "This receipt lacks the authenticated on-chain confirmation flag (uncached RPC committed with >= 6 confirmations). Refusing to delete the shadow key patch; use Retry on desktop if the tx is pending, unknown, or dropped.",
       blockConflictingBackupTitle: "CONFLICTING VAULT PATCH BLOCKED",
       blockConflictingBackupDesc:
         "A different encrypted vault patch already exists for this lock_args or (variant, index). Refusing to overwrite shadow backup history.",
@@ -1248,8 +1266,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       vaultName: (i) => `保险库 #${i}`,
       unusedSub: "全新一次性量子地址 · 尚未接收资金",
       fundedSub: (cells) => `${cells} 个 Live Cell · 一次性私钥仅允许扫空 1 次`,
-      burnedPendingSub: "已签名且本机活跃私钥已删除并零化 · 交易待确认",
-      burnedConfirmedSub: "已签名且本机活跃私钥已删除并零化",
+      burnedPendingSub: "本机活跃私钥已删除并零化 · 交易尚未确认上链，冻结交易与恢复材料完整保留（可重推）",
+      burnedConfirmedSub: "交易已无缓存链上确认（≥ 6 个区块） · 可按需归档 Guard 回执",
       send: "发送",
       receive: "收款",
       speedUp: "加速交易",
@@ -1399,7 +1417,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       broadcastPreviewPartialOk: (bytes) =>
         `已签发并冻结 ${bytes} B 签名，交易确认中（可在节点 RBF 策略允许范围内免重签加速）`,
       broadcastPreviewCommittedOk: (hash) => `转出交易已签名并上链确认：${hash}`,
-      broadcastOk: (st, hash, cycles) => `交易已广播 (${st})：${hash}（${cycles} cycles）`,
+      broadcastOk: (st, hash, cycles) =>
+        st === "confirmed_on_chain"
+          ? `交易已无缓存确认上链（≥ 6 个区块）：${hash}（${cycles} cycles）`
+          : `已提交 RPC / 尚未达到 BURN 清理确认条件（当前状态：${st}）：${hash}（${cycles} cycles）`,
+      postSignBroadcastError: (err) =>
+        `签发后本机私钥已按设计删除，但广播/RPC 步骤未完成。冻结交易与签名见证已完整落盘——请使用「重推」（绝不二次签名）或导出已签 HEX 自救。错误：${err}`,
       broadcastPartialOk: (st, hash, fee, rate, cycles) =>
         `交易已广播 (${st})：${hash} · 手续费 ${fee} shannons（${rate} sh/KB）· ${cycles} cycles`,
       newFeeTooLowErr: (nextFee, currFee) =>
@@ -1534,7 +1557,13 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       syncBurnBtn: "同步烧毁回执",
       retryBroadcastBtn: "重试广播（复用已签交易）",
       retryBroadcastSub:
-        "私钥已在签发后从本机活跃密钥库删除并零化，但广播尚未完成。点击即可原封不动重推广播，绝不触发二次签名。",
+        "本机私钥已删除，交易尚未确认上链。重推按字节原样发送已冻结的完整签名交易（绝不二次签名），也可导出 HEX 离线备份。",
+      retryWithNewSponsorBtn: "重选 Sponsor 重推（复用原 WOTS 签名）",
+      exportTxHexBtn: "导出已签交易 HEX",
+      exportTxHexOk: (f) => `已保存已签交易 HEX 到 ${f}`,
+      missingFrozenTxHexErr: "本机已无法重建完整已签交易 HEX（旧记录可能此前已清理）。",
+      retryBroadcastErrorKept: (err) =>
+        `重推未成功——冻结交易与恢复材料均未删除，也未触发二次签名。${err}`,
       modalPairTitle: "配对 WOOV Mobile Guard",
       modalPairSubInline:
         "用手机裁判端扫描下方二维码（已内嵌精简加密 .woov 底座），再输入手机显示的 6 位 PAIR 确认码。",
@@ -1545,7 +1574,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "用手机 Guard 页面扫此码保存加密备份，再把手机上的 6 位确认码填到下方即可解锁收款。",
       modalBurnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
       modalBurnSub:
-        "仅在区块浏览器确认交易已上链（committed）后才确认同步；若仍在确认中/未上链请点「暂不同步」——同步会清除冻结重推数据与手机私钥补丁。确认上链后用手机扫码并输入 6 位码：",
+        "仅在无缓存节点 RPC 确认已上链且 ≥ 6 个区块后生成。手机扫码归档回执并移除影子私钥补丁，再输入 6 位确认码。",
       modalHandoverTitle: "交接活跃主机权限至本机",
       modalHandoverSub:
         "用已配对的旧手机扫此码，把主力权限转到本机，再输入手机上的 6 位确认码。",
@@ -1709,9 +1738,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockUnauthenticatedQrTitle: "已拦截未认证或被篡改的二维码",
       blockUnauthenticatedQrDesc:
         "二维码来源 HMAC 认证标签缺失或校验失败，该二维码并非当前活跃主机签发或内容已被篡改。",
-      blockUnbroadcastBurnTitle: "已拦截未广播交易的烧毁同步",
+      blockUnbroadcastBurnTitle: "交易未确认上链 — 已拦截 BURN 同步",
       blockUnbroadcastBurnDesc:
-        "该烧毁回执标记交易尚未完成广播（broadcastCompleted=false）。为防资金死锁，拒绝抹除影子备份，请先在桌面端重试广播。",
+        "该回执缺少经过认证的链上确认标志（要求无缓存 RPC 查询 committed 且 ≥ 6 个区块确认）。为防止永久锁币，拒绝删除手机影子私钥补丁；若交易 pending、unknown 或被丢弃，请在桌面端重推冻结交易。",
       blockConflictingBackupTitle: "已拦截冲突的保险库备份覆盖",
       blockConflictingBackupDesc:
         "该 lock_args 或 (variant, index) 已存在不同内容哈希的加密备份，拒绝覆盖影子备份记录。",

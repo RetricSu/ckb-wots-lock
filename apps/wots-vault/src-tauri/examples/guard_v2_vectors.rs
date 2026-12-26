@@ -61,7 +61,7 @@ fn burn_case(
                 None
             },
             fee_shannons: Some(2000),
-            prepared_tx_json: Some("{\"mode\":\"all\"}".into()),
+            prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
         },
         1_700_010_000 + tag,
     )
@@ -76,9 +76,12 @@ fn burn_case(
                 cycles: Some(9_800_000),
                 fee_shannons: Some(2000),
                 increment_bump: false,
-                mark_broadcast_completed: Some(true),
-            },
+                mark_broadcast_completed: Some(true), signed_tx_bytes_hex: None, broadcast_outcome: None },
         )
+        .unwrap();
+    assert_eq!(updated.lifecycle, wots_vault_lib::vault::BurnLifecycle::RpcAcceptedPending);
+    let updated = ks
+        .record_tx_observation(ks_path, variant, vinfo.index, "committed", Some(6), 1_700_010_500 + tag, None)
         .unwrap();
     let (tn, tc) = ks
         .seal_entry_burn_tombstone(variant, vinfo.index)
@@ -178,7 +181,7 @@ fn run_verify_shadow(args: &[String]) {
                 partial_inputs: vec![],
                 partial_output_shannons: None,
                 fee_shannons: Some(1200),
-                prepared_tx_json: None,
+                prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
             },
             1_700_099_000,
         );
@@ -206,7 +209,7 @@ fn run_verify_shadow(args: &[String]) {
         SignRequest {
             variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: ia,
             msg_hex: encode_0x(&[0x51; 32]), tx_hash: encode_0x(&[0x52; 32]), destination: "ckt1d".into(),
-            partial_inputs: vec![], partial_output_shannons: None, fee_shannons: Some(1000), prepared_tx_json: None,
+            partial_inputs: vec![], partial_output_shannons: None, fee_shannons: Some(1000), prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
         },
         1_700_099_200,
     ).is_err(), "A must remain blocked between online check and explicit confirmation");
@@ -229,7 +232,7 @@ fn run_verify_shadow(args: &[String]) {
             partial_inputs: vec![],
             partial_output_shannons: None,
             fee_shannons: Some(1200),
-            prepared_tx_json: None,
+            prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
         },
         1_700_099_500,
     );
@@ -317,14 +320,16 @@ fn build_shadow_fixture() -> Value {
                     partial_inputs: vec![],
                     partial_output_shannons: None,
                     fee_shannons: Some(1200),
-                    prepared_tx_json: Some("{\"mode\":\"all\"}".into()),
+                    prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
                 },
                 now + 5000 + tag,
             ).unwrap();
-            let updated = ks.update_burn_receipt(&ks_path, VaultVariant::WotsC, vinfo.index, BurnReceiptUpdate {
+            let _rpc_accepted = ks.update_burn_receipt(&ks_path, VaultVariant::WotsC, vinfo.index, BurnReceiptUpdate {
                 tx_hash: tx_hash.clone(), cycles: Some(9_800_000), fee_shannons: Some(1200),
-                increment_bump: false, mark_broadcast_completed: Some(true),
-            }).unwrap();
+                increment_bump: false, mark_broadcast_completed: Some(true), signed_tx_bytes_hex: None, broadcast_outcome: None }).unwrap();
+            let updated = ks.record_tx_observation(
+                &ks_path, VaultVariant::WotsC, vinfo.index, "committed", Some(6), now + 6000 + tag, None,
+            ).unwrap();
             let (tn, tc) = ks.seal_entry_burn_tombstone(VaultVariant::WotsC, vinfo.index).unwrap();
             let e_ref = ks.get_entry_summary(VaultVariant::WotsC, vinfo.index).unwrap();
             let sess = guard.build_burn_qr_session(e_ref, &updated, tn, tc).unwrap();
@@ -765,6 +770,7 @@ fn main() {
         tombstone_nonce_b64: "8PHy8/T19vf4+fr7".into(),
         tombstone_cipher_b64: "AAMGCQwPEhUYGx4hJCcqLTAzNjk8".into(),
         auth_tag_hex: String::new(),
+        confirmed_on_chain: true,
         burn_record: wots_vault_lib::vault::BurnRecord {
             index: 7,
             message_digest_hex: String::new(),
@@ -783,6 +789,11 @@ fn main() {
             partial_output_shannons: None,
             burn_synced_to_guard: true,
             prepared_tx_json: None,
+            signed_tx_bytes_hex: None,
+            lifecycle: wots_vault_lib::vault::BurnLifecycle::ConfirmedOnChain,
+            last_observed_status: None,
+            confirmations: None,
+            confirmed_at_unix: None,
             broadcast_completed: true,
         },
     };

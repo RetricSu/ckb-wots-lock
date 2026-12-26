@@ -130,6 +130,8 @@ export interface GuardBurnPayload {
   tombstoneNonceB64?: string;
   tombstoneCipherB64?: string;
   authTagHex?: string;
+  /** Authenticated v2 flag bit 0x08: backend verified uncached committed + >=6 confirmations. */
+  confirmedOnChain?: boolean;
   burnRecord: BurnRecord;
 }
 
@@ -401,6 +403,21 @@ export function buildApproveQrAuthMessage(p: GuardApprovePayload): string | Uint
     return concatBytes(textEncoder.encode("WOOV2_QR_APPROVE\0"), encodeApproveBodyV2(p));
   }
   return `QR_APPROVE|${p.v}|${p.deviceId}|${p.rev}|${p.variant}|${p.index}|${p.lockArgsHex.trim().toLowerCase()}|${p.sighashDigestHex.trim().toLowerCase()}|${p.sighashMode}|${p.destination}|${p.amountShannons}|${p.feeShannons}`;
+}
+
+/**
+ * A BURN QR may wipe the phone's last incremental key patch ONLY when the new
+ * authenticated v2 flag 0x08 is present. Legacy 0x04-only or v1 receipts could
+ * originate from pending/timeout broadcasts and are rejected fail-closed.
+ */
+export function isBurnReceiptConfirmedOnChain(
+  p: Pick<GuardBurnPayload, "v" | "confirmedOnChain" | "burnRecord">,
+): boolean {
+  return (
+    p.v === GUARD_PROTOCOL_VERSION &&
+    p.confirmedOnChain === true &&
+    p.burnRecord.broadcastCompleted === true
+  );
 }
 
 export function buildBurnQrAuthMessage(p: GuardBurnPayload): string | Uint8Array {
@@ -768,6 +785,7 @@ function encodeBurnBodyV2(p: GuardBurnPayload): Uint8Array {
   let flags = variantCodeV2(p.variant);
   if (p.burnRecord.sighashMode === "partial") flags |= 0x02;
   if (p.burnRecord.broadcastCompleted) flags |= 0x04;
+  if (p.confirmedOnChain) flags |= 0x08;
   w.u8(flags);
   w.u32le(p.index);
   const created = p.createdAtUnix ?? 0;
@@ -1061,12 +1079,13 @@ async function parseV2BinaryPacket(action: GuardAction, raw: Uint8Array): Promis
       const deviceId = r.deviceId();
       const rev = r.u64le();
       const flags = r.u8();
-      if ((flags & ~0x07) !== 0) {
+      if ((flags & ~0x0f) !== 0) {
         throw new Error("Non-zero reserved flag bits in BURN payload");
       }
       const variant = variantFromCodeV2(flags & 0x01);
       const sighashMode: SighashMode = (flags & 0x02) !== 0 ? "partial" : "all";
       const broadcastCompleted = (flags & 0x04) !== 0;
+      const confirmedOnChain = (flags & 0x08) !== 0;
       const index = r.u32le();
       const createdAtUnix = r.u32le();
       const lockArgsHex = r.bytes32Hex();
@@ -1094,6 +1113,11 @@ async function parseV2BinaryPacket(action: GuardAction, raw: Uint8Array): Promis
         partialInputs: [],
         partialOutputShannons: null,
         burnSyncedToGuard: true,
+        lifecycle: confirmedOnChain
+          ? "confirmed_on_chain"
+          : broadcastCompleted
+            ? "rpc_accepted_pending"
+            : "signed_frozen",
         broadcastCompleted,
       };
       const payload: GuardBurnPayload = {
@@ -1107,6 +1131,7 @@ async function parseV2BinaryPacket(action: GuardAction, raw: Uint8Array): Promis
         tombstoneNonceB64,
         tombstoneCipherB64,
         authTagHex,
+        confirmedOnChain,
         burnRecord,
       };
       return { action, payload };
