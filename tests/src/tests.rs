@@ -70,7 +70,7 @@ fn sample_wots_c_seeds(salt: u8) -> ([u8; wots_c::N], [u8; wots_c::N], [u8; C_R_
     (sk, pk, r)
 }
 
-/// Computes `CKB_TX_MESSAGE_ALL` (RFC 446 + SHA-256) matching `contracts/wots-plus-lock`.
+/// Computes `CKB_TX_MESSAGE_ALL` (RFC PR #446 Proposal + SHA-256) matching `wots-lock-common`.
 fn compute_tx_message_all(
     context: &Context,
     tx: &TransactionView,

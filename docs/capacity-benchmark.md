@@ -1,7 +1,13 @@
 # WOOV 区块容量 / Cycles 与手机扫码备份容量实测报告
 
-> 测试对象：当前仓库 `v0.2.3`（`2864187`）应用与合约，未改动任何生产代码与合约代码。  
-> **历史快照说明（2026-12-25 补充）**：本文对应 commit `2864187`（PR #2）。此后合入的 PR #3（`c940a4d`）与 PR #4（`69c1ce3`）已修复本文第三节中列出的 **BURN QR 超容与渲染白屏、`localStorage` 配额异常未捕获导致静默拒绝、缺少内置局域网页面服务** 等问题（v2 BURN URI 已压缩至约 244 B；`qrUtils.ts` 捕获异常并由 `QrCodeBox` 降级渲染 Copy URI 卡片；手机写入改为配额失败 fail-closed 不发码；桌面端已内置自签 HTTPS 服务与入口 QR）。**仍然存在**的是：手机端仍为网页 `localStorage`（非原生沙盒，有 5 MiB 硬顶与 iOS ITP 风险）、自签证书提示与 origin 绑定、以及 v1 Partial 默认 2,000 shannons 低费率被拒。最新问题清单与当前代码状态请以 [`product-security-review.md`](product-security-review.md) 为准。  
+> **历史测试对象**：测量时仓库 `v0.2.3`（commit `2864187`，PR #2）应用与合约，未改动任何生产代码与合约代码。
+>
+> **使用范围警示**：本报告仅涉及 Testnet / Devnet 技术预览环境参数；项目当前不建议存放真实长期资产。
+>
+> **历史快照说明（2026-12-25 补充，2026-12-26 扩充核对）**：本文对应测量时的 commit **`2864187`（PR #2）**。**§一.2 与 §三、§四 中以现在时写出的手机二维码 / 备份 / 存储问题（例如“BURN 码全部超容抛错”“无 ErrorBoundary”“`quiet = 1` / 130px 内层 SVG”“`saveMobileGuardState` 无 try/catch”“HANDOVER 只允许 `+2` 窗口”“`mark_burn_synced_to_guard` 不缩小文件”“仓库无内置局域网服务”）均为该历史快照当时的结论，不代表当前 `main` 代码行为。** 此后合入的 PR #3（`c940a4d`）与 PR #4（`69c1ce3`）等已修复或改变：① BURN URI 已压缩为 v2 紧凑二进制（约 **244 B**）；② `qrUtils.ts` 捕获 `QRCode.create` 异常并渲染带「Copy URI」的降级卡片，另有 `ErrorBoundary.tsx`，`QrCodeBox` 现用 `quiet = 2` 且各弹窗二维码 `size` 已调大；③ 手机存储改用 `tryPersistMobileGuardState` 配额失败 fail-closed 不发码 + Web Locks 跨标签互斥（备份+批准稳态容量口径见 `mobile-guard.md`，不再是本节旧的 ~3,645 静态估算）；④ 已内置自签局域网 HTTPS 服务（`0.0.0.0:17820–17829`）与入口 QR（仅下发静态页与配对窗口基座，业务仍走扫码，见 `lan-guard-security-review.md`）；⑤ `HANDOVER` 版本安全窗口已从 `+2` 放宽至 **`+10,000`**（`MAX_HANDOVER_REV_JUMP = 10_000`）；⑥ `mark_burn_synced_to_guard` 在 `broadcast_completed` 为真时现已清理 `prepared_tx_json`（见 `keystore.rs`；但与 P0-2 的 `broadcast_completed` 语义缺陷叠加需警惕）；⑦ PAIR 码已改为轻量码（约 196 B 起）+ 独立 `.woov` 基座或 LAN 拉取，不再内嵌大信封（`inline_envelope` 在 `begin_pairing` 中恒为 `None`）。
+>
+> **仍然存在**的是：手机端仍为网页 `localStorage`（非原生沙盒，有 5 MiB 硬顶与 iOS ITP / origin 随 IP:端口变化风险，需手动导出影子 `.woov` 冷备）、自签证书手动放行与 LAN 换证书指纹信任问题、以及 v1 Partial 默认 2,000 shannons 低费率被拒。§一.1 与 §二 的链上 cycles / 区块容量数据对应未变的生产合约 ELF（`48,504 B`），仍然有效。最新当前问题清单与状态请以 [`product-security-review.md`](product-security-review.md) 与 [`mobile-guard.md`](mobile-guard.md) 为准。
+>
 > 测试环境：macOS arm64；合约 RISC-V 目标 `riscv64imac-unknown-none-elf`；链上验证使用真实 CKB-VM（`ckb-testtool 1.1.1`）与真实全节点 **`ckb v0.210.0`**（官方 `aarch64-apple-darwin-portable` 发布二进制，`IntegrationTest` / `Miner` RPC 实跑 `send_transaction`、`generate_block`、`get_block_template`、`generate_block_with_template`、`test_tx_pool_accept`）。
 
 ---
@@ -42,6 +48,8 @@ CKB 主网与 Pudge Testnet 共识硬上限（已通过线上 RPC `get_consensus
 - **同一 Vault 多 Cell 合并扫尾很省**：同一组下每多 1 个输入 Cell，交易体积只增加 **~52 B**，cycles 只增加 **~7,000–28,000**（2 输入 634 B / 9.80M；4 输入 738 B / 9.82M；8 输入 946 B / 9.85M；16 输入 1,362 B / 9.92M）。所以「1 个 Vault 攒了很多零散 UTXO 一次扫掉」非常划算；反过来，想提高区块吞吐受限于**不同一次性密钥必须各自验签**，省不下来。
 
 ### 2. 手机和电脑扫码 + 备份，能撑多大的使用？
+
+> 📸 **历史快照提示**：本小节及第三节的扫码 / `localStorage` 上限均为 commit `2864187` 的旧版测量值，多项已被后续修复（见文首历史快照声明），当前协议参数与存储设计请读 [`mobile-guard.md`](mobile-guard.md)。
 
 一句话总结：**瓶颈完全不在链上容量，也不主要在 `.woov` 文件格式大小，而是卡在三个地方——① `BURN` 二维码全部超出单张 QR 容量会直接抛错；② 日常扫码的 `APPROVE` / `BACKUP` 二维码密度偏高；③ 手机影子状态目前存在网页 `localStorage`（5 MiB 硬顶 + 非原生沙盒可靠性风险），而 PC 备份里的已烧毁数据从不清理。**
 
@@ -124,12 +132,14 @@ CKB 主网与 Pudge Testnet 共识硬上限（已通过线上 RPC `get_consensus
    - 对比 **v2 `Partial`** 1-input 入块只有 866 B，同样默认 Low 2,000 shannons 折算下来 **2,309 shannons/KB**，真节点**接受**；v2 Partial 即使 Vault 有 4 个输入（1,022 B），2,000 shannons 仍有 ~1,957 sh/KB（要到约 23 个输入使交易超过 2,000 B 才会跌破 1,000 sh/KB）。所以「默认低手续费被拒」主要是 v1 Partial 的问题（v1 Partial 起步手续费建议至少 `ceil(size*1000/1000)`，例如 3,000–5,000 shannons）。
 2. **合约部署的 `hashType` 不能写成 `"data"`**：
    - 在真节点测试初期我们用 `hashType: "data"` 部署代码引用，真节点执行直接报 `VM Internal Error: MemWriteOnExecutablePage`；改为项目正式的 `hashType: "type"` 后正常通过。
-   - 原因在 `ckb-script` `select_version`：`hash_type = Data` 固定映射到 **CKB-VM v0**（2019 老 VM 内存模型），而 `Type`（在 `ckb2023` 后，主网/测试网/devnet 均已激活）映射到 **VM v2**。本仓库 `deployment/scripts.json` 用 `"hashType": "type"` 是对的；后续若在本地手搓部署脚本用 `data`，会误判为合约坏了。
+   - 原因在 `ckb-script` `select_version`：`hash_type = Data` 固定映射到 **CKB-VM v0**（2019 老 VM 内存模型），而 `Type`（在 `ckb2023` 后，主网/测试网/devnet 均已激活）映射到 **VM v2**。因此这里说 `type` “是对的”仅指 **VM 版本选择**（当前 `data` 会进老 VM v0；若用不可变哈希部署应选 **`data2`** 而非 `data`）。就长期信任根而言，当前测试网 `type` 代码 cell 的 lock 是一把单签 secp256k1 私钥（`args = 0x8e42...`），持钥者可替换代码内容或销毁代码 cell 冻结存量地址（**P0-1**）；生产主网建议改用 `hashType: "data2"`（不可变代码内容、不依赖固定 outpoint 存活）或将 Type ID 代码 cell 置于不可花费 lock 下。
 3. **多版本 Vault 打包进一笔交易并非 App 行为，且会撞上内存池 `max_tx_verify_cycles = 70M`**：App 一次只扫一个 Vault（加最多 1 个代付组），单笔 ~9.8–18M cycles，离 70M 很远；但如果有人自己拼一笔交易同时解锁多个不同 `lock_args` 的 Vault 组，组数多了总 cycles 会逼近 70M 被内存池拒收（按 v2 `All` 每组 ~9.8M 粗算约 7 组以上即需警惕，此为按组叠加推算，非 App 路径）。
 
 ---
 
 ## 三、第二问详细实测：手机扫码、影子备份与恢复
+
+> 📸 **历史快照提示**：本节正文保留 commit `2864187` 的原始实测记录（包括当时确实失败的 BURN QR、旧 `+2` HANDOVER 窗口、旧 `prepared_tx_json` 不清理行为等），未逐段改写为现在时以保留可复现性；引用前请先对照文首历史快照声明。
 
 ### 3.1 二维码硬上限与 UI 实际像素（很多人忽略的两层折扣）
 

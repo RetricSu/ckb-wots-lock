@@ -1,8 +1,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Shared `no_std` transaction digest (`CKB_TX_MESSAGE_ALL` & `PartialSingle`),
-//! witness framing, and error codes for `wots-plus-lock` and `wots-c-lock`.
+//! Shared `no_std` transaction digest (`CKB_TX_MESSAGE_ALL` from RFC PR #446 Proposal &
+//! `PartialSingle`), witness framing, and error codes for `wots-plus-lock` and `wots-c-lock`.
 
 extern crate alloc;
 
@@ -14,7 +14,7 @@ use ckb_std::{
 };
 use sha2::{Digest, Sha256};
 
-/// 16-byte domain tag for SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446).
+/// 16-byte domain tag for SHA-256 `CKB_TX_MESSAGE_ALL` (RFC PR #446 Proposal).
 const MSG_DOMAIN_ALL: &[u8; 16] = b"ckb-wots-msg----";
 /// 16-byte domain tag for Lock-level Partial Sighash (`SIGHASH_SINGLE | ANYONECANPAY`).
 const MSG_DOMAIN_PARTIAL: &[u8; 16] = b"ckb-wots-part---";
@@ -63,10 +63,10 @@ impl From<SysError> for Error {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SighashMode {
-    /// Full transaction coverage (`CKB_TX_MESSAGE_ALL`, RFC 446).
+    /// Full transaction coverage (`CKB_TX_MESSAGE_ALL`, RFC PR #446 Proposal).
     All = 0x00,
     /// Partial coverage (`SIGHASH_SINGLE | ANYONECANPAY`): binds `GroupInput` cells,
-    /// `Output[0]`, and `GroupInput` witnesses; allows external fee-sponsor inputs & change.
+    /// global `Output[0]`, and `GroupInput` witnesses; allows external fee-sponsor inputs & change.
     PartialSingle = 0x01,
 }
 
@@ -162,7 +162,7 @@ fn hash_group_witnesses(
     Ok(())
 }
 
-/// Computes SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446).
+/// Computes SHA-256 `CKB_TX_MESSAGE_ALL` (RFC PR #446 Proposal).
 fn compute_all_message(first_witness: WitnessArgsReader<'_>) -> Result<[u8; 32], Error> {
     let mut hasher = Sha256::new();
     hasher.update(MSG_DOMAIN_ALL);
@@ -257,7 +257,7 @@ fn compute_partial_message(first_witness: WitnessArgsReader<'_>) -> Result<[u8; 
         g += 1;
     }
 
-    // 2. Bind target Output[0] (must exist)
+    // 2. Bind global target Output[0] (Source::Output index 0, NOT group-relative or input-aligned; must exist)
     if !load_and_hash_item(
         syscalls::load_cell,
         0,

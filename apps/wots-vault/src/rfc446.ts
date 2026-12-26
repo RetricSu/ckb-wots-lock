@@ -32,8 +32,8 @@ async function sha256(data: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Computes the SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446) digest matching
- * `contracts/wots-plus-lock/src/main.rs` bit-for-bit.
+ * Computes the SHA-256 `CKB_TX_MESSAGE_ALL` (RFC PR #446 Proposal) digest matching
+ * `crates/wots-lock-common` (used by both `wots-plus-lock` and `wots-c-lock`) bit-for-bit.
  */
 export async function computeCkbTxMessageAll(
   tx: ccc.Transaction,

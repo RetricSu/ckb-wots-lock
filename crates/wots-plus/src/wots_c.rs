@@ -12,9 +12,12 @@
 
 use sha2::{Digest, Sha256};
 
-/// Digest & key seed length in bytes (`N = 16` for 128-bit PQ security with randomizer `r`).
+/// Digest & key seed length in bytes (`N = 16`, 128-bit hash output): ~2^128 classical preimage
+/// work and ~2^64 generic Grover query lower bound (before NIST MAXDEPTH / parallelization
+/// overhead). A Category-1-class design target only — not 128-bit PQ security, and formal
+/// NIST Category 1 equivalence of the full WOTS+C scheme is not established here.
 pub const N: usize = 16;
-/// Randomizer length in bytes (`R_LEN = 32`).
+/// Randomizer length in bytes (`R_LEN = 32`): mitigates multi-target grinding reuse, not single-target quantum preimage.
 pub const R_LEN: usize = 32;
 /// Winternitz base (`W = 256`, 8 bits per chain).
 pub const W: usize = 256;

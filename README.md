@@ -4,7 +4,11 @@
 
 **WOOV** (*WOTS One-Off Vault*) — Post-quantum **one-time Lock Scripts** for Nervos CKB built on **RFC 8391 WOTS+ (`WOTSP-SHA2_256`)** and pruned **One-Off `WOTS+C` (292 B)**, paired with a security-hardened Tauri v2 desktop vault.
 
-> **Status**: **M1–M8 + CI & Cross-Platform Desktop Releases (`v0.2.3`) complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. **WOOV** ([`apps/wots-vault`](apps/wots-vault)) ships standalone installers with embedded `deployment/scripts.json` fallback, **Argon2id + AES-256-GCM per-vault encrypted keystore with true cryptographic burn**, **WOOV Mobile Guard** (phone single-active arbiter & encrypted shadow backup via one-way static QR + 6-digit HMAC confirmation codes, AEAD burn tombstones, and fail-closed recovery), **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**.
+> **⚠️ Testnet / Devnet Technical Preview Only — Not for Real Long-Term Assets**
+>
+> WOOV (`v0.2.3`) is a **Testnet / local Devnet technical preview only**. **Do NOT store real or long-term assets in it.** Mainnet is not deployed (`deployment/scripts.json` `"mainnet": {}`). Open security review items include mutable shared testnet code (`hashType: "type"` code cell locked by a single secp256k1 key, **P0-1**), local key erasure occurring before on-chain script precheck with overloaded `broadcast_completed` status (**P0-2**), and Mobile Guard's non-2FA threat-model limits (**P0-3**). Full evidence: [`docs/product-security-review.md`](docs/product-security-review.md).
+
+> **Status**: **M1–M8 + CI & Cross-Platform Desktop Releases (`v0.2.3`) complete** — v2 `wots-c-lock` (Type ID, `47.37 KiB`) is live on **CKB Pudge Testnet** and verified end-to-end on-chain. **WOOV** ([`apps/wots-vault`](apps/wots-vault)) ships standalone installers with embedded `deployment/scripts.json` fallback, **Argon2id + AES-256-GCM per-vault encrypted keystore with local active-key removal & zeroize on signing**, **WOOV Mobile Guard** (phone-assisted anti-misoperation coordination & encrypted shadow backup via one-way static QR + 6-digit HMAC confirmation codes, AEAD burn tombstones, and fail-closed recovery — *not* a hardware wallet or malware-resistant 2FA), **English (default) / 中文** localization, **Testnet / Devnet switching**, **v2/v1 dual support**, **Vault Self-Paid (`All 0x00`)** + optional **BYO Fee Payer (`Partial 0x01`)** keyless RBF bumps, and a **3-layer post-quantum hash chain inspector**.
 
 ## Desktop Wallet Preview (WOOV — WOTS One-Off Vault)
 
@@ -17,16 +21,25 @@
 | ![Post-Quantum Hash Chain Inspector](docs/images/app-principle-microscope.png) |
 
 - **Multi-language UI**: Defaults to **English**, with one-click switching to **中文** in the sidebar footer or Settings.
-- **Standalone & Safe by Default**: Uses **Vault Self-Paid (`All 0x00`)** sweeps out of the box with no bundled shared hot wallet or exposed test private keys. Choosing **Partial Sighash (`0x01`)** lets you supply your own in-memory Secp256k1 fee-payer key in Settings for keyless RBF fee bumps.
+- **Standalone Out of the Box (`All 0x00`)**: Uses **Vault Self-Paid (`All 0x00`)** sweeps out of the box with no bundled shared hot wallet or exposed test private keys (note: fixed fee rate and local key removal on signing mean a stuck `All` tx cannot be re-signed — preview use only, not "safe for real funds by default"). Choosing **Partial Sighash (`0x01`)** lets you supply your own Secp256k1 fee-payer key in Settings (held in WebView React memory — **P1-2**) for keyless RBF fee bumps.
 
 ## Desktop Keystore Security Architecture
 
 WOOV leverages the native Rust Tauri backend so secret keys never rely on plaintext JSON or WebView memory:
 
 1. **Per-Vault Independent Random Keys**: Each one-off vault generates an independent `OsRng` secret seed (`sk_seed`), public seed (`pk_seed`), and randomizer `r` (no static HD root seed that could re-derive spent keys).
-2. **True Cryptographic Burn**: Immediately upon signing, `sk_seed` is zeroized in RAM and physically removed from `~/.woov/keystore.enc` (`fsync` write-ahead + fresh AES-GCM nonce) **before** the witness leaves Rust—spent vault keys cease to exist mathematically.
+2. **Local Active-Keystore Key Removal on Signing**: Upon signing, `sk_seed` is zeroized in RAM, removed from the active entry, and re-saved to `~/.woov/keystore.enc` via atomic write + `fsync` **before** the witness leaves Rust, and a local `burn_record` blocks a second signature from this keystore. This is **not** physical media erasure or per-vault DEK crypto-shredding: the envelope is re-encrypted under the **unchanged** passphrase-derived `enc_key`, so old disk blocks, APFS/Time Machine snapshots, previously exported `.woov` files, and the phone's shadow patch (until BURN sync) can still hold decryptable ciphertext. Chain consensus (`DeadCell`) prevents double-spending the already-spent OutPoint, **but a spent address must never be reused for receiving** (late deposits can neither be safely swept nor protect against double-signing from residual copies). **Open P0-2 caveat**: chain script precheck (`estimateCycles`) currently runs *after* local key erasure and `broadcast_completed` can be set on a still-`pending` tx — only run BURN sync after confirming the transaction is committed on-chain.
 3. **Argon2id + AES-256-GCM (`0600`)**: Keys are encrypted at rest with a user passphrase (`~/.woov/keystore.enc`, directory `0700`, file `0600`), with full encrypted `.woov` backup export/import and passphrase rotation.
-4. **Rust-Only Key Isolation & Memory Hardening**: Secret seeds are never returned over Tauri IPC to the React frontend; `crates/wots-plus` and `src-tauri` wipe stack key buffers with `zeroize`, and Unix builds disable process core dumps (`RLIMIT_CORE = 0`).
+4. **Rust-Only Key Isolation & Memory Hardening**: Secret seeds are never returned over Tauri IPC to the React frontend; `crates/wots-plus` and `src-tauri` wipe stack key buffers with `zeroize`, and Unix builds disable process core dumps (`RLIMIT_CORE = 0`). (Note: the Partial mode Sponsor secp256k1 key is an exception today — it is entered in and held by WebView React state in memory, **P1-2**.)
+
+### Mobile Guard Threat Model Boundary (P0-3)
+
+**Mobile Guard is an anti-misoperation and encrypted shadow-backup tool — not a hardware wallet, and not a reliable 2FA if the PC is controlled by malware.**
+
+- **What it protects (with honest software on both machines)**: phone-side `approvedVaults` (`lock_args -> approved_digest`) persisted via Web Locks + `localStorage` fail-closed writes can block a user from accidentally signing a second, different transaction on a second computer; paired `BACKUP` confirmation keeps an encrypted shadow copy on the phone before address unlock.
+- **Why it cannot defend a compromised PC**: `pairing_secret` is a **symmetric** HMAC key also stored in plaintext on the PC (`~/.woov/device.json`, mode `0600`). Verified static code paths show that on an unlocked PC a caller able to invoke Tauri commands / run JS in the WebView can re-initiate pairing without passphrase or old-phone approval (`begin_pairing` blocks only `needs_handover`, not `paired`), attempt 6-digit `APPROVE` codes without rate limit or lockout (wrong codes fail before key erasure), exploit lost-phone reset inputs that are caller-reported rather than node-verified, and supply QR `destination` / `amount_shannons` fields that the phone displays without recomputing them from `sighash_digest`. Full code evidence and attack-path details: [`docs/product-security-review.md`](docs/product-security-review.md) (P0-3).
+- **Unpaired default mode**: `backup_confirmed` is set to `true` automatically on new vaults (`P1-4`), so the phone-backup gate does not apply and keys exist only on this PC unless you export `.woov`. Chain-check quarantine on restored backups also cannot prove an old PC never signed an unbroadcast transaction.
+- **Verification boundary**: items above are confirmed by source tracing on `origin/main`; automated bypass scripts were not dynamically executed inside a packaged `.app`, and online brute-force wall-clock throughput was not benchmarked.
 
 ## Download & Install Desktop App
 
@@ -51,7 +64,7 @@ Prebuilt desktop bundles for **x86_64 Linux** (`.deb`, `.AppImage`) and **macOS 
 ckb-wots-lock/
 ├── crates/
 │   ├── wots-plus/            # Pure no_std / 0 unsafe / 0 alloc: RFC 8391 WOTS+ & One-Off WOTS+C (292 B)
-│   └── wots-lock-common/     # Pure no_std / 0 unsafe: RFC 446 CKB_TX_MESSAGE_ALL, Partial Sighash & error codes
+│   └── wots-lock-common/     # Pure no_std / 0 unsafe: RFC PR #446 (Proposal) CKB_TX_MESSAGE_ALL, Partial Sighash & error codes
 ├── contracts/
 │   ├── wots-plus-lock/       # v1 CKB Lock Script (RFC 8391 WOTS+, 66.45 KiB)
 │   └── wots-c-lock/          # v2 CKB Lock Script (One-Off WOTS+C 292 B, 63.11 KiB / 47.37 KiB no-debug)
@@ -59,7 +72,7 @@ ckb-wots-lock/
 │   └── wots-vault/           # Tauri v2 + React + CCC One-Off Vault desktop wallet & hash-chain inspector
 ├── deployment/               # offckb deployment records (testnet & devnet scripts.json / migrations)
 ├── scripts/
-│   └── verify_rfc446.py      # Independent Python verifier for RFC 446 digest & Molecule WitnessArgs
+│   └── verify_rfc446.py      # Independent Python verifier for RFC PR #446 (Proposal) digest & Molecule WitnessArgs
 ├── tests/                    # ckb-testtool Layer 2/3 integration suite & cycles benchmarks
 ├── docs/
 │   ├── spec.md               # Cryptographic parameters, CKB wire format, security model & roadmap
@@ -104,7 +117,7 @@ rustup target add riscv64imac-unknown-none-elf
 # Build RISC-V contract binaries (build/release/) and workspace crates
 make build
 
-# Run full test suite (wots-plus KAT + SHRINCS differential tests + ckb-testtool + Python RFC 446 cross-check)
+# Run full test suite (wots-plus KAT + SHRINCS differential tests + ckb-testtool + Python RFC PR #446 cross-check)
 make test CARGO_ARGS="-- --nocapture"
 ```
 
@@ -148,13 +161,13 @@ git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0
 
 - [x] **M1 — Project Scaffolding & Spec**: Workspace initialized from `ckb-script-templates`, error codes & protocol wire format specified in [`docs/spec.md`](docs/spec.md).
 - [x] **M2 — `wots-plus` Core & Security Tests**: Full RFC 8391 `WOTSP-SHA2_256` with `base_w` + checksum, unit tests, double-sign forgery proof test, and official `XMSS/xmss-reference` KAT byte-for-byte match.
-- [x] **M3 — `wots-plus-lock` On-Chain Verification & Benchmark**: SHA-256 `CKB_TX_MESSAGE_ALL` (RFC 446), `ckb-testtool` boundary/tamper/multi-input tests, and independent Python verification (`65.77 KiB` ELF, **15.2M – 18.7M cycles**).
+- [x] **M3 — `wots-plus-lock` On-Chain Verification & Benchmark**: SHA-256 `CKB_TX_MESSAGE_ALL` (RFC PR #446 Proposal), `ckb-testtool` boundary/tamper/multi-input tests, and independent Python verification (`65.77 KiB` ELF, **15.2M – 18.7M cycles**).
 - [x] **M4 — Devnet Dogfooding & Desktop Wallet v1**: `offckb` Devnet deployment and Tauri v2 + CCC One-Off Vault (`Unused → Funded → Burned` lifecycle, Sweep, 67-chain inspector, real Devnet E2E at **15,981,962 cycles**).
 - [x] **M5 — Blockchain Pruning Upgrade (v2: `WOTS+C` + Partial Sighash)**: **One-Off `WOTS+C` (292 B)** verified against `XuJiandong/shrincs-rs` (100 differential cases), pure lock-level **Partial Sighash** fee bumping (zero CKB L1 changes), and four-tier cycles comparison.
 - [x] **M6 — Pudge Testnet Deployment & Live Regression**: Deployed v2 `wots-c-lock` (Type ID, `47.37 KiB`) to **CKB Pudge Testnet** and verified single-input (`9,793,226 cycles`), multi-input (`9,802,454 cycles`), and keyless Partial Sighash RBF replacement (`txB = 0x8ba362b1...`, `11,452,227 cycles`).
-- [x] **M7 — Desktop App Refining, i18n & Security Hardening (`v0.2.2`)**: Rebranded to **WOOV**, Dark/Light UI, Testnet/Devnet & v2/v1 switching, persisted keyless Partial Sighash **Bump Fee**, 3-layer hash-chain walkthrough, **EN (default) / 中文** i18n, removal of bundled shared hot wallet, and **Argon2id + AES-256-GCM** per-vault keystore with true cryptographic burn (`zeroize` + `.woov` encrypted backup).
+- [x] **M7 — Desktop App Refining, i18n & Security Hardening (`v0.2.2`)**: Rebranded to **WOOV**, Dark/Light UI, Testnet/Devnet & v2/v1 switching, persisted keyless Partial Sighash **Bump Fee**, 3-layer hash-chain walkthrough, **EN (default) / 中文** i18n, removal of bundled shared hot wallet, and **Argon2id + AES-256-GCM** per-vault keystore with local active-key removal on signing (`zeroize` + `.woov` encrypted backup).
 - [x] **CI & Cross-Platform Desktop Releases**: Cached GitHub Actions CI (`Swatinem/rust-cache@v2` + `pnpm`) and `x86_64 Linux` (`.deb`/`.AppImage`) + `macOS ARM64` (`.dmg`/`.app`) release pipeline with embedded `scripts.json` fallback and 1024px icons.
-- [x] **M8 — WOOV Mobile Guard (`v0.2.3`)**: Phone acts as a zero-passphrase **single-active arbiter + automatic encrypted shadow backup** while desktop WOOV holds the primary keystore. Uses **one-way static QR (PC → Phone) + 6-digit HMAC confirmation codes (Phone → PC)** with 256-bit QR origin HMACs (`authTagHex`), AEAD-authenticated burn tombstones, fail-closed `device.json` reconciliation & `recovery_pending` gating, per-vault `BACKUP` before address unlock (no batch pre-minting), `APPROVE` anti-double-sign gating, crash-safe frozen-tx `Retry Broadcast`, and `.woov` `HANDOVER` on device replacement ([`docs/mobile-guard.md`](docs/mobile-guard.md)). The desktop app embeds a built-in **LAN HTTPS server** that auto-starts on launch and serves the Mobile Guard page directly to the phone via a **LAN entry QR code** (no user self-hosting needed; local self-signed HTTPS preserves secure-context camera, WebCrypto & Web Locks, with optional external HTTPS hosting for remote access). Run `pnpm --dir apps/wots-vault verify:lan` for end-to-end LAN HTTPS browser verification.
+- [x] **M8 — WOOV Mobile Guard (`v0.2.3`)**: Phone acts as a zero-passphrase **single-active arbiter + automatic encrypted shadow backup** while desktop WOOV holds the primary keystore. Uses **one-way static QR (PC → Phone) + 6-digit HMAC confirmation codes (Phone → PC)** with 256-bit QR origin HMACs (`authTagHex`), AEAD-authenticated burn tombstones, fail-closed `device.json` reconciliation & `recovery_pending` gating, per-vault `BACKUP` before address unlock when paired (1:1 incremental backup model; `create_new` pre-creates two initial vaults `v2#0` + `v1#0`, and unpaired mode auto-marks `backup_confirmed = true` — see P1-4), `APPROVE` anti-double-sign gating among honest clients (not malware-resistant 2FA), crash-safe frozen-tx `Retry Broadcast` (see P0-2 caveat on `broadcast_completed`), and `.woov` `HANDOVER` on device replacement ([`docs/mobile-guard.md`](docs/mobile-guard.md)). The desktop app embeds a built-in **LAN HTTPS server** that auto-starts on launch and serves the Mobile Guard page directly to the phone via a **LAN entry QR code** (no user self-hosting needed; local self-signed HTTPS preserves secure-context camera, WebCrypto & Web Locks, with optional external HTTPS hosting for remote access). Run `pnpm --dir apps/wots-vault verify:lan` for end-to-end LAN HTTPS browser verification.
 - [ ] ~~**CCC Remote Signing (Deprioritized / Likely Dropped)**~~: Superseded in priority by **WOOV Mobile Guard**; exposing an external dApp remote-signing surface conflicts with the strict one-off cold vault model and is likely not going to be built.
 
 ## Documentation

@@ -2,7 +2,7 @@
 name = "wots-lock-common"
 version = "0.1.0"
 edition = "2024"
-description = "Shared no_std RFC 446 & Partial Sighash helpers for ckb-wots-lock contracts"
+description = "Shared no_std RFC PR #446 (Proposal) & Partial Sighash helpers for ckb-wots-lock contracts"
 
 [dependencies]
 ckb-std = "1.1"
