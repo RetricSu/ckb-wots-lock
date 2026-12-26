@@ -26,16 +26,20 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  DEFAULT_PARTIAL_FEE_RATE_SH_PER_KB,
   DEVNET_ACCOUNT_1_ADDRESS,
+  assertApprovedPartialFeeUnchanged,
   broadcastSponsoredPartialTx,
   buildVaultLockScript,
   createNetworkClient,
+  estimatePartialSponsoredTxSizeBytes,
   fetchVaultChainSafetyObservation,
   fetchVaultChainStatus,
   finalizeAndBroadcastSweep,
   formatCkb,
   getSponsorBalance,
   getTxStatus,
+  planSponsoredPartialTx,
   prepareSweepTx,
   retryBroadcastFrozenAllTx,
   serializePreparedAllTx,
@@ -116,6 +120,10 @@ const FALLBACK_SAMPLE_DIGEST =
   "0x2e110d6aeefc6097312010872e17674d6f6425277f8333c7d060e0fbd3427bbc";
 
 const isValidPrivateKeyHex = (raw: string): boolean => /^0x[0-9a-fA-F]{64}$/.test(raw.trim());
+const parseWholeBigInt = (raw: string): bigint | null => {
+  const trimmed = raw.trim();
+  return /^\d+$/.test(trimmed) ? BigInt(trimmed) : null;
+};
 
 function scriptIdOfDeployment(dep: DeploymentConfig): string {
   return `${dep.network}|${dep.codeHash.toLowerCase()}|${dep.hashType.toLowerCase()}`;
@@ -239,7 +247,12 @@ export function App() {
 
   const [destAddress, setDestAddress] = useState<string>("");
   const [sighashMode, setSighashMode] = useState<SighashMode>("all");
-  const [partialInitFee, setPartialInitFee] = useState<string>("2000");
+  const [partialFeeRate, setPartialFeeRate] = useState<string>("1000");
+  const [partialFeeQuote, setPartialFeeQuote] = useState<{
+    feeShannons: bigint;
+    feeRateShannonsPerKb: bigint;
+    sizeBytes: number;
+  } | null>(null);
   const [bumpFeeInput, setBumpFeeInput] = useState<string>("500000");
   const [speedupTarget, setSpeedupTarget] = useState<BurnRecord | null>(null);
 
@@ -1182,17 +1195,21 @@ export function App() {
           setNotice({ kind: "err", text: t.messages.missingPartialPayloadErr });
           return;
         }
-        const fee = BigInt(burn.lastFeeShannons ?? 2000);
-        const res = await broadcastSponsoredPartialTx(
-          client,
-          activeDeployment,
-          burn.partialInputs,
-          burn.destination,
-          BigInt(burn.partialOutputShannons),
-          burn.witnessLockHex,
-          feePayerPrivKey.trim(),
-          fee,
-        );
+        const prevFee = BigInt(burn.lastFeeShannons ?? 0);
+        const res = await broadcastSponsoredPartialTx(client, {
+          deployment: activeDeployment,
+          partialInputs: burn.partialInputs,
+          destinationAddress: burn.destination,
+          outputShannons: BigInt(burn.partialOutputShannons),
+          frozenWitnessLockHex: burn.witnessLockHex,
+          sponsorPrivKeyHex: feePayerPrivKey.trim(),
+          fee: {
+            feeRateShannonsPerKb: DEFAULT_PARTIAL_FEE_RATE_SH_PER_KB,
+            minFeeShannons: prevFee,
+            replaceTxHash: burn.txHash || undefined,
+            excludeTxHashes: burn.txHash ? [burn.txHash] : [],
+          },
+        });
         await invoke("update_burn_receipt", {
           variant: burn.variant,
           index: burn.index,
@@ -1383,12 +1400,29 @@ export function App() {
       return;
     }
 
+    const parsedFeeRate = parseWholeBigInt(partialFeeRate);
+    if (sighashMode === "partial" && (parsedFeeRate === null || parsedFeeRate < 1_000n)) {
+      reportSendError(t.messages.minInitFeeErr);
+      return;
+    }
+
     if (previewMode) {
       const digest = buildPreviewDigest(selectedVault.index, sighashMode);
       const total = selectedVault.chainStatus.balanceShannons;
       const fee = sighashMode === "partial" ? 0n : 116_400n;
       const out = total - fee;
-      const initFee = sighashMode === "partial" ? BigInt(partialInitFee || "2000") : fee;
+      const rate = parsedFeeRate ?? 1_000n;
+      const estSize = estimatePartialSponsoredTxSizeBytes({
+        partialInputCount: 1,
+        variant: selectedVariant,
+      });
+      const initFee =
+        sighashMode === "partial" ? (BigInt(estSize) * rate + 999n) / 1_000n : fee;
+      setPartialFeeQuote(
+        sighashMode === "partial"
+          ? { feeShannons: initFee, feeRateShannonsPerKb: rate, sizeBytes: estSize }
+          : null,
+      );
       setPrepared({
         tx: {} as ccc.Transaction,
         txHash: digest,
@@ -1446,12 +1480,29 @@ export function App() {
         messageDigestHex: prep.messageDigestHex,
         partial: sighashMode === "partial",
       });
+      let quoteFeeShannons = prep.feeShannons;
+      if (sighashMode === "partial") {
+        const quote = await planSponsoredPartialTx(client, {
+          deployment: activeDeployment,
+          partialInputs: prep.partialInputs,
+          destinationAddress: destAddress.trim(),
+          outputShannons: prep.outputShannons,
+          frozenWitnessLockHex: `0x01${"00".repeat(selectedVariant === "wots-c" ? 292 : 2176)}`,
+          sponsorPrivKeyHex: feePayerPrivKey.trim(),
+          fee: { feeRateShannonsPerKb: parsedFeeRate ?? 1_000n },
+        });
+        quoteFeeShannons = quote.feeShannons;
+        setPartialFeeQuote({
+          feeShannons: quote.feeShannons,
+          feeRateShannonsPerKb: quote.effectiveFeeRateShannonsPerKb,
+          sizeBytes: quote.sizeBytes,
+        });
+      } else {
+        setPartialFeeQuote(null);
+      }
       setSendApproveCode("");
       if (guardStatus?.paired) {
-        const feeForQr =
-          sighashMode === "partial"
-            ? String(partialInitFee || "2000")
-            : prep.feeShannons.toString();
+        const feeForQr = quoteFeeShannons.toString();
         const approveSession = await invoke<GuardQrSession>("get_sign_approval_qr", {
           variant: selectedVariant,
           index: selectedVault.index,
@@ -1505,7 +1556,7 @@ export function App() {
         }
       }
 
-      const initFee = Number(partialInitFee || "2000");
+      const initFee = Number(partialFeeQuote?.feeShannons ?? 0n);
       const isPartial = prepared.sighashMode === "partial";
       const simTxHash = isPartial
         ? "0x36e39815cad7c5bd7e265939aa7e3dfc60a428a790f89463a3264a90dbe19da7"
@@ -1588,13 +1639,14 @@ export function App() {
     if (!client) return;
 
     try {
-      const initFee = BigInt(partialInitFee || "2000");
+      const feeRateBigInt = parseWholeBigInt(partialFeeRate) ?? 1_000n;
+      const plannedInitFee = partialFeeQuote?.feeShannons ?? null;
       if (prepared.sighashMode === "partial") {
         if (!hasValidFeePayer) {
           reportSendError(t.messages.partialKeyMissingErr);
           return;
         }
-        if (initFee < 1_000n) {
+        if (feeRateBigInt < 1_000n || plannedInitFee === null || plannedInitFee < 1_000n) {
           reportSendError(t.messages.minInitFeeErr);
           return;
         }
@@ -1604,6 +1656,32 @@ export function App() {
         return;
       }
 
+      if (prepared.sighashMode === "partial" && plannedInitFee !== null) {
+        // Re-check uncached coin selection & fee BEFORE burning the one-time WOTS key.
+        const freshPlan = await planSponsoredPartialTx(client, {
+          deployment: activeDeployment,
+          partialInputs: prepared.partialInputs,
+          destinationAddress: destAddress.trim(),
+          outputShannons: prepared.outputShannons,
+          frozenWitnessLockHex: `0x01${"00".repeat(selectedVariant === "wots-c" ? 292 : 2176)}`,
+          sponsorPrivKeyHex: feePayerPrivKey.trim(),
+          fee: { feeRateShannonsPerKb: feeRateBigInt },
+        });
+        try {
+          assertApprovedPartialFeeUnchanged(plannedInitFee, freshPlan.feeShannons);
+        } catch {
+          setPartialFeeQuote(null);
+          setSendStep("form");
+          reportSendError(
+            t.messages.partialFeeChangedErr(
+              plannedInitFee.toLocaleString(),
+              freshPlan.feeShannons.toLocaleString(),
+            ),
+          );
+          return;
+        }
+      }
+
       const preparedTxJson =
         prepared.sighashMode === "partial"
           ? JSON.stringify({
@@ -1611,7 +1689,7 @@ export function App() {
               partialInputs: prepared.partialInputs,
               destination: destAddress.trim(),
               outputShannons: prepared.outputShannons.toString(),
-              feeShannons: initFee.toString(),
+              feeShannons: (plannedInitFee ?? 0n).toString(),
             })
           : serializePreparedAllTx(prepared);
 
@@ -1627,7 +1705,7 @@ export function App() {
         partialOutputShannons:
           prepared.sighashMode === "partial" ? prepared.outputShannons.toString() : null,
         feeShannons:
-          prepared.sighashMode === "partial" ? Number(initFee) : Number(prepared.feeShannons),
+          prepared.sighashMode === "partial" ? Number(plannedInitFee) : Number(prepared.feeShannons),
         guardApprovalCode: guardStatus?.paired ? normalizeGuardCodeInput(sendApproveCode) : null,
         preparedTxJson,
         scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
@@ -1635,16 +1713,19 @@ export function App() {
 
       if (prepared.sighashMode === "partial") {
         setBusyAction(t.messages.broadcastingPartial);
-        const res = await broadcastSponsoredPartialTx(
-          client,
-          activeDeployment,
-          prepared.partialInputs,
-          destAddress.trim(),
-          prepared.outputShannons,
-          signRes.witnessLockHex,
-          feePayerPrivKey.trim(),
-          initFee,
-        );
+        const res = await broadcastSponsoredPartialTx(client, {
+          deployment: activeDeployment,
+          partialInputs: prepared.partialInputs,
+          destinationAddress: destAddress.trim(),
+          outputShannons: prepared.outputShannons,
+          frozenWitnessLockHex: signRes.witnessLockHex,
+          sponsorPrivKeyHex: feePayerPrivKey.trim(),
+          fee: {
+            // Exact approved fee; never silently charge a different amount than UI/Guard showed.
+            targetFeeShannons: plannedInitFee ?? undefined,
+            feeRateShannonsPerKb: feeRateBigInt,
+          },
+        });
         await invoke("update_burn_receipt", {
           variant: selectedVariant,
           index: selectedVault.index,
@@ -1669,7 +1750,13 @@ export function App() {
         setSendStep("form");
         setNotice({
           kind: "ok",
-          text: t.messages.broadcastOk(st, res.txHash, res.cycles?.toLocaleString() ?? "?"),
+          text: t.messages.broadcastPartialOk(
+            st,
+            res.txHash,
+            res.feeShannons.toLocaleString(),
+            res.feeRateShannonsPerKb.toLocaleString(),
+            res.cycles?.toLocaleString() ?? "?",
+          ),
         });
         if (guardStatus?.paired) {
           await handleOpenBurnSyncQr(selectedVariant, selectedVault.index);
@@ -1746,8 +1833,13 @@ export function App() {
     const burn = speedupTarget ?? selectedVault?.burnRecord;
     if (!burn) return;
 
-    const feeShannons = BigInt(bumpFeeInput || "0");
+    const parsedBumpFee = parseWholeBigInt(bumpFeeInput);
+    const feeShannons = parsedBumpFee ?? 0n;
     const currentFee = BigInt(burn.lastFeeShannons ?? 0);
+    if (parsedBumpFee === null || feeShannons < 1_000n) {
+      setNotice({ kind: "err", text: t.messages.invalidFeeInputErr });
+      return;
+    }
     if (feeShannons <= currentFee) {
       setNotice({
         kind: "err",
@@ -1805,16 +1897,19 @@ export function App() {
 
     try {
       setBusyAction(t.messages.bumpingFeeBusy(feeShannons.toLocaleString()));
-      const res = await broadcastSponsoredPartialTx(
-        client,
-        activeDeployment,
-        burn.partialInputs,
-        burn.destination,
-        BigInt(burn.partialOutputShannons),
-        burn.witnessLockHex,
-        feePayerPrivKey.trim(),
-        feeShannons,
-      );
+      const res = await broadcastSponsoredPartialTx(client, {
+        deployment: activeDeployment,
+        partialInputs: burn.partialInputs,
+        destinationAddress: burn.destination,
+        outputShannons: BigInt(burn.partialOutputShannons),
+        frozenWitnessLockHex: burn.witnessLockHex,
+        sponsorPrivKeyHex: feePayerPrivKey.trim(),
+        fee: {
+          targetFeeShannons: feeShannons,
+          replaceTxHash: burn.txHash || undefined,
+          excludeTxHashes: burn.txHash ? [burn.txHash] : [],
+        },
+      });
 
       await invoke("update_burn_receipt", {
         variant: burn.variant,
@@ -1843,7 +1938,19 @@ export function App() {
       setSpeedupTarget(null);
       setNotice({
         kind: "ok",
-        text: t.messages.bumpSuccessOk(latestSt, res.txHash, res.cycles?.toLocaleString() ?? "?"),
+        text:
+          res.rbfMode === "no-pool-conflict"
+            ? t.messages.bumpNoPoolConflictOk(
+                res.feeShannons.toLocaleString(),
+                res.feeRateShannonsPerKb.toLocaleString(),
+              )
+            : t.messages.bumpSuccessOk(
+                latestSt,
+                res.txHash,
+                res.cycles?.toLocaleString() ?? "?",
+                res.feeShannons.toLocaleString(),
+                res.feeRateShannonsPerKb.toLocaleString(),
+              ),
       });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
@@ -3982,19 +4089,30 @@ export function App() {
                     </div>
                     <div className="ok-chip-row">
                       {[
-                        { v: "2000", label: t.send.feeLowLabel },
-                        { v: "50000", label: t.send.feeStdLabel },
-                        { v: "500000", label: t.send.feeFastLabel },
+                        { v: "1000", label: t.send.feeLowLabel },
+                        { v: "2000", label: t.send.feeStdLabel },
+                        { v: "5000", label: t.send.feeFastLabel },
                       ].map((p) => (
                         <button
                           key={p.v}
                           type="button"
-                          className={`ok-chip num-tabular ${partialInitFee === p.v ? "ok-chip-active" : ""}`}
-                          onClick={() => setPartialInitFee(p.v)}
+                          className={`ok-chip num-tabular ${partialFeeRate === p.v ? "ok-chip-active" : ""}`}
+                          onClick={() => setPartialFeeRate(p.v)}
                         >
                           {p.label}
                         </button>
                       ))}
+                    </div>
+                    <input
+                      className="ok-input num-tabular"
+                      type="number"
+                      min={1000}
+                      step={100}
+                      value={partialFeeRate}
+                      onChange={(e) => setPartialFeeRate(e.target.value)}
+                    />
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {t.send.feeRateHint}
                     </div>
                   </div>
                 )}
@@ -4033,7 +4151,10 @@ export function App() {
                       <span className="ok-receipt-k">{t.send.receiptFee}</span>
                       <span className="ok-receipt-v num-tabular">
                         {prepared.sighashMode === "partial"
-                          ? t.send.receiptFeeSponsor(Number(partialInitFee || 0))
+                          ? t.send.receiptFeeSponsor(
+                              (partialFeeQuote?.feeShannons ?? 0n).toLocaleString(),
+                              (partialFeeQuote?.feeRateShannonsPerKb ?? parseWholeBigInt(partialFeeRate) ?? 1_000n).toLocaleString(),
+                            )
                           : t.send.receiptFeeVault(formatCkb(prepared.feeShannons))}
                       </span>
                     </div>
@@ -4277,7 +4398,8 @@ export function App() {
               <div className="ok-receipt-row">
                 <span className="ok-receipt-k">{t.speedup.currentFee}</span>
                 <span className="ok-receipt-v num-tabular">
-                  {(speedupTarget.lastFeeShannons ?? 0).toLocaleString()} shannons
+                  {(speedupTarget.lastFeeShannons ?? 0).toLocaleString()} shannons (
+                  {formatCkb(BigInt(speedupTarget.lastFeeShannons ?? 0))} CKB)
                 </span>
               </div>
               <div className="ok-receipt-row">
@@ -4335,6 +4457,23 @@ export function App() {
                 value={bumpFeeInput}
                 onChange={(e) => setBumpFeeInput(e.target.value)}
               />
+              {(() => {
+                const parsed = parseWholeBigInt(bumpFeeInput);
+                if (!parsed || parsed <= 0n) return null;
+                const estSize = estimatePartialSponsoredTxSizeBytes({
+                  partialInputCount: Math.max(1, speedupTarget.partialInputs.length),
+                  variant: speedupTarget.variant,
+                });
+                const estRate = (parsed * 1_000n) / BigInt(estSize);
+                return (
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    {t.speedup.targetRateEstimate(estRate.toLocaleString(), estSize)}
+                  </div>
+                );
+              })()}
+              <div className="muted" style={{ fontSize: 12 }}>
+                {t.speedup.policyHint}
+              </div>
             </div>
 
             <button

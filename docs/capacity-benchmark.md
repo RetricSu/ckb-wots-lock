@@ -6,7 +6,7 @@
 >
 > **历史快照说明（2026-12-25 补充，2026-12-26 扩充核对）**：本文对应测量时的 commit **`2864187`（PR #2）**。**§一.2 与 §三、§四 中以现在时写出的手机二维码 / 备份 / 存储问题（例如“BURN 码全部超容抛错”“无 ErrorBoundary”“`quiet = 1` / 130px 内层 SVG”“`saveMobileGuardState` 无 try/catch”“HANDOVER 只允许 `+2` 窗口”“`mark_burn_synced_to_guard` 不缩小文件”“仓库无内置局域网服务”）均为该历史快照当时的结论，不代表当前 `main` 代码行为。** 此后合入的 PR #3（`c940a4d`）与 PR #4（`69c1ce3`）等已修复或改变：① BURN URI 已压缩为 v2 紧凑二进制（约 **244 B**）；② `qrUtils.ts` 捕获 `QRCode.create` 异常并渲染带「Copy URI」的降级卡片，另有 `ErrorBoundary.tsx`，`QrCodeBox` 现用 `quiet = 2` 且各弹窗二维码 `size` 已调大；③ 手机存储改用 `tryPersistMobileGuardState` 配额失败 fail-closed 不发码 + Web Locks 跨标签互斥（备份+批准稳态容量口径见 `mobile-guard.md`，不再是本节旧的 ~3,645 静态估算）；④ 已内置自签局域网 HTTPS 服务（`0.0.0.0:17820–17829`）与入口 QR（仅下发静态页与配对窗口基座，业务仍走扫码，见 `lan-guard-security-review.md`）；⑤ `HANDOVER` 版本安全窗口已从 `+2` 放宽至 **`+10,000`**（`MAX_HANDOVER_REV_JUMP = 10_000`）；⑥ `mark_burn_synced_to_guard` 在 `broadcast_completed` 为真时现已清理 `prepared_tx_json`（见 `keystore.rs`；但与 P0-2 的 `broadcast_completed` 语义缺陷叠加需警惕）；⑦ PAIR 码已改为轻量码（约 196 B 起）+ 独立 `.woov` 基座或 LAN 拉取，不再内嵌大信封（`inline_envelope` 在 `begin_pairing` 中恒为 `None`）。
 >
-> **仍然存在**的是：手机端仍为网页 `localStorage`（非原生沙盒，有 5 MiB 硬顶与 iOS ITP / origin 随 IP:端口变化风险，需手动导出影子 `.woov` 冷备）、自签证书手动放行与 LAN 换证书指纹信任问题、以及 v1 Partial 默认 2,000 shannons 低费率被拒。§一.1 与 §二 的链上 cycles / 区块容量数据对应未变的生产合约 ELF（`48,504 B`），仍然有效。最新当前问题清单与状态请以 [`product-security-review.md`](product-security-review.md) 与 [`mobile-guard.md`](mobile-guard.md) 为准。
+> **仍然存在**的是：手机端仍为网页 `localStorage`（非原生沙盒，有 5 MiB 硬顶与 iOS ITP / origin 随 IP:端口变化风险，需手动导出影子 `.woov` 冷备）、自签证书手动放行与 LAN 换证书指纹信任问题；原 v1 Partial 默认 2,000 shannons 低费率被拒已由本分支修复（改为按字节 × 费率动态计算，默认/最低 1,000 sh/KB 且不低于节点 min_fee_rate）。§一.1 与 §二 的链上 cycles / 区块容量数据对应未变的生产合约 ELF（`48,504 B`），仍然有效。最新当前问题清单与状态请以 [`product-security-review.md`](product-security-review.md) 与 [`mobile-guard.md`](mobile-guard.md) 为准。
 >
 > 测试环境：macOS arm64；合约 RISC-V 目标 `riscv64imac-unknown-none-elf`；链上验证使用真实 CKB-VM（`ckb-testtool 1.1.1`）与真实全节点 **`ckb v0.210.0`**（官方 `aarch64-apple-darwin-portable` 发布二进制，`IntegrationTest` / `Miner` RPC 实跑 `send_transaction`、`generate_block`、`get_block_template`、`generate_block_with_template`、`test_tx_pool_accept`）。
 
@@ -311,7 +311,7 @@ CKB 主网与 Pudge Testnet 共识硬上限（已通过线上 RPC `get_consensus
    - 正式形态按 `docs/mobile-guard.md` 原规划迁移到原生文件沙盒（Tauri Mobile FS）或 IndexedDB 持久化文件；至少把「导出影子 `.woov`」在每次 BACKUP 后做成醒目的强引导，并提示使用 HTTPS 入口。
    - PC `.woov` 的 `prepared_tx_json`（`All` 冻结重推用）在**广播确认完成（`broadcast_completed == true`）后已无重推必要**（链上已成交，UTXO 已花），可在 `update_burn_receipt` 标记 `mark_broadcast_completed = true` 时清掉 `prepared_tx_json`（注意：不要在未确认前清，保留崩溃重推能力；`witness_lock_hex` 对 Partial 加费 RBF 有用，清理前需区分模式或等链上确认后再评估），能直接砍掉大部分 `.woov` 增长。
 5. **P2 — 顺手小修**：
-   - v1 `Partial` 默认 Low 手续费从 2,000 shannons 提高或改为按交易字节数计算最低 1,000 sh/KB（建议 v1 起步 ≥ 3,000–5,000 shannons）。
+   - v1 `Partial` 默认初始手续费已改为按交易字节数 × 费率计算（默认/最低 1,000 sh/KB，且不低于节点 `min_fee_rate`），不再固定 2,000 shannons。
    - 根 `Makefile` / `contracts/*/Makefile` 对路径含空格（如 macOS `Application Support` 目录下的 worktree）不兼容（`TOP` 的 `abspath` 和 recipe 未加引号，以及空 `CLANG=""` 导出导致 `clang-finder` 失败）；`scripts/find_clang` 在 macOS 只搜了 `llvm`/`llvm@19+`，本机装的是 `llvm@18` 时 fallback 到了不支持 RISC-V 的 Apple `/usr/bin/clang`，可用 `CLANG=/opt/homebrew/opt/llvm@18/bin/clang` 显式指定。
 
 ---

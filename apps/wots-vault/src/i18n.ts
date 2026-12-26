@@ -193,6 +193,7 @@ export interface Translations {
     partialFeeMissingNotice: string;
     goToSettings: string;
     initFeeLabel: string;
+    feeRateHint: string;
     feeLowLabel: string;
     feeStdLabel: string;
     feeFastLabel: string;
@@ -203,7 +204,7 @@ export interface Translations {
     receiptAmount: string;
     receiptRecipient: string;
     receiptFee: string;
-    receiptFeeSponsor: (shannons: number) => string;
+    receiptFeeSponsor: (shannons: string, feeRate: string) => string;
     receiptFeeVault: (ckb: string) => string;
     receiptScheme: string;
     receiptDigest: string;
@@ -218,6 +219,8 @@ export interface Translations {
     frozenSig: string;
     frozenSigVal: (bytes: number, bumps: number) => string;
     newFeeLabel: string;
+    targetRateEstimate: (rate: string, sizeBytes: number) => string;
+    policyHint: string;
     fastPreset: string;
     feeMissingNotice: string;
     confirmBtn: string;
@@ -232,6 +235,8 @@ export interface Translations {
     preparingTx: string;
     vaultBurnedErr: string;
     minInitFeeErr: string;
+    partialFeeChangedErr: (prevFee: string, newFee: string) => string;
+    invalidFeeInputErr: string;
     partialKeyMissingErr: string;
     signingAndBurning: (index: number) => string;
     broadcastingPartial: string;
@@ -239,11 +244,13 @@ export interface Translations {
     broadcastPreviewPartialOk: (bytes: number) => string;
     broadcastPreviewCommittedOk: (hash: string) => string;
     broadcastOk: (status: string, hash: string, cycles: string) => string;
+    broadcastPartialOk: (status: string, hash: string, feeShannons: string, feeRate: string, cycles: string) => string;
     newFeeTooLowErr: (nextFee: string, currFee: string) => string;
     missingPartialPayloadErr: string;
     previewBumpOk: (status: string, bytes: number, fee: string) => string;
     bumpingFeeBusy: (fee: string) => string;
-    bumpSuccessOk: (status: string, hash: string, cycles: string) => string;
+    bumpSuccessOk: (status: string, hash: string, cycles: string, feeShannons: string, feeRate: string) => string;
+    bumpNoPoolConflictOk: (feeShannons: string, feeRate: string) => string;
     backupExportedOk: (filename: string) => string;
     changingPassBusy: string;
     passChangedOk: string;
@@ -724,10 +731,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       partialFeeMissingNotice:
         "Partial Sighash needs your own Secp256k1 fee-payer key to cover miner fees. Add one in Settings (kept in memory only).",
       goToSettings: "Open Settings",
-      initFeeLabel: "Initial Miner Fee (shannons)",
-      feeLowLabel: "Low 2,000 (test RBF)",
-      feeStdLabel: "Standard 50,000",
-      feeFastLabel: "Fast 500,000",
+      initFeeLabel: "Initial Fee Rate (shannons/KB, min 1,000)",
+      feeRateHint:
+        "Fee is computed from actual serialized transaction bytes × fee rate (never below 1,000 sh/KB or node min_fee_rate). Absolute fee is shown on the next review screen.",
+      feeLowLabel: "Min 1,000",
+      feeStdLabel: "Standard 2,000",
+      feeFastLabel: "Fast 5,000",
       nextBtn: "Review Transaction",
       backBtn: "Back & Edit",
       holdToSignIdle: "Hold 1.2s to Sign Once",
@@ -735,7 +744,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       receiptAmount: "Amount Sent",
       receiptRecipient: "Recipient",
       receiptFee: "Miner Fee",
-      receiptFeeSponsor: (s) => `External Fee Payer (${s.toLocaleString()} shannons)`,
+      receiptFeeSponsor: (s, rate) => `External Fee Payer · ${s} shannons @ ${rate} sh/KB`,
       receiptFeeVault: (ckb) => `${ckb} CKB (from Vault)`,
       receiptScheme: "Signature Scheme",
       receiptDigest: "Message Digest",
@@ -752,6 +761,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       frozenSig: "Frozen Signature",
       frozenSigVal: (bytes, bumps) => `${bytes} B (bumped ${bumps}x)`,
       newFeeLabel: "Select New Miner Fee (shannons)",
+      targetRateEstimate: (rate, size) => `Estimated target fee rate: ~${rate} sh/KB (for ~${size} B tx)`,
+      policyHint:
+        "Keyless RBF works only within node mempool policy: RBF must be enabled (min_rbf_rate > min_fee_rate), new fee must cover replaced fees plus min_rbf_rate×size, and new unconfirmed inputs or excessive replacement chains are rejected. WOTS signature itself stays valid.",
       fastPreset: "Fast",
       feeMissingNotice:
         "RBF fee bumps require your own Secp256k1 fee-payer key. Configure one in Settings (in-memory only).",
@@ -766,15 +778,20 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       enterDestErr: "Please enter a recipient address",
       preparingTx: "Building transaction and signing digest...",
       vaultBurnedErr: "Vault is already burned; double-signing is blocked.",
-      minInitFeeErr: "Initial fee must be at least 1,000 shannons",
+      minInitFeeErr: "Initial fee rate must be an integer of at least 1,000 shannons/KB",
+      partialFeeChangedErr: (prev, next) =>
+        `Partial fee quote changed from ${prev} to ${next} shannons before signing; transaction was NOT signed. Please review the updated fee again.`,
+      invalidFeeInputErr: "Enter a valid whole-shannon fee of at least 1,000 shannons",
       partialKeyMissingErr: "Configure an external fee-payer key in Settings before using Partial Sighash.",
       signingAndBurning: (i) => `Signing and removing local active key for Vault #${i}...`,
       broadcastingPartial: "Broadcasting Partial Sighash transaction with external fee payer...",
       waitingCommit: "Estimating cycles and waiting for confirmation...",
       broadcastPreviewPartialOk: (bytes) =>
-        `Signed and froze ${bytes} B signature; tx confirming (ready for keyless RBF bump)`,
+        `Signed and froze ${bytes} B signature; tx confirming (keyless RBF allowed within node policy)`,
       broadcastPreviewCommittedOk: (hash) => `Transaction signed and confirmed: ${hash}`,
       broadcastOk: (st, hash, cycles) => `Broadcast (${st}): ${hash} (${cycles} cycles)`,
+      broadcastPartialOk: (st, hash, fee, rate, cycles) =>
+        `Broadcast (${st}): ${hash} · fee ${fee} shannons (${rate} sh/KB) · ${cycles} cycles`,
       newFeeTooLowErr: (nextFee, currFee) =>
         `New fee (${nextFee} shannons) must exceed current (${currFee} shannons)`,
       missingPartialPayloadErr: "Missing frozen Partial Sighash payload; cannot speed up.",
@@ -782,7 +799,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `Fee bump succeeded (${st})! Reused the same ${bytes} B frozen signature with ${fee} shannons.`,
       bumpingFeeBusy: (fee) =>
         `Reusing frozen signature to bump miner fee to ${fee} shannons...`,
-      bumpSuccessOk: (st, hash, cycles) => `RBF bump succeeded (${st}): ${hash} (${cycles} cycles)`,
+      bumpSuccessOk: (st, hash, cycles, fee, rate) =>
+        `RBF bump succeeded (${st}): ${hash} · fee ${fee} shannons (${rate} sh/KB) · ${cycles} cycles`,
+      bumpNoPoolConflictOk: (fee, rate) =>
+        `Broadcast submitted (previous tx was not pending in this node's mempool; RBF replacement not guaranteed) · fee ${fee} shannons (${rate} sh/KB)`,
       backupExportedOk: (filename) => `Exported encrypted backup: ${filename}`,
       changingPassBusy: "Re-encrypting keystore with new Argon2id passphrase...",
       passChangedOk: "Keystore passphrase updated",
@@ -1322,10 +1342,12 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       partialFeeMissingNotice:
         "Partial Sighash 模式需要您自己在「设置」中填写外部 Secp256k1 手续费代付私钥（仅存内存）。",
       goToSettings: "前往设置填写",
-      initFeeLabel: "初始矿工费 (shannons)",
-      feeLowLabel: "低 2,000（可测加速）",
-      feeStdLabel: "标准 50,000",
-      feeFastLabel: "快 500,000",
+      initFeeLabel: "初始费率 (shannons/KB，最低 1,000)",
+      feeRateHint:
+        "手续费按实际序列化交易字节数 × 费率计算，且不低于 1,000 sh/KB 或节点 min_fee_rate；绝对手续费将在下一步确认页展示。",
+      feeLowLabel: "最低 1,000",
+      feeStdLabel: "标准 2,000",
+      feeFastLabel: "快速 5,000",
       nextBtn: "下一步",
       backBtn: "返回修改",
       holdToSignIdle: "按住 1.2 秒确认单次签名",
@@ -1333,7 +1355,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       receiptAmount: "转出金额",
       receiptRecipient: "收款方",
       receiptFee: "矿工费",
-      receiptFeeSponsor: (s) => `外部代付 (${s.toLocaleString()} shannons)`,
+      receiptFeeSponsor: (s, rate) => `外部代付 · ${s} shannons（${rate} sh/KB）`,
       receiptFeeVault: (ckb) => `${ckb} CKB (Vault 扣除)`,
       receiptScheme: "签名格式",
       receiptDigest: "签名摘要",
@@ -1349,6 +1371,9 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       frozenSig: "已冻结签名",
       frozenSigVal: (bytes, bumps) => `${bytes} B (已加速 ${bumps} 次)`,
       newFeeLabel: "选择新矿工费 (shannons)",
+      targetRateEstimate: (rate, size) => `预估目标费率：约 ${rate} sh/KB（按约 ${size} B 交易体积估算）`,
+      policyHint:
+        "免重签提费仅在节点内存池 RBF 策略允许范围内有效：需节点开启 RBF（min_rbf_rate > min_fee_rate），新手续费须覆盖被替换交易费用及 min_rbf_rate×字节数的递增费用，且不得引入未确认新输入或超出替换数量/后代限制；WOTS 签名本身保持有效。",
       fastPreset: "极速",
       feeMissingNotice:
         "免重签 RBF 提费需要您在「设置」中配置自有 Secp256k1 代付私钥（仅存内存）。",
@@ -1363,22 +1388,30 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       enterDestErr: "请先输入收款地址",
       preparingTx: "正在构造交易与签名摘要...",
       vaultBurnedErr: "保险库已归档，拒绝二次签名。",
-      minInitFeeErr: "初始手续费需至少 1,000 shannons",
+      minInitFeeErr: "初始费率需为不低于 1,000 shannons/KB 的整数",
+      partialFeeChangedErr: (prev, next) =>
+        `签名前手续费预报价由 ${prev} 变为 ${next} shannons，本次未签名；请返回重新核对最新手续费后再确认。`,
+      invalidFeeInputErr: "请输入不低于 1,000 shannons 的整数手续费",
       partialKeyMissingErr: "使用 Partial Sighash 前，请先在设置中填写外部代付私钥。",
       signingAndBurning: (i) => `正在签名并移除本机活跃私钥：保险库 #${i}...`,
       broadcastingPartial: "正在使用外部代付私钥广播 Partial Sighash 交易...",
       waitingCommit: "正在估算 Cycles 并等待链上确认...",
       broadcastPreviewPartialOk: (bytes) =>
-        `已签发并冻结 ${bytes} B 签名，交易确认中（支持随时免重签加速）`,
+        `已签发并冻结 ${bytes} B 签名，交易确认中（可在节点 RBF 策略允许范围内免重签加速）`,
       broadcastPreviewCommittedOk: (hash) => `转出交易已签名并上链确认：${hash}`,
       broadcastOk: (st, hash, cycles) => `交易已广播 (${st})：${hash}（${cycles} cycles）`,
+      broadcastPartialOk: (st, hash, fee, rate, cycles) =>
+        `交易已广播 (${st})：${hash} · 手续费 ${fee} shannons（${rate} sh/KB）· ${cycles} cycles`,
       newFeeTooLowErr: (nextFee, currFee) =>
         `新矿工费 (${nextFee} shannons) 必须高于当前 (${currFee} shannons)`,
       missingPartialPayloadErr: "缺少已冻结的 Partial Sighash 载荷，无法加速。",
       previewBumpOk: (st, bytes, fee) =>
         `交易加速成功 (${st})！复用同一份 ${bytes} B 冻结签名，矿工费提升至 ${fee} shannons。`,
       bumpingFeeBusy: (fee) => `正在复用冻结签名将矿工费提升至 ${fee} shannons...`,
-      bumpSuccessOk: (st, hash, cycles) => `交易加速成功 (${st})：${hash}（${cycles} cycles）`,
+      bumpSuccessOk: (st, hash, cycles, fee, rate) =>
+        `交易加速成功 (${st})：${hash} · 手续费 ${fee} shannons（${rate} sh/KB）· ${cycles} cycles`,
+      bumpNoPoolConflictOk: (fee, rate) =>
+        `交易已提交（上一笔交易不在本节点待确认内存池中，不保证 RBF 替换关系）· 手续费 ${fee} shannons（${rate} sh/KB）`,
       backupExportedOk: (filename) => `已导出加密备份：${filename}`,
       changingPassBusy: "正在使用新 Argon2id 密码重新加密密钥库...",
       passChangedOk: "密钥库密码已更新",
