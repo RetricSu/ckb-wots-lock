@@ -66,10 +66,10 @@ fn main() {
                 cycles: Some(9_793_226),
                 fee_shannons: Some(1200),
                 increment_bump: false,
-                mark_broadcast_completed: Some(true),
-            },
+                mark_broadcast_completed: Some(true), signed_tx_bytes_hex: None, broadcast_outcome: None },
         )
         .unwrap();
+        ks2.record_tx_observation(&p2, VaultVariant::WotsC, idx, "committed", Some(6), now + 2000 + k as u64, None).unwrap();
         ks2.mark_burn_synced_to_guard(&p2, VaultVariant::WotsC, idx, None).unwrap();
         let size = fs::metadata(&p2).unwrap().len() as usize;
         burn_all_rows.push(serde_json::json!({
@@ -106,8 +106,7 @@ fn main() {
     .unwrap();
     ks3.update_burn_receipt(&p3, VaultVariant::WotsPlus, 0, BurnReceiptUpdate {
         tx_hash: format!("0x{:064x}", 9999), cycles: Some(14_341_431), fee_shannons: Some(5000),
-        increment_bump: false, mark_broadcast_completed: Some(true),
-    }).unwrap();
+        increment_bump: false, mark_broadcast_completed: Some(true),signed_tx_bytes_hex: None, broadcast_outcome: None}).unwrap();
     let after_v1_all_burn = fs::metadata(&p3).unwrap().len() as usize;
 
     let out = serde_json::json!({

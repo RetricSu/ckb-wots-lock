@@ -7,6 +7,7 @@
     "dev": "vite --port 1420 --strictPort",
     "build": "tsc && vite build",
     "verify:guard": "node scripts/verify-guard-v2-qr.mjs",
+    "test:lifecycle": "node scripts/test-broadcast-lifecycle.mjs",
     "verify:partial": "node --test scripts/verify-partial-fee.mjs",
     "e2e:partial": "node scripts/e2e-partial-fee-devnet.mjs",
     "verify:guard-tabs": "node scripts/verify-guard-multitab.mjs",

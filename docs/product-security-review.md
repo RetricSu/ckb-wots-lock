@@ -121,6 +121,8 @@
 
 ### P0-2：私钥擦除早于链上预检，且 `broadcast_completed` 状态失真与 CCC 缓存共同构成“永久锁币”事故链
 
+> **阶段性整改进展（非关闭声明）**：广播后状态机、`getTransactionNoCache` 去缓存、确认后 BURN/私钥 patch 清理、原样 Retry 与 HEX 导出已完成代码修复，详见 [`docs/p0-2-broadcast-lifecycle-remediation.md`](./p0-2-broadcast-lifecycle-remediation.md)。擦私钥前的 Rust 交易构造下沉与 `test_tx_pool_accept` 预检仍未完成，**P0-2 仍保持开放**。
+
 - **核验状态**：每一环代码逻辑均已核实；CCC 1.25.0 缓存源码已核实；完整事故链未在运行节点上动态实跑（见文末未验证事项）。
 - **关键位置**：
   - `apps/wots-vault/src/App.tsx:238`（`sighashMode` 默认 `"all"`）、`App.tsx:239`（`partialInitFee` 默认 `"2000"`）

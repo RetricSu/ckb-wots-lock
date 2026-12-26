@@ -3,9 +3,11 @@ use crate::keystore::{
     compact_burn_record_for_sync, write_atomic_secure,
 };
 use crate::vault::{
-    BurnRecord, SighashModeArg, VaultVariant, decode_hex_32, encode_0x,
+    BurnLifecycle, BurnRecord, SighashModeArg, VaultVariant, decode_hex_32, encode_0x,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _, engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD,
+};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -187,7 +189,11 @@ pub fn verify_qr_auth_tag_hex(
     canonical_msg: &str,
     provided_tag_hex: &str,
 ) -> Result<bool, String> {
-    verify_qr_auth_tag_bytes(pairing_secret_hex, canonical_msg.as_bytes(), provided_tag_hex)
+    verify_qr_auth_tag_bytes(
+        pairing_secret_hex,
+        canonical_msg.as_bytes(),
+        provided_tag_hex,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,7 +343,8 @@ fn put_bytes_u8(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn put_bytes_u16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
-    let len = u16::try_from(bytes.len()).map_err(|_| "byte slice exceeds u16 length".to_string())?;
+    let len =
+        u16::try_from(bytes.len()).map_err(|_| "byte slice exceeds u16 length".to_string())?;
     put_u16le(out, len);
     out.extend_from_slice(bytes);
     Ok(())
@@ -468,7 +475,11 @@ fn decimal_str_to_be_bytes(s: &str) -> Result<Vec<u8>, String> {
     if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid non-negative decimal integer: '{s}'"));
     }
-    let mut digits: Vec<u8> = t.trim_start_matches('0').bytes().map(|b| b - b'0').collect();
+    let mut digits: Vec<u8> = t
+        .trim_start_matches('0')
+        .bytes()
+        .map(|b| b - b'0')
+        .collect();
     if digits.is_empty() {
         return Ok(Vec::new());
     }
@@ -587,10 +598,7 @@ pub trait GuardUriWire: Serialize + for<'de> Deserialize<'de> {
     }
 }
 
-pub fn encode_guard_uri<T: GuardUriWire>(
-    action: &str,
-    payload: &T,
-) -> Result<String, String> {
+pub fn encode_guard_uri<T: GuardUriWire>(action: &str, payload: &T) -> Result<String, String> {
     if action != T::ACTION {
         return Err(format!(
             "guard payload action mismatch: expected '{}', got '{action}'",
@@ -615,10 +623,7 @@ pub fn encode_guard_uri<T: GuardUriWire>(
     Ok(uri)
 }
 
-pub fn decode_guard_uri<T: GuardUriWire>(
-    uri: &str,
-    expected_action: &str,
-) -> Result<T, String> {
+pub fn decode_guard_uri<T: GuardUriWire>(uri: &str, expected_action: &str) -> Result<T, String> {
     let trimmed = uri.trim();
     let rest = trimmed
         .strip_prefix(GUARD_URI_PREFIX)
@@ -745,6 +750,8 @@ pub struct GuardBurnPayload {
     pub tombstone_cipher_b64: String,
     #[serde(default)]
     pub auth_tag_hex: String,
+    #[serde(default)]
+    pub confirmed_on_chain: bool,
     pub burn_record: BurnRecord,
 }
 
@@ -762,13 +769,19 @@ pub struct GuardHandoverPayload {
 
 impl GuardBackupPayload {
     pub fn v2_auth_message(&self) -> Result<Vec<u8>, String> {
-        Ok(concat_auth_msg(AUTH_LABEL_BACKUP_V2, &self.encode_v2_body()?))
+        Ok(concat_auth_msg(
+            AUTH_LABEL_BACKUP_V2,
+            &self.encode_v2_body()?,
+        ))
     }
 }
 
 impl GuardApprovePayload {
     pub fn v2_auth_message(&self) -> Result<Vec<u8>, String> {
-        Ok(concat_auth_msg(AUTH_LABEL_APPROVE_V2, &self.encode_v2_body()?))
+        Ok(concat_auth_msg(
+            AUTH_LABEL_APPROVE_V2,
+            &self.encode_v2_body()?,
+        ))
     }
 }
 
@@ -1011,6 +1024,9 @@ impl GuardUriWire for GuardBurnPayload {
         if self.burn_record.broadcast_completed {
             flags |= 0x04;
         }
+        if self.confirmed_on_chain {
+            flags |= 0x08;
+        }
         out.push(flags);
         put_u32le(&mut out, self.index);
         put_u32le(
@@ -1035,7 +1051,7 @@ impl GuardUriWire for GuardBurnPayload {
         let device_id = r.device_id()?;
         let rev = r.u64le()?;
         let flags = r.u8()?;
-        if flags & !0x07 != 0 {
+        if flags & !0x0f != 0 {
             return Err("non-zero reserved flag bits in BURN payload".into());
         }
         let variant = variant_from_code(flags & 0x01)?;
@@ -1045,6 +1061,7 @@ impl GuardUriWire for GuardBurnPayload {
             SighashModeArg::All
         };
         let broadcast_completed = flags & 0x04 != 0;
+        let confirmed_on_chain = flags & 0x08 != 0;
         let index = r.u32le()?;
         let created_at_unix = u64::from(r.u32le()?);
         let lock_args_hex = r.bytes32_hex()?;
@@ -1071,6 +1088,7 @@ impl GuardUriWire for GuardBurnPayload {
             tombstone_nonce_b64,
             tombstone_cipher_b64,
             auth_tag_hex,
+            confirmed_on_chain,
             burn_record: BurnRecord {
                 index,
                 message_digest_hex: tx_hash.clone(),
@@ -1089,6 +1107,17 @@ impl GuardUriWire for GuardBurnPayload {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
+                signed_tx_bytes_hex: None,
+                lifecycle: if confirmed_on_chain {
+                    BurnLifecycle::ConfirmedOnChain
+                } else if broadcast_completed {
+                    BurnLifecycle::RpcAcceptedPending
+                } else {
+                    BurnLifecycle::SignedFrozen
+                },
+                last_observed_status: None,
+                confirmations: None,
+                confirmed_at_unix: None,
                 broadcast_completed,
             },
         })
@@ -1217,8 +1246,9 @@ impl Drop for DeviceGuardState {
 impl DeviceGuardState {
     pub fn load_or_init(path: &Path, now_unix: u64) -> Result<Self, String> {
         if path.exists() {
-            let raw = fs::read_to_string(path)
-                .map_err(|e| format!("failed reading device guard state {}: {e}", path.display()))?;
+            let raw = fs::read_to_string(path).map_err(|e| {
+                format!("failed reading device guard state {}: {e}", path.display())
+            })?;
             let mut state: Self = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid device guard state JSON: {e}"))?;
             if state.device_id.trim().is_empty() {
@@ -1401,9 +1431,7 @@ impl DeviceGuardState {
         self.paired_kdf_salt_b64 = None;
 
         let guard_enabled = ks.guard_enabled() || meta.is_some_and(|m| m.guard_enabled);
-        let imported_rev = ks
-            .guard_revision()
-            .max(meta.map_or(0, |m| m.revision));
+        let imported_rev = ks.guard_revision().max(meta.map_or(0, |m| m.revision));
         self.revision = self.revision.max(imported_rev);
         self.needs_handover = guard_enabled;
         self.updated_at_unix = now_unix;
@@ -1741,9 +1769,9 @@ impl DeviceGuardState {
             .as_deref()
             .filter(|_| self.paired)
             .ok_or_else(|| "Mobile Guard is not paired on this PC".to_string())?;
-        if !burn_record.broadcast_completed {
+        if burn_record.lifecycle != BurnLifecycle::ConfirmedOnChain {
             return Err(
-                "Cannot sync burn receipt before transaction broadcast completes; retry broadcast first."
+                "Cannot sync burn receipt before uncached chain confirmation (confirmed_on_chain); retry or wait for confirmations first."
                     .into(),
             );
         }
@@ -1770,6 +1798,7 @@ impl DeviceGuardState {
             tombstone_nonce_b64,
             tombstone_cipher_b64,
             auth_tag_hex: String::new(),
+            confirmed_on_chain: true,
             burn_record: compact_record,
         };
         let auth_msg = payload.v2_auth_message()?;
@@ -1923,8 +1952,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !verify_guard_code6(secret, "APPROVE", device_id, lock_args, digest, "000000")
-                .unwrap()
+            !verify_guard_code6(secret, "APPROVE", device_id, lock_args, digest, "000000").unwrap()
         );
     }
 
@@ -2000,6 +2028,7 @@ mod tests {
             tombstone_nonce_b64: "bm9uY2U=".into(),
             tombstone_cipher_b64: "dG9tYg==".into(),
             auth_tag_hex: encode_0x(&[0x97; 32]),
+            confirmed_on_chain: false,
             burn_record: BurnRecord {
                 index: 1,
                 message_digest_hex: encode_0x(&[0x55; 32]),
@@ -2018,6 +2047,11 @@ mod tests {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
+                signed_tx_bytes_hex: None,
+                lifecycle: BurnLifecycle::ConfirmedOnChain,
+                last_observed_status: None,
+                confirmations: None,
+                confirmed_at_unix: None,
                 broadcast_completed: true,
             },
         };
@@ -2173,12 +2207,29 @@ mod tests {
             "woov://guard/backup?p=AgIAABEiM0RVZneImaq7zN3u_yoAAAAAAAAAAAcAAAAB8VNlnjSKEMT4LnGzBWLZF0QLwfAqY9jnGpnDgQZEqcKBfwQMMTIzNDU2Nzg5MDEyUQAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1CRzBSKqGiP-w24AD_OaXoWV3Cqfk5KRwD3K6JydKAVpQ"
         );
         let dec_backup: GuardBackupPayload = decode_guard_uri(&backup_uri, "backup").unwrap();
-        assert_eq!(dec_backup.content_hash_hex, "0x5b49ea61abb3292fb5615ba28b26d2d6bbfc3eaf281d0aea1b348064643a5584");
         assert_eq!(
-            compute_guard_code6(secret, "BACKUP", device_id, &dec_backup.lock_args_hex, &dec_backup.content_hash_hex).unwrap(),
+            dec_backup.content_hash_hex,
+            "0x5b49ea61abb3292fb5615ba28b26d2d6bbfc3eaf281d0aea1b348064643a5584"
+        );
+        assert_eq!(
+            compute_guard_code6(
+                secret,
+                "BACKUP",
+                device_id,
+                &dec_backup.lock_args_hex,
+                &dec_backup.content_hash_hex
+            )
+            .unwrap(),
             "302637"
         );
-        assert!(verify_qr_auth_tag_bytes(secret, &backup.v2_auth_message().unwrap(), &backup.auth_tag_hex).unwrap());
+        assert!(
+            verify_qr_auth_tag_bytes(
+                secret,
+                &backup.v2_auth_message().unwrap(),
+                &backup.auth_tag_hex
+            )
+            .unwrap()
+        );
 
         // APPROVE (Partial mode flag = bit1)
         let mut approve = GuardApprovePayload {
@@ -2227,6 +2278,7 @@ mod tests {
             tombstone_nonce_b64: "8PHy8/T19vf4+fr7".into(),
             tombstone_cipher_b64: "AAMGCQwPEhUYGx4hJCcqLTAzNjk8".into(),
             auth_tag_hex: String::new(),
+            confirmed_on_chain: true,
             burn_record: BurnRecord {
                 index: 7,
                 message_digest_hex: String::new(),
@@ -2245,6 +2297,11 @@ mod tests {
                 partial_output_shannons: None,
                 burn_synced_to_guard: true,
                 prepared_tx_json: None,
+                signed_tx_bytes_hex: None,
+                lifecycle: BurnLifecycle::ConfirmedOnChain,
+                last_observed_status: None,
+                confirmations: None,
+                confirmed_at_unix: None,
                 broadcast_completed: true,
             },
         };
@@ -2252,15 +2309,22 @@ mod tests {
         burn.auth_tag_hex = compute_qr_auth_tag_bytes(secret, &auth_msg).unwrap();
         assert_eq!(
             burn.auth_tag_hex,
-            "0xcf1235324c404efd52ce70086253608f96ce73ec3287e2d826829cc14eabf497"
+            "0xcb030d2c98dc45fb42f6e9457014bf1e11340524e48c421bffcf2e1697970def"
         );
         let burn_uri = encode_guard_uri("burn", &burn).unwrap();
         assert_eq!(
             burn_uri,
-            "woov://guard/burn?p=AgQAABEiM0RVZneImaq7zN3u_yoAAAAAAAAABgcAAAAB8VNlnjSKEMT4LnGzBWLZF0QLwfAqY9jnGpnDgQZEqcKBfwSrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqwzw8fLz9PX29_j5-vsVAAADBgkMDxIVGBseISQnKi0wMzY5PM8SNTJMQE79Us5wCGJTYI-WznPsMofi2CaCnMFOq_SX"
+            "woov://guard/burn?p=AgQAABEiM0RVZneImaq7zN3u_yoAAAAAAAAADgcAAAAB8VNlnjSKEMT4LnGzBWLZF0QLwfAqY9jnGpnDgQZEqcKBfwSrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqwzw8fLz9PX29_j5-vsVAAADBgkMDxIVGBseISQnKi0wMzY5PMsDDSyY3EX7QvbpRXAUvx4RNAUk5IxCG__PLhaXlw3v"
         );
         assert_eq!(
-            compute_guard_code6(secret, "BURN", device_id, lock_args, &burn.burn_record.tx_hash).unwrap(),
+            compute_guard_code6(
+                secret,
+                "BURN",
+                device_id,
+                lock_args,
+                &burn.burn_record.tx_hash
+            )
+            .unwrap(),
             "123428"
         );
 
@@ -2328,7 +2392,10 @@ mod tests {
         assert_eq!(dec.device_name, pair.device_name);
         assert_eq!(dec.rev, pair.rev);
         assert_eq!(dec.kdf_salt_b64, "c2FsdA==");
-        assert_eq!(dec.inline_envelope.unwrap().ciphertext_b64, env.ciphertext_b64);
+        assert_eq!(
+            dec.inline_envelope.unwrap().ciphertext_b64,
+            env.ciphertext_b64
+        );
 
         // Production `begin_pairing` never inlines even tiny envelopes -> always lightweight
         let dir = std::env::temp_dir().join(format!("woov_guard_pair_test_{}", std::process::id()));
@@ -2371,7 +2438,10 @@ mod tests {
         }
 
         // APPROVE huge amount (30 digits > u64::MAX) and tiny amount "0"
-        for (amt, fee) in [("0", "0"), ("123456789012345678901234567890", "999999999999999999")] {
+        for (amt, fee) in [
+            ("0", "0"),
+            ("123456789012345678901234567890", "999999999999999999"),
+        ] {
             let a = GuardApprovePayload {
                 v: 2,
                 device_id: "dev_00112233445566778899aabbccddeeff".into(),
@@ -2393,16 +2463,30 @@ mod tests {
             assert_eq!(dec.fee_shannons, fee);
             assert_eq!(dec.sighash_mode, SighashModeArg::Partial);
         }
-        assert!(encode_guard_uri("approve", &GuardApprovePayload {
-            amount_shannons: "not-a-number".into(),
-            ..GuardApprovePayload {
-                v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
-                rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
-                sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
-                destination: "d".into(), amount_shannons: "1".into(), fee_shannons: "1".into(),
-                auth_tag_hex: encode_0x(&[0x98; 32]),
-            }
-        }).is_err());
+        assert!(
+            encode_guard_uri(
+                "approve",
+                &GuardApprovePayload {
+                    amount_shannons: "not-a-number".into(),
+                    ..GuardApprovePayload {
+                        v: 2,
+                        device_id: "dev_00112233445566778899aabbccddeeff".into(),
+                        device_name: String::new(),
+                        rev: 1,
+                        variant: VaultVariant::WotsC,
+                        index: 0,
+                        lock_args_hex: encode_0x(&[0x44; 32]),
+                        sighash_digest_hex: encode_0x(&[0x55; 32]),
+                        sighash_mode: SighashModeArg::All,
+                        destination: "d".into(),
+                        amount_shannons: "1".into(),
+                        fee_shannons: "1".into(),
+                        auth_tag_hex: encode_0x(&[0x98; 32]),
+                    }
+                }
+            )
+            .is_err()
+        );
 
         // Error cases: unsupported JSON version, unsupported binary version byte, wrong action, truncation, trailing garbage
         let unsupported_json = format!(
@@ -2422,45 +2506,88 @@ mod tests {
         assert!(decode_guard_uri::<GuardPairPayload>(&unsupported_bin, "backup").is_err());
 
         // Truncated / trailing garbage on a valid v2 backup packet must fail cleanly (no panic)
-        let raw_valid = URL_SAFE_NO_PAD.decode(
-            encode_guard_uri("approve", &GuardApprovePayload {
-                v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
-                rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
-                sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
-                destination: "ckt1dest".into(), amount_shannons: "100".into(), fee_shannons: "10".into(),
-                auth_tag_hex: encode_0x(&[0x98; 32]),
-            }).unwrap().split("?p=").nth(1).unwrap()
-        ).unwrap();
+        let raw_valid = URL_SAFE_NO_PAD
+            .decode(
+                encode_guard_uri(
+                    "approve",
+                    &GuardApprovePayload {
+                        v: 2,
+                        device_id: "dev_00112233445566778899aabbccddeeff".into(),
+                        device_name: String::new(),
+                        rev: 1,
+                        variant: VaultVariant::WotsC,
+                        index: 0,
+                        lock_args_hex: encode_0x(&[0x44; 32]),
+                        sighash_digest_hex: encode_0x(&[0x55; 32]),
+                        sighash_mode: SighashModeArg::All,
+                        destination: "ckt1dest".into(),
+                        amount_shannons: "100".into(),
+                        fee_shannons: "10".into(),
+                        auth_tag_hex: encode_0x(&[0x98; 32]),
+                    },
+                )
+                .unwrap()
+                .split("?p=")
+                .nth(1)
+                .unwrap(),
+            )
+            .unwrap();
         for cut in [2, 5, 20, raw_valid.len() - 1] {
-            let bad = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&raw_valid[..cut]));
+            let bad = format!(
+                "woov://guard/approve?p={}",
+                URL_SAFE_NO_PAD.encode(&raw_valid[..cut])
+            );
             assert!(decode_guard_uri::<GuardApprovePayload>(&bad, "approve").is_err());
         }
         let mut extended = raw_valid.clone();
         extended.push(0);
-        let bad_ext = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&extended));
+        let bad_ext = format!(
+            "woov://guard/approve?p={}",
+            URL_SAFE_NO_PAD.encode(&extended)
+        );
         assert!(decode_guard_uri::<GuardApprovePayload>(&bad_ext, "approve").is_err());
 
         // Cross-type decode: backup URI cannot decode as approve struct even with expected_action="approve" spoofed? Action check catches.
-        let pair_uri = encode_guard_uri("pair", &GuardPairPayload {
-            v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: "n".into(),
-            pairing_secret_hex: encode_0x(&[0x11; 32]), rev: 1, kdf_salt_b64: "c2FsdA==".into(),
-            keystore_digest_hex: encode_0x(&[0x22; 32]), inline_envelope: None,
-        }).unwrap();
+        let pair_uri = encode_guard_uri(
+            "pair",
+            &GuardPairPayload {
+                v: 2,
+                device_id: "dev_00112233445566778899aabbccddeeff".into(),
+                device_name: "n".into(),
+                pairing_secret_hex: encode_0x(&[0x11; 32]),
+                rev: 1,
+                kdf_salt_b64: "c2FsdA==".into(),
+                keystore_digest_hex: encode_0x(&[0x22; 32]),
+                inline_envelope: None,
+            },
+        )
+        .unwrap();
         assert!(decode_guard_uri::<GuardApprovePayload>(&pair_uri, "pair").is_err());
 
         // Ambiguity check: canonical binary auth messages never collide across shifted field boundaries
         let base_a = GuardApprovePayload {
-            v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
-            rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
-            sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
-            destination: "ab".into(), amount_shannons: "12".into(), fee_shannons: "3".into(),
+            v: 2,
+            device_id: "dev_00112233445566778899aabbccddeeff".into(),
+            device_name: String::new(),
+            rev: 1,
+            variant: VaultVariant::WotsC,
+            index: 0,
+            lock_args_hex: encode_0x(&[0x44; 32]),
+            sighash_digest_hex: encode_0x(&[0x55; 32]),
+            sighash_mode: SighashModeArg::All,
+            destination: "ab".into(),
+            amount_shannons: "12".into(),
+            fee_shannons: "3".into(),
             auth_tag_hex: String::new(),
         };
         let base_b = GuardApprovePayload {
             destination: "b".into(),
             ..base_a.clone()
         };
-        assert_ne!(base_a.v2_auth_message().unwrap(), base_b.v2_auth_message().unwrap());
+        assert_ne!(
+            base_a.v2_auth_message().unwrap(),
+            base_b.v2_auth_message().unwrap()
+        );
     }
 
     #[test]
@@ -2483,14 +2610,24 @@ mod tests {
 
         // Reserved flag bits must be rejected, not ignored.
         let a = GuardApprovePayload {
-            v: 2, device_id: "dev_00112233445566778899aabbccddeeff".into(), device_name: String::new(),
-            rev: 1, variant: VaultVariant::WotsC, index: 0, lock_args_hex: encode_0x(&[0x44; 32]),
-            sighash_digest_hex: encode_0x(&[0x55; 32]), sighash_mode: SighashModeArg::All,
-            destination: "ckt1dest".into(), amount_shannons: "100".into(), fee_shannons: "10".into(),
+            v: 2,
+            device_id: "dev_00112233445566778899aabbccddeeff".into(),
+            device_name: String::new(),
+            rev: 1,
+            variant: VaultVariant::WotsC,
+            index: 0,
+            lock_args_hex: encode_0x(&[0x44; 32]),
+            sighash_digest_hex: encode_0x(&[0x55; 32]),
+            sighash_mode: SighashModeArg::All,
+            destination: "ckt1dest".into(),
+            amount_shannons: "100".into(),
+            fee_shannons: "10".into(),
             auth_tag_hex: encode_0x(&[0x98; 32]),
         };
         let uri_a = encode_guard_uri("approve", &a).unwrap();
-        let mut raw_a = URL_SAFE_NO_PAD.decode(uri_a.split("?p=").nth(1).unwrap()).unwrap();
+        let mut raw_a = URL_SAFE_NO_PAD
+            .decode(uri_a.split("?p=").nth(1).unwrap())
+            .unwrap();
         // flags offset: 2 (hdr) + 17 (device_id) + 8 (rev) = 27
         raw_a[27] |= 0x40;
         let bad = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&raw_a));

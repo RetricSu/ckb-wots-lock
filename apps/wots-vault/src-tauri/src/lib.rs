@@ -1,8 +1,10 @@
+pub mod chain;
 pub mod guard;
 pub mod keystore;
-pub mod vault;
 pub mod lan_server;
+pub mod vault;
 
+use chain::{BURN_MIN_CONFIRMATIONS, CkbRpcClient, query_uncached_tx};
 use guard::{DeviceGuardState, GuardQrSession, GuardStatus};
 use keystore::{KeystoreStatus, UnlockedKeystore, disable_core_dumps};
 use serde::Serialize;
@@ -11,9 +13,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 use vault::{
-    BurnReceiptUpdate, BurnRecord, ChainInspection, ChainSafetyReport, DualChainInspection,
-    FrozenInputRef, SighashModeArg, SignRequest, SignVaultResult, VaultChainObservation,
-    VaultVariant, WalletSnapshot, decode_hex_32, encode_0x, inspect_message,
+    BurnLifecycle, BurnReceiptUpdate, BurnRecord, ChainInspection, ChainSafetyReport,
+    DualChainInspection, FrozenInputRef, SighashModeArg, SignRequest, SignVaultResult,
+    VaultChainObservation, VaultVariant, WalletSnapshot, decode_hex_32, encode_0x, inspect_message,
 };
 
 struct AppState {
@@ -536,6 +538,8 @@ fn update_burn_receipt(
     fee_shannons: Option<u64>,
     increment_bump: Option<bool>,
     mark_broadcast_completed: Option<bool>,
+    signed_tx_bytes_hex: Option<String>,
+    broadcast_outcome: Option<String>,
 ) -> Result<BurnRecord, String> {
     let parsed_variant = parse_variant_opt(variant)?;
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
@@ -552,6 +556,8 @@ fn update_burn_receipt(
             fee_shannons,
             increment_bump: increment_bump.unwrap_or(false),
             mark_broadcast_completed,
+            signed_tx_bytes_hex,
+            broadcast_outcome,
         },
         Some(meta),
     )
@@ -570,7 +576,12 @@ fn get_guard_status(state: State<'_, AppState>) -> Result<GuardStatus, String> {
         ),
         None => (0, 0, 0, 0),
     };
-    Ok(guard_st.to_status(pending_backups, unsynced_burns, total_vaults, latest_created))
+    Ok(guard_st.to_status(
+        pending_backups,
+        unsynced_burns,
+        total_vaults,
+        latest_created,
+    ))
 }
 
 #[tauri::command]
@@ -601,7 +612,12 @@ fn set_guard_device_name(
         ),
         None => (0, 0, 0, 0),
     };
-    Ok(guard_st.to_status(pending_backups, unsynced_burns, total_vaults, latest_created))
+    Ok(guard_st.to_status(
+        pending_backups,
+        unsynced_burns,
+        total_vaults,
+        latest_created,
+    ))
 }
 
 #[tauri::command]
@@ -658,12 +674,8 @@ fn get_vault_backup_qr(
     let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
-    let patch = ks.get_or_create_backup_patch(
-        &state.keystore_path,
-        parsed_variant,
-        index,
-        Some(meta),
-    )?;
+    let patch =
+        ks.get_or_create_backup_patch(&state.keystore_path, parsed_variant, index, Some(meta))?;
     guard_st.build_backup_qr_session(ks.kdf_salt_b64(), &patch)
 }
 
@@ -682,10 +694,9 @@ fn confirm_vault_backup(
     if entry.backup_confirmed {
         return Ok(ks.snapshot(parsed_variant));
     }
-    let patch = entry
-        .pending_backup_patch
-        .as_ref()
-        .ok_or_else(|| "no pending shadow backup QR found for this vault; open Backup QR first".to_string())?;
+    let patch = entry.pending_backup_patch.as_ref().ok_or_else(|| {
+        "no pending shadow backup QR found for this vault; open Backup QR first".to_string()
+    })?;
     guard_st.verify_backup_code(&entry.lock_args_hex, &patch.content_hash_hex, &code)?;
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
     ks.confirm_vault_backup_entry(&state.keystore_path, parsed_variant, index, Some(meta))
@@ -734,13 +745,152 @@ fn get_sign_approval_qr(
     )
 }
 
+fn require_rpc_url(rpc_url: Option<String>) -> Result<String, String> {
+    rpc_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "rpc_url is required for uncached on-chain confirmation".to_string())
+}
+
+/// Queries CKB node RPC directly (no CCC memory cache) and persists the observation.
+/// Destructive cleanup requires `ConfirmedOnChain` (committed + >= 6 confirmations).
+fn refresh_burn_from_uncached_rpc(
+    state: &AppState,
+    variant: VaultVariant,
+    index: u32,
+    rpc_url: &str,
+    require_confirmed: bool,
+) -> Result<BurnRecord, String> {
+    let tx_hash = {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        ks.get_entry_summary(variant, index)?
+            .burn_record
+            .as_ref()
+            .map(|r| r.tx_hash.clone())
+            .ok_or_else(|| format!("Vault #{index} has no burn record"))?
+    };
+
+    // Do network I/O without holding keystore/guard mutexes.
+    let client = CkbRpcClient::new(rpc_url)?;
+    let query_result = query_uncached_tx(&client, &tx_hash);
+    let now = now_unix();
+
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+
+    match query_result {
+        Ok(obs) => {
+            // Guard against cross-transaction TOCTOU: a Partial RBF bump (or another
+            // command) may have changed burn_record.tx_hash while HTTP RPC was in flight.
+            // Never apply a confirmation result obtained for a different tx hash.
+            let current_tx_hash = ks
+                .get_entry_summary(variant, index)?
+                .burn_record
+                .as_ref()
+                .map(|r| r.tx_hash.as_str())
+                .unwrap_or("");
+            if current_tx_hash != tx_hash {
+                return Err(format!(
+                    "burn tx_hash changed from {tx_hash} to {current_tx_hash} during uncached chain check; discarding stale observation"
+                ));
+            }
+            let updated = ks.record_tx_observation(
+                &state.keystore_path,
+                variant,
+                index,
+                &obs.status,
+                obs.confirmations,
+                now,
+                Some(meta),
+            )?;
+            // Gate BOTH on the fresh query result itself AND the persisted lifecycle:
+            // never trust a previously stored ConfirmedOnChain flag if this fresh check
+            // did not return committed with >= BURN_MIN_CONFIRMATIONS confirmations.
+            let fresh_meets_policy = obs.status == "committed"
+                && obs.confirmations.unwrap_or(0) >= BURN_MIN_CONFIRMATIONS;
+            if require_confirmed
+                && (!fresh_meets_policy
+                    || updated.lifecycle != BurnLifecycle::ConfirmedOnChain)
+            {
+                return Err(format!(
+                    "Transaction is not confirmed_on_chain (fresh uncached status={}, confirmations={:?}, required >= {}); recovery materials and phone patches are retained",
+                    obs.status, obs.confirmations, BURN_MIN_CONFIRMATIONS
+                ));
+            }
+            Ok(updated)
+        }
+        Err(err) => {
+            // Persist rpc_error for UI honesty ONLY if the record still refers to the
+            // exact tx hash we queried (same TOCTOU rule as the Ok branch above).
+            let current_tx_hash = ks
+                .get_entry_summary(variant, index)?
+                .burn_record
+                .as_ref()
+                .map(|r| r.tx_hash.as_str())
+                .unwrap_or("");
+            if current_tx_hash == tx_hash {
+                let _ = ks.record_tx_observation(
+                    &state.keystore_path,
+                    variant,
+                    index,
+                    "rpc_error",
+                    None,
+                    now,
+                    Some(meta),
+                );
+            }
+            Err(format!(
+                "Uncached CKB RPC verification failed ({err}); fail-closed, all recovery materials retained"
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+fn check_burn_tx_status(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    rpc_url: String,
+) -> Result<BurnRecord, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let url = require_rpc_url(Some(rpc_url))?;
+    // Non-fatal for UI refresh: RPC failures are recorded in last_observed_status and returned.
+    match refresh_burn_from_uncached_rpc(state.inner(), parsed_variant, index, &url, false) {
+        Ok(rec) => Ok(rec),
+        Err(err) => {
+            // Return the updated record if keystore still has it; only surface hard errors
+            // when record itself is unavailable.
+            let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+            let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+            let fallback = ks
+                .get_entry_summary(parsed_variant, index)?
+                .burn_record
+                .clone()
+                .ok_or_else(|| err.clone())?;
+            if fallback.last_observed_status.as_deref() == Some("rpc_error") {
+                Ok(fallback)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 #[tauri::command]
 fn get_burn_receipt_qr(
     state: State<'_, AppState>,
     variant: Option<String>,
     index: u32,
+    rpc_url: Option<String>,
 ) -> Result<GuardQrSession, String> {
     let parsed_variant = parse_variant_opt(variant)?;
+    let url = require_rpc_url(rpc_url)?;
+    let refreshed =
+        refresh_burn_from_uncached_rpc(state.inner(), parsed_variant, index, &url, true)?;
     let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
@@ -749,11 +899,8 @@ fn get_burn_receipt_qr(
         .burn_record
         .as_ref()
         .ok_or_else(|| format!("Vault #{index} has no burn record to sync"))?;
-    if !record.broadcast_completed {
-        return Err(
-            "Cannot sync burn receipt before transaction broadcast completes; retry broadcast first."
-                .into(),
-        );
+    if record.tx_hash != refreshed.tx_hash || record.lifecycle != BurnLifecycle::ConfirmedOnChain {
+        return Err("Transaction confirmation state changed; re-check before BURN sync".into());
     }
     let (tombstone_nonce_b64, tombstone_cipher_b64) =
         ks.seal_entry_burn_tombstone(parsed_variant, index)?;
@@ -766,8 +913,28 @@ fn confirm_burn_receipt_sync(
     variant: Option<String>,
     index: u32,
     code: String,
+    rpc_url: Option<String>,
 ) -> Result<BurnRecord, String> {
     let parsed_variant = parse_variant_opt(variant)?;
+    let url = require_rpc_url(rpc_url)?;
+    // Verify 6-digit code and snapshot tx hash before uncached chain query.
+    {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+        guard_st.ensure_operational()?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        let entry = ks.get_entry_summary(parsed_variant, index)?;
+        let record = entry
+            .burn_record
+            .as_ref()
+            .ok_or_else(|| format!("Vault #{index} has no burn record"))?;
+        guard_st.verify_burn_code(&entry.lock_args_hex, &record.tx_hash, &code)?;
+    }
+
+    // Fresh uncached check right before PC deletes prepared_tx_json / enters guard_burn_archived.
+    let refreshed =
+        refresh_burn_from_uncached_rpc(state.inner(), parsed_variant, index, &url, true)?;
+
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     guard_st.ensure_operational()?;
@@ -777,9 +944,9 @@ fn confirm_burn_receipt_sync(
         .burn_record
         .as_ref()
         .ok_or_else(|| format!("Vault #{index} has no burn record"))?;
-    if !record.broadcast_completed {
+    if record.tx_hash != refreshed.tx_hash || record.lifecycle != BurnLifecycle::ConfirmedOnChain {
         return Err(
-            "Cannot confirm burn receipt sync before transaction broadcast completes.".into(),
+            "Transaction is no longer in confirmed_on_chain state; refusing BURN sync".into(),
         );
     }
     guard_st.verify_burn_code(&entry.lock_args_hex, &record.tx_hash, &code)?;
@@ -809,10 +976,7 @@ fn begin_guard_handover(state: State<'_, AppState>) -> Result<GuardQrSession, St
 }
 
 #[tauri::command]
-fn confirm_guard_handover(
-    state: State<'_, AppState>,
-    code: String,
-) -> Result<GuardStatus, String> {
+fn confirm_guard_handover(state: State<'_, AppState>, code: String) -> Result<GuardStatus, String> {
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
@@ -880,7 +1044,12 @@ fn confirm_restored_vaults_chain_status(
     let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_unix());
-    ks.confirm_restored_vaults_chain_status(&state.keystore_path, &lock_args_hex, &script_id, Some(meta))
+    ks.confirm_restored_vaults_chain_status(
+        &state.keystore_path,
+        &lock_args_hex,
+        &script_id,
+        Some(meta),
+    )
 }
 
 #[tauri::command]
@@ -985,6 +1154,7 @@ pub fn run() {
             inspect_dual_chains,
             sign_vault_tx,
             update_burn_receipt,
+            check_burn_tx_status,
             open_external_url,
             get_guard_status,
             set_guard_device_name,
@@ -1078,8 +1248,13 @@ mod tests {
         assert!(ensure_entry_chain_cleared(&restored, Some("devnet|0xabc|type")).is_err());
         assert!(ensure_entry_chain_cleared(&restored, None).is_err());
         // Even if both verified+confirmed flags set on A, a lingering chain_unverified blocks:
-        let still_quarantined = keystore::VaultEntry { chain_unverified: true, ..restored };
-        assert!(ensure_entry_chain_cleared(&still_quarantined, Some("testnet|0xabc|type")).is_err());
+        let still_quarantined = keystore::VaultEntry {
+            chain_unverified: true,
+            ..restored
+        };
+        assert!(
+            ensure_entry_chain_cleared(&still_quarantined, Some("testnet|0xabc|type")).is_err()
+        );
     }
 
     #[test]
