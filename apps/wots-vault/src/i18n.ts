@@ -66,6 +66,13 @@ export interface Translations {
     backupPastePlaceholder: string;
     importBtn: string;
     passphraseTooShort: string;
+    unlockPassphraseLabel: string;
+    strengthLabel: string;
+    strengthWeak: string;
+    strengthFair: string;
+    strengthStrong: string;
+    strengthPq: string;
+    passphraseLengthCount: (n: number) => string;
     passphraseMismatch: string;
     missingBackupErr: string;
     creatingBusy: string;
@@ -92,6 +99,10 @@ export interface Translations {
     burned: string;
     keyErased: string;
     pendingBackup: string;
+    backupRequired: string;
+    guardBackedUp: string;
+    localBackupVerified: string;
+    diskOnlyUnbacked: string;
     guardPaired: string;
     guardUnpaired: string;
     handoverRequired: string;
@@ -170,6 +181,8 @@ export interface Translations {
     changePassBtn: string;
     importModalTitle: string;
     importModalSub: string;
+    v1LegacyNote: string;
+    v1CreateDisabledHint: string;
   };
   receive: {
     dialogAria: string;
@@ -185,9 +198,21 @@ export interface Translations {
     amountLabel: string;
     fullSweepBadge: string;
     destLabel: string;
+    vaultRelayBtn: string;
+    vaultRelayCreated: (i: number) => string;
     feeModeLabel: string;
     selfPaidTitle: string;
     selfPaidSub: string;
+    allFeeTierLabel: string;
+    allFeeLow: string;
+    allFeeNormal: string;
+    allFeeHigh: string;
+    allFeeCustom: string;
+    allFeeCustomPlaceholder: string;
+    allFeeQuoteSummary: (rate: string, feeCkb: string, feeSh: string, bytes: number) => string;
+    nonPqDestWarning: string;
+    lateDepositAlert: (amountCkb: string) => string;
+    sweepAllBurnCta: string;
     partialTitle: string;
     partialSub: string;
     partialFeeMissingNotice: string;
@@ -348,6 +373,27 @@ export interface Translations {
     unsyncedBurnsLabel: string;
     pairBtn: string;
     repairBtn: string;
+    repairPassTitle: string;
+    repairPassSub: string;
+    repairPassLabel: string;
+    repairPassConfirmBtn: string;
+    routeABoundaryNote: string;
+    backupWizardTitle: (i: number) => string;
+    backupWizardSub: string;
+    wizardPairGuardTitle: string;
+    wizardPairGuardSub: string;
+    wizardLocalBackupTitle: string;
+    wizardLocalBackupSub: string;
+    wizardLocalExportBtn: string;
+    wizardLocalVerifyBtn: string;
+    wizardLocalFileLabel: string;
+    wizardLocalPassLabel: string;
+    wizardDiskOnlyTitle: string;
+    wizardDiskOnlySub: string;
+    wizardDiskOnlyPlaceholder: string;
+    wizardDiskOnlyConfirmBtn: string;
+    localBackupVerifiedOk: string;
+    diskOnlyUnlockedOk: (i: number) => string;
     handoverBtn: string;
     resyncBtn: string;
     openCompanionBtn: string;
@@ -625,8 +671,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       missingLocalPassErr: "Enter your current local keystore passphrase to safely merge with this device's existing vaults.",
       importLocalMergeHint:
         "A local keystore already exists on this device. Merge preserves local-only unburned keys and existing burn records. Enter your current local passphrase to unlock it for merging; the merged keystore keeps this local passphrase.",
-      passphraseLabel: "Keystore Passphrase (min 8 chars)",
-      passphrasePlaceholder: "Enter strong passphrase...",
+      passphraseLabel: "Keystore Passphrase (min 12 chars)",
+      passphrasePlaceholder: "Enter strong passphrase (12+ chars)...",
       confirmLabel: "Confirm Passphrase",
       confirmPlaceholder: "Re-enter passphrase...",
       createBtn: "Create Encrypted Keystore",
@@ -635,7 +681,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       chooseFileBtn: "Choose .woov File",
       backupPastePlaceholder: 'Paste encrypted `.woov` JSON backup (`"format": "woov-keystore"`)...',
       importBtn: "Verify & Import Backup",
-      passphraseTooShort: "Passphrase must be at least 8 characters",
+      passphraseTooShort: "Passphrase must be at least 12 characters",
+      unlockPassphraseLabel: "Keystore Passphrase",
+      strengthLabel: "Strength",
+      strengthWeak: "Weak",
+      strengthFair: "Fair",
+      strengthStrong: "Strong",
+      strengthPq: "Post-Quantum Grade",
+      passphraseLengthCount: (n) => `${n} / 12+ chars`,
       passphraseMismatch: "Passphrases do not match",
       missingBackupErr: "Select or paste an encrypted .woov backup first",
       creatingBusy: "Deriving Argon2id key & creating encrypted keystore...",
@@ -658,6 +711,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       burned: "Burned",
       keyErased: "Key Erased",
       pendingBackup: "Pending Backup",
+      backupRequired: "Backup Required",
+      guardBackedUp: "Guard Backed Up",
+      localBackupVerified: "Local .woov Verified",
+      diskOnlyUnbacked: "Disk-Only (Unbacked)",
       guardPaired: "Guarded",
       guardUnpaired: "Unpaired",
       handoverRequired: "Handover Required",
@@ -734,12 +791,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       changePassTitle: "Change Keystore Passphrase",
       changePassSub: "Re-encrypts ~/.woov/keystore.enc with a new Argon2id salt & AES-GCM nonce",
       currPassPlaceholder: "Current passphrase",
-      newPassPlaceholder: "New passphrase (min 8 chars)",
+      newPassPlaceholder: "New passphrase (min 12 chars)",
       confirmPassPlaceholder: "Confirm new passphrase",
       changePassBtn: "Update Passphrase",
       importModalTitle: "Import Encrypted .woov Backup",
       importModalSub:
         "Safe merge by lock_args (never overwrites local vaults): local-only unburned keys are kept, local burn records are never resurrected, and a verified pre-merge encrypted snapshot is saved before writing. Newly imported keys are quarantined for chain verification and are not backed up to Mobile Guard by this action. Local passphrase unchanged.",
+      v1LegacyNote: "Legacy v1 (RFC 8391) — inspection & recovery only; new fund vaults use v2 WOTS+C.",
+      v1CreateDisabledHint: "New vault creation is disabled for legacy v1; switch to v2 WOTS+C (292 B).",
     },
     receive: {
       dialogAria: "Receive Address",
@@ -753,11 +812,26 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       titleForm: (i) => `Send · Vault #${i}`,
       titleConfirm: "Confirm Signature (SignGuard)",
       amountLabel: "Sweep full balance (change outputs disabled for one-off safety)",
-      fullSweepBadge: "Full Sweep",
+      fullSweepBadge: "Sweep All & Burn Key (No Change)",
       destLabel: "Recipient Address",
+      vaultRelayBtn: "Relay to My PQ Vault",
+      vaultRelayCreated: (i) => `Created & selected new PQ Vault #${i} as relay destination`,
       feeModeLabel: "Fee & Sighash Mode",
       selfPaidTitle: "Vault Self-Paid (All)",
-      selfPaidSub: "RFC PR #446 Proposal 0x00 · Fixed fee rate; key wiped on sign (no re-sign if stuck)",
+      selfPaidSub: "RFC PR #446 Proposal 0x00 · Dynamic node fee tiers; key wiped after precheck (no re-sign if stuck)",
+      allFeeTierLabel: "All-Mode Miner Fee Rate",
+      allFeeLow: "Low",
+      allFeeNormal: "Normal",
+      allFeeHigh: "High",
+      allFeeCustom: "Custom sh/KB",
+      allFeeCustomPlaceholder: "e.g. 2000",
+      allFeeQuoteSummary: (rate, feeCkb, feeSh, bytes) =>
+        `${rate} sh/KB · ${feeCkb} CKB (${feeSh} sh) · ${bytes} B`,
+      nonPqDestWarning:
+        "Non-PQ destination: sending to a classical secp256k1 address terminates post-quantum protection. External All-mode sweeps also cannot be RBF/self-CPFP rescued if stuck.",
+      lateDepositAlert: (amountCkb) =>
+        `CRITICAL: Burned one-time WOTS address received ${amountCkb} CKB! Do NOT sign again — signing twice leaks private hash chains. Keep Send disabled.`,
+      sweepAllBurnCta: "Sweep All & Burn Key (No Change)",
       partialTitle: "External Fee Payer (RBF)",
       partialSub: "Partial 0x01 · Bump fee without re-signing",
       partialFeeMissingNotice:
@@ -942,6 +1016,30 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       unsyncedBurnsLabel: "Unsynced Burns",
       pairBtn: "Pair Mobile Guard",
       repairBtn: "Re-Pair Phone",
+      repairPassTitle: "Confirm Passphrase to Re-Pair / Resync",
+      repairPassSub:
+        "Route-A safeguard: replacing or resyncing your active Mobile Guard pairing requires the current keystore passphrase.",
+      repairPassLabel: "Current Keystore Passphrase",
+      repairPassConfirmBtn: "Verify & Show PAIR QR",
+      routeABoundaryNote:
+        "Route-A boundary: anti-misoperation & shadow backup only — NOT malware-resistant 2FA. Enforces 5-attempt approval session lockout and passphrase-gated re-pair.",
+      backupWizardTitle: (i) => `Unlock Vault #${i} Receiving`,
+      backupWizardSub:
+        "Choose how to protect this one-time vault before copying its receive address or sending funds.",
+      wizardPairGuardTitle: "1. Pair Mobile Guard (Recommended)",
+      wizardPairGuardSub: "Keep encrypted shadow backups on your phone + anti-misoperation approval.",
+      wizardLocalBackupTitle: "2. Export & Verify .woov Backup",
+      wizardLocalBackupSub: "Download an encrypted .woov file, re-select it, and verify decryption with your passphrase.",
+      wizardLocalExportBtn: "Download .woov",
+      wizardLocalVerifyBtn: "Verify .woov & Unlock",
+      wizardLocalFileLabel: "Re-select exported .woov JSON",
+      wizardLocalPassLabel: "Keystore Passphrase",
+      wizardDiskOnlyTitle: "3. Advanced Skip: Disk-Only Risk",
+      wizardDiskOnlySub: "No backup is created. Losing this disk permanently destroys funds. Type DISK ONLY to confirm.",
+      wizardDiskOnlyPlaceholder: "Type DISK ONLY",
+      wizardDiskOnlyConfirmBtn: "Acknowledge Disk-Only Risk",
+      localBackupVerifiedOk: "Local .woov backup verified — vault receiving unlocked.",
+      diskOnlyUnlockedOk: (i) => `Vault #${i} unlocked in Disk-Only (Unbacked) mode.`,
       handoverBtn: "Handover to This PC",
       resyncBtn: "Resync Guard",
       openCompanionBtn: "Open Guard Page",
@@ -1294,8 +1392,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       missingLocalPassErr: "请输入当前本地密钥库密码，以便在合并时保护本机已有金库与私钥。",
       importLocalMergeHint:
         "本机已存在本地密钥库。合并会保留本地独有的未烧毁私钥与已有烧毁记录。请输入当前本地密码以解锁本地库进行合并；合并后仍使用当前本地密码。",
-      passphraseLabel: "金库密码（至少 8 位）",
-      passphrasePlaceholder: "请输入高强度密码...",
+      passphraseLabel: "金库密码（至少 12 位）",
+      passphrasePlaceholder: "请输入高强度密码（至少 12 位）...",
       confirmLabel: "确认密码",
       confirmPlaceholder: "再次输入密码...",
       createBtn: "创建加密密钥库",
@@ -1304,7 +1402,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       chooseFileBtn: "选择 .woov 文件",
       backupPastePlaceholder: '粘贴加密 `.woov` JSON 备份（`"format": "woov-keystore"`）...',
       importBtn: "验证并导入备份",
-      passphraseTooShort: "密码长度至少需要 8 位字符",
+      passphraseTooShort: "密码长度至少需要 12 位字符",
+      unlockPassphraseLabel: "密钥库密码",
+      strengthLabel: "强度",
+      strengthWeak: "弱",
+      strengthFair: "一般",
+      strengthStrong: "强",
+      strengthPq: "抗量子级",
+      passphraseLengthCount: (n) => `${n} / 12+ 位`,
       passphraseMismatch: "两次输入的密码不一致",
       missingBackupErr: "请先选择或粘贴加密的 .woov 备份内容",
       creatingBusy: "正在派生 Argon2id 密钥并创建加密库...",
@@ -1327,6 +1432,10 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       burned: "已归档",
       keyErased: "私钥已擦除",
       pendingBackup: "待备份",
+      backupRequired: "需先备份",
+      guardBackedUp: "Guard 已备份",
+      localBackupVerified: "本地 .woov 已验",
+      diskOnlyUnbacked: "仅本机（未备份）",
       guardPaired: "已受护",
       guardUnpaired: "未配对",
       handoverRequired: "需交接",
@@ -1402,12 +1511,14 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       changePassTitle: "修改密钥库密码",
       changePassSub: "生成全新 Argon2id 盐值与 AES-GCM 随机数重新加密 ~/.woov/keystore.enc",
       currPassPlaceholder: "当前密码",
-      newPassPlaceholder: "新密码（至少 8 位）",
+      newPassPlaceholder: "新密码（至少 12 位）",
       confirmPassPlaceholder: "确认新密码",
       changePassBtn: "更新密码",
       importModalTitle: "导入加密 .woov 备份",
       importModalSub:
         "按 lock_args 安全合并（绝不覆盖本地金库）：本地独有的未烧毁私钥一律保留，本地烧毁记录绝不复活；写盘前会生成并校验合并前加密快照。新导入的私钥需进入链上核对隔离，且本次合并不代表已备份到 Mobile Guard。本地密钥库密码不变。",
+      v1LegacyNote: "旧版 v1（RFC 8391）仅用于教学对照与历史恢复；新资金金库请使用 v2 WOTS+C。",
+      v1CreateDisabledHint: "旧版 v1 已停止新建资金金库，请切换至 v2 WOTS+C（292 B）。",
     },
     receive: {
       dialogAria: "收款地址",
@@ -1421,11 +1532,26 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       titleForm: (i) => `发送 · 保险库 #${i}`,
       titleConfirm: "交易签名确认（SignGuard）",
       amountLabel: "全部转出金额（一次性地址禁止拆分找零）",
-      fullSweepBadge: "全额 Sweep",
+      fullSweepBadge: "全额扫空并永久销毁此金库私钥（无找零）",
       destLabel: "收款地址",
+      vaultRelayBtn: "金库接力（转入新 PQ 金库）",
+      vaultRelayCreated: (i) => `已新建并填入抗量子金库 #${i} 作为接力收款地址`,
       feeModeLabel: "矿工费与签名模式",
       selfPaidTitle: "保险库自付（All）",
-      selfPaidSub: "RFC PR #446 Proposal 0x00 · 固定费率，签名即擦本机私钥（卡池不可重签加费）",
+      selfPaidSub: "RFC PR #446 Proposal 0x00 · 动态节点费率档位，预检通过后才擦除本机私钥（卡池不可重签加费）",
+      allFeeTierLabel: "All 模式矿工费率档位",
+      allFeeLow: "低",
+      allFeeNormal: "标准",
+      allFeeHigh: "高",
+      allFeeCustom: "自定义 sh/KB",
+      allFeeCustomPlaceholder: "例如 2000",
+      allFeeQuoteSummary: (rate, feeCkb, feeSh, bytes) =>
+        `${rate} sh/KB · ${feeCkb} CKB (${feeSh} sh) · ${bytes} B`,
+      nonPqDestWarning:
+        "目标地址非抗量子金库：转入普通 secp256k1 地址将终止抗量子保护，且 All 模式外部转出一旦卡内存池将无法 RBF/自付 CPFP 救援。",
+      lateDepositAlert: (amountCkb) =>
+        `高危警报：已销毁的一次性 WOTS 地址新收到 ${amountCkb} CKB！严禁二次签名（会泄露私钥哈希链），发送已强制禁用。`,
+      sweepAllBurnCta: "全额扫空并永久销毁此金库私钥（无找零）",
       partialTitle: "外部代付（支持加速）",
       partialSub: "Partial 0x01 · 支持免重签 RBF",
       partialFeeMissingNotice:
@@ -1608,6 +1734,30 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       unsyncedBurnsLabel: "待同步烧毁",
       pairBtn: "配对 Mobile Guard",
       repairBtn: "重新配对手机",
+      repairPassTitle: "输入当前密码以重新配对 / 重同步",
+      repairPassSub:
+        "Route-A 防护：更换或重同步活跃 Mobile Guard 配对关系需先校验当前密钥库密码。",
+      repairPassLabel: "当前密钥库密码",
+      repairPassConfirmBtn: "校验密码并生成配对码",
+      routeABoundaryNote:
+        "Route-A 边界：防误操作与影子备份工具，非抗恶意软件硬件 2FA。已启用单会话 5 次失败锁定与密码门槛重配对。",
+      backupWizardTitle: (i) => `解锁保险库 #${i} 收款权限`,
+      backupWizardSub:
+        "复制收款地址或转出资金前，请选择此一次性金库的备份保护方式。",
+      wizardPairGuardTitle: "1. 配对 Mobile Guard（推荐）",
+      wizardPairGuardSub: "将加密影子备份保存至手机并开启防误签审批。",
+      wizardLocalBackupTitle: "2. 导出并校验 .woov 备份",
+      wizardLocalBackupSub: "下载加密 .woov 文件，重新选择并用密码解密校验后解锁。",
+      wizardLocalExportBtn: "下载 .woov",
+      wizardLocalVerifyBtn: "校验 .woov 并解锁",
+      wizardLocalFileLabel: "重新选择已导出的 .woov JSON",
+      wizardLocalPassLabel: "密钥库密码",
+      wizardDiskOnlyTitle: "3. 高级跳过：仅本机存储（风险自负）",
+      wizardDiskOnlySub: "不创建任何备份，磁盘损坏将永久丢失资产。输入 DISK ONLY 确认。",
+      wizardDiskOnlyPlaceholder: "输入 DISK ONLY",
+      wizardDiskOnlyConfirmBtn: "确认承担未备份风险",
+      localBackupVerifiedOk: "本地 .woov 备份校验通过，金库收款已解锁。",
+      diskOnlyUnlockedOk: (i) => `保险库 #${i} 已以「仅本机（未备份）」状态解锁。`,
       handoverBtn: "交接为主力电脑",
       resyncBtn: "重新同步手机",
       openCompanionBtn: "打开手机页面",

@@ -62,7 +62,7 @@ fn burn_case(
             },
             fee_shannons: Some(2000),
             prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
-        },
+         signed_tx_bytes_hex: None, cycles: None, },
         1_700_010_000 + tag,
     )
     .expect("sign succeeds");
@@ -182,7 +182,7 @@ fn run_verify_shadow(args: &[String]) {
                 partial_output_shannons: None,
                 fee_shannons: Some(1200),
                 prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
-            },
+             signed_tx_bytes_hex: None, cycles: None, },
             1_700_099_000,
         );
         assert!(res.is_err(), "offline quarantined signing must be blocked for idx {idx}");
@@ -210,7 +210,7 @@ fn run_verify_shadow(args: &[String]) {
             variant: VaultVariant::WotsC, sighash_mode: SighashModeArg::All, index: ia,
             msg_hex: encode_0x(&[0x51; 32]), tx_hash: encode_0x(&[0x52; 32]), destination: "ckt1d".into(),
             partial_inputs: vec![], partial_output_shannons: None, fee_shannons: Some(1000), prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
-        },
+         signed_tx_bytes_hex: None, cycles: None, },
         1_700_099_200,
     ).is_err(), "A must remain blocked between online check and explicit confirmation");
     store.confirm_restored_vaults_chain_status(&dest_path, &[la_a.to_string()], SCRIPT_ID, None).unwrap();
@@ -233,7 +233,7 @@ fn run_verify_shadow(args: &[String]) {
             partial_output_shannons: None,
             fee_shannons: Some(1200),
             prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
-        },
+         signed_tx_bytes_hex: None, cycles: None, },
         1_700_099_500,
     );
     assert!(sign_a.is_ok(), "A must sign after online unspent verification");
@@ -321,7 +321,7 @@ fn build_shadow_fixture() -> Value {
                     partial_output_shannons: None,
                     fee_shannons: Some(1200),
                     prepared_tx_json: Some("{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x00\"}".into()),
-                },
+                 signed_tx_bytes_hex: None, cycles: None, },
                 now + 5000 + tag,
             ).unwrap();
             let _rpc_accepted = ks.update_burn_receipt(&ks_path, VaultVariant::WotsC, vinfo.index, BurnReceiptUpdate {

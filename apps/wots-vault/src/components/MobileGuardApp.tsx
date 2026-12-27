@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import jsQR from "jsqr";
 import {
   AlertTriangle,
@@ -58,6 +59,91 @@ interface IssuedCodeState {
   note?: string;
 }
 
+interface NativeSandboxRuntimeInfo {
+  isNativeMobile: boolean;
+  sandboxBackend: string;
+  sandboxDir: string;
+  stateFileExists: boolean;
+  stateBytes: number;
+}
+
+const isTauriSandbox =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+// In-process async mutex for Tauri native sandbox calls (complements Rust Mutex + flock).
+let nativeSandboxQueue: Promise<unknown> = Promise.resolve();
+function withNativeSandboxLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const run = nativeSandboxQueue.then(() => fn());
+  nativeSandboxQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function normalize0xLower(raw: string): string {
+  const t = raw.trim().toLowerCase();
+  return t.startsWith("0x") ? t : `0x${t}`;
+}
+
+async function computeLanPairBaseTokenHex(
+  secretHex: string,
+  digestHex: string,
+): Promise<string> {
+  const msg = `woov-lan-pair-base-v1|${normalize0xLower(secretHex)}|${normalize0xLower(digestHex)}`;
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(msg),
+  );
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function isPrivateOrLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]") {
+    return true;
+  }
+  const parts = h.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => Number.parseInt(p, 10));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  if (nums[0] === 10) return true;
+  if (nums[0] === 192 && nums[1] === 168) return true;
+  if (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31) return true;
+  return false;
+}
+
+function isValidHex64(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const clean = value.trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(clean) ? clean : null;
+}
+
+function parseLanEntryUrl(raw: string): { origin: string; fp: string | null } | null {
+  const trimmed = raw.trim();
+  if (!/^https:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+    const fp = isValidHex64(parsed.searchParams.get("fp"));
+    return { origin: parsed.origin, fp };
+  } catch {
+    return null;
+  }
+}
+
+function isNonEmptyGuardState(s: MobileGuardState): boolean {
+  return (
+    s.paired ||
+    Boolean(s.baseEnvelope) ||
+    Object.keys(s.incrementalPatches).length > 0 ||
+    Object.keys(s.approvedVaults).length > 0 ||
+    Object.keys(s.publicBurnReceipts).length > 0
+  );
+}
+
 function truncateMiddle(value: string, head = 10, tail = 8): string {
   if (value.length <= head + tail + 3) return value;
   return `${value.slice(0, head)}...${value.slice(-tail)}`;
@@ -86,7 +172,16 @@ export function MobileGuardApp() {
     }
   });
 
-  const [guardState, setGuardState] = useState<MobileGuardState>(loadMobileGuardState);
+  const [guardState, setGuardState] = useState<MobileGuardState>(() =>
+    isTauriSandbox ? createEmptyMobileGuardState() : loadMobileGuardState(),
+  );
+  const [sandboxReady, setSandboxReady] = useState<boolean>(() => !isTauriSandbox);
+  const [runtimeInfo, setRuntimeInfo] = useState<NativeSandboxRuntimeInfo | null>(null);
+  const [lanEntryUrl, setLanEntryUrl] = useState<string>("");
+  const [lanCertFp, setLanCertFp] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return isValidHex64(new URLSearchParams(window.location.search).get("fp"));
+  });
   const [uriInput, setUriInput] = useState<string>("");
   const [pendingScan, setPendingScan] = useState<ParsedGuardUri | null>(null);
   const [scanAuthFailed, setScanAuthFailed] = useState<boolean>(false);
@@ -197,69 +292,233 @@ export function MobileGuardApp() {
 
   useEffect(() => stopCamera, [stopCamera]);
 
-  // Single writer path for ALL localStorage guard-state mutations. Acquires a true cross-tab
-  // exclusive mutex (`navigator.locks` via `withMobileGuardStateLock`), re-reads latest persisted
-  // state inside the lock, merges via `mutate`, writes atomically, updates React state, and runs
-  // optional `afterCommit` (e.g. computing/showing 6-digit code) INSIDE the same lock.
+  // Native Tauri sandbox boot loader (fail-closed if unreadable/corrupt; auto-migrates legacy localStorage once).
+  useEffect(() => {
+    if (!isTauriSandbox) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const info = await invoke<NativeSandboxRuntimeInfo>("mobile_guard_runtime_info");
+        if (cancelled) return;
+        setRuntimeInfo(info);
+
+        const raw = await invoke<string | null>("mobile_guard_load_state");
+        if (cancelled) return;
+
+        if (raw !== null) {
+          const parsed: unknown = JSON.parse(raw);
+          const validated = validateImportedMobileGuardState(parsed);
+          if (!validated.ok) {
+            setStorageError(
+              locale === "zh"
+                ? `原生沙盒状态校验失败（已阻止覆盖）：${validated.error}`
+                : `Native sandbox state validation failed (refusing to overwrite): ${validated.error}`,
+            );
+            setSandboxReady(false);
+            return;
+          }
+          setGuardState(validated.state);
+          guardStateRef.current = validated.state;
+          setStorageError(null);
+          setSandboxReady(true);
+          return;
+        }
+
+        // Native file does not exist yet: check for legacy localStorage state to auto-migrate.
+        let legacyRaw: string | null = null;
+        try {
+          legacyRaw = localStorage.getItem(MOBILE_GUARD_STORAGE_KEY);
+        } catch {
+          legacyRaw = null;
+        }
+        if (legacyRaw) {
+          try {
+            const legacyParsed: unknown = JSON.parse(legacyRaw);
+            const legacyCheck = validateImportedMobileGuardState(legacyParsed);
+            if (legacyCheck.ok && isNonEmptyGuardState(legacyCheck.state)) {
+              await invoke("mobile_guard_save_state", {
+                stateJson: JSON.stringify(legacyCheck.state),
+                allowDestructiveReplace: false,
+              });
+              if (cancelled) return;
+              setGuardState(legacyCheck.state);
+              guardStateRef.current = legacyCheck.state;
+              setNotice({
+                kind: "ok",
+                text:
+                  locale === "zh"
+                    ? "已将浏览器 localStorage 中的 Guard 状态自动迁移至原生文件沙盒。"
+                    : "Migrated existing browser localStorage Guard state into the native file sandbox.",
+              });
+              setStorageError(null);
+              setSandboxReady(true);
+              return;
+            }
+          } catch (migErr) {
+            if (cancelled) return;
+            setStorageError(
+              locale === "zh"
+                ? `迁移旧 localStorage 状态失败：${String(migErr)}`
+                : `Failed migrating legacy localStorage state: ${String(migErr)}`,
+            );
+            setSandboxReady(false);
+            return;
+          }
+        }
+
+        const empty = createEmptyMobileGuardState();
+        setGuardState(empty);
+        guardStateRef.current = empty;
+        setStorageError(null);
+        setSandboxReady(true);
+      } catch (err) {
+        if (cancelled) return;
+        setStorageError(
+          locale === "zh"
+            ? `无法读取原生文件沙盒（已锁定写入以防双签）：${String(err)}`
+            : `Failed loading native file sandbox (writes locked to prevent double-signing): ${String(err)}`,
+        );
+        setSandboxReady(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const readLatestGuardState = useCallback(async (): Promise<MobileGuardState> => {
+    if (!isTauriSandbox) {
+      return loadMobileGuardState();
+    }
+    const raw = await invoke<string | null>("mobile_guard_load_state");
+    if (raw === null) {
+      return createEmptyMobileGuardState();
+    }
+    const validated = validateImportedMobileGuardState(JSON.parse(raw));
+    if (!validated.ok) {
+      throw new Error(`Corrupt native guard state: ${validated.error}`);
+    }
+    return validated.state;
+  }, []);
+
+  const acquireGuardLock = useCallback(
+    async <T,>(fn: () => Promise<T> | T): Promise<T> => {
+      if (isTauriSandbox) {
+        return withNativeSandboxLock(fn);
+      }
+      return withMobileGuardStateLock(fn);
+    },
+    [],
+  );
+
+  // Single writer path for ALL guard-state mutations.
+  // In Web mode uses `navigator.locks` + localStorage; in Tauri mode uses native OS file sandbox + flock.
   const commitAtomic = useCallback(
     async (
       mutate: (current: MobileGuardState) =>
         | { next: MobileGuardState }
         | { abortReason: string },
       afterCommit?: (committed: MobileGuardState) => Promise<void> | void,
+      options?: { allowDestructiveReplace?: boolean },
     ): Promise<boolean> => {
+      if (isTauriSandbox && !sandboxReady) {
+        setStorageError(
+          locale === "zh"
+            ? "原生文件沙盒尚未就绪或加载失败，已拒绝写入。"
+            : "Native file sandbox is not ready or failed to load; refusing to write.",
+        );
+        return false;
+      }
       try {
-        return await withMobileGuardStateLock(async () => {
-        const res = tryCommitMobileGuardState(mutate);
-        if (!res.ok) {
-          if (res.reason.startsWith("ABORT:")) {
-            if (res.current) setGuardState(res.current);
-            const msg = res.reason.slice("ABORT:".length);
-            if (msg) setNotice({ kind: "err", text: msg });
-          } else {
-            setStorageError(
-              res.isQuotaExceeded
-                ? t.mobile.storageQuotaFullErr
-                : t.mobile.storageSaveErr(res.reason),
+        return await acquireGuardLock(async () => {
+          let committed: MobileGuardState;
+          if (isTauriSandbox) {
+            const current = await readLatestGuardState();
+            const decision = mutate(current);
+            if ("abortReason" in decision) {
+              setGuardState(current);
+              const msg = decision.abortReason.startsWith("ABORT:")
+                ? decision.abortReason.slice("ABORT:".length)
+                : decision.abortReason;
+              if (msg) setNotice({ kind: "err", text: msg });
+              return false;
+            }
+            const nextJson = JSON.stringify(decision.next);
+            const saveRes = await invoke<{ savedBytes: number }>("mobile_guard_save_state", {
+              stateJson: nextJson,
+              allowDestructiveReplace: Boolean(options?.allowDestructiveReplace),
+            });
+            setRuntimeInfo((prev) =>
+              prev
+                ? { ...prev, stateFileExists: true, stateBytes: saveRes.savedBytes }
+                : prev,
             );
+            committed = decision.next;
+          } else {
+            const res = tryCommitMobileGuardState(mutate);
+            if (!res.ok) {
+              if (res.reason.startsWith("ABORT:")) {
+                if (res.current) setGuardState(res.current);
+                const msg = res.reason.slice("ABORT:".length);
+                if (msg) setNotice({ kind: "err", text: msg });
+              } else {
+                setStorageError(
+                  res.isQuotaExceeded
+                    ? t.mobile.storageQuotaFullErr
+                    : t.mobile.storageSaveErr(res.reason),
+                );
+              }
+              return false;
+            }
+            committed = res.state;
+            void navigator.storage?.persist?.().catch(() => {});
           }
-          return false;
-        }
-        setStorageError(null);
-        setGuardState(res.state);
-        guardStateRef.current = res.state;
-        void navigator.storage?.persist?.().catch(() => {});
-        if (afterCommit) {
-          try {
-            await afterCommit(res.state);
-          } catch (err) {
-            setNotice({ kind: "err", text: String(err) });
-            return false;
+          setStorageError(null);
+          setGuardState(committed);
+          guardStateRef.current = committed;
+          if (afterCommit) {
+            try {
+              await afterCommit(committed);
+            } catch (err) {
+              setNotice({ kind: "err", text: String(err) });
+              return false;
+            }
           }
-        }
           return true;
         });
       } catch (err) {
-        // Web Locks unavailable or lock acquisition failed: fail closed, never mutate state,
-        // never call afterCommit (so no 6-digit code is ever shown).
         setStorageError(t.mobile.storageSaveErr(String(err instanceof Error ? err.message : err)));
         return false;
       }
     },
-    [t.mobile.storageQuotaFullErr, t.mobile.storageSaveErr],
+    [
+      acquireGuardLock,
+      locale,
+      readLatestGuardState,
+      sandboxReady,
+      t.mobile.storageQuotaFullErr,
+      t.mobile.storageSaveErr,
+    ],
   );
 
-  // Runs an async critical section inside the exclusive cross-tab Web Lock. On lock failure
-  // (e.g. Web Locks unavailable) fails closed: never executes `task`, sets storageError instead.
+  // Runs an async critical section inside the exclusive lock (Web Locks in browser, async queue in Tauri).
   const runLocked = useCallback(
     async (task: () => Promise<void> | void): Promise<boolean> => {
+      if (isTauriSandbox && !sandboxReady) {
+        setStorageError(
+          locale === "zh"
+            ? "原生文件沙盒尚未就绪或加载失败，已拒绝操作。"
+            : "Native file sandbox is not ready or failed to load; refusing operation.",
+        );
+        return false;
+      }
       try {
-        return await withMobileGuardStateLock(async () => {
+        return await acquireGuardLock(async () => {
           try {
             await task();
             return true;
           } catch (err) {
-            setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+            setNotice({ kind: "err", text: String(err) });
             return false;
           }
         });
@@ -270,12 +529,45 @@ export function MobileGuardApp() {
         return false;
       }
     },
-    [t.mobile.storageSaveErr],
+    [acquireGuardLock, locale, sandboxReady, t.mobile.storageSaveErr],
   );
 
-  // Synchronous localStorage persist for use ONLY INSIDE an already-held Web Lock (never nests locks).
+  // Persist helper for use ONLY INSIDE an already-held lock (never nests locks).
   const persistInsideLock = useCallback(
-    (next: MobileGuardState): boolean => {
+    async (
+      next: MobileGuardState,
+      allowDestructiveReplace = false,
+    ): Promise<boolean> => {
+      if (isTauriSandbox) {
+        if (!sandboxReady) {
+          setStorageError(
+            locale === "zh"
+              ? "原生文件沙盒尚未就绪，已拒绝写入。"
+              : "Native file sandbox is not ready; refusing to write.",
+          );
+          return false;
+        }
+        try {
+          const saveRes = await invoke<{ savedBytes: number }>("mobile_guard_save_state", {
+            stateJson: JSON.stringify(next),
+            allowDestructiveReplace,
+          });
+          setRuntimeInfo((prev) =>
+            prev
+              ? { ...prev, stateFileExists: true, stateBytes: saveRes.savedBytes }
+              : prev,
+          );
+          setStorageError(null);
+          setGuardState(next);
+          guardStateRef.current = next;
+          return true;
+        } catch (err) {
+          setStorageError(
+            t.mobile.storageSaveErr(String(err instanceof Error ? err.message : err)),
+          );
+          return false;
+        }
+      }
       const res = tryPersistMobileGuardState(next);
       if (!res.ok) {
         setStorageError(
@@ -291,11 +583,12 @@ export function MobileGuardApp() {
       void navigator.storage?.persist?.().catch(() => {});
       return true;
     },
-    [t.mobile.storageQuotaFullErr, t.mobile.storageSaveErr],
+    [locale, sandboxReady, t.mobile.storageQuotaFullErr, t.mobile.storageSaveErr],
   );
 
-  // Real-time sync when another browser tab writes guard state on the same origin.
+  // Real-time sync when another browser tab writes guard state on the same origin (Web mode only).
   useEffect(() => {
+    if (isTauriSandbox) return;
     const onStorage = (e: StorageEvent) => {
       if (e.key === MOBILE_GUARD_STORAGE_KEY || e.key === null) {
         const next = loadMobileGuardState();
@@ -309,6 +602,35 @@ export function MobileGuardApp() {
 
   const handleDecodedUri = useCallback(
     async (rawUri: string) => {
+      const trimmedRaw = rawUri.trim();
+      const parsedLan = parseLanEntryUrl(trimmedRaw);
+      if (parsedLan) {
+        stopCamera();
+        setLanEntryUrl(trimmedRaw);
+        if (parsedLan.fp) setLanCertFp(parsedLan.fp);
+        setUriInput("");
+        setNotice({
+          kind: "ok",
+          text: parsedLan.fp
+            ? locale === "zh"
+              ? `已保存电脑局域网地址与 TLS 指纹锁定 (${parsedLan.origin})。`
+              : `Saved PC LAN URL and TLS certificate pin (${parsedLan.origin}).`
+            : locale === "zh"
+              ? `已保存电脑局域网地址 (${parsedLan.origin})。`
+              : `Saved PC LAN URL (${parsedLan.origin}).`,
+        });
+        return;
+      }
+      if (isTauriSandbox && !sandboxReady) {
+        setNotice({
+          kind: "err",
+          text:
+            locale === "zh"
+              ? "原生文件沙盒尚未就绪或读取失败，暂时无法处理二维码。"
+              : "Native file sandbox is not ready or failed to load; cannot process QR yet.",
+        });
+        return;
+      }
       scanIdRef.current += 1;
       const myScanId = scanIdRef.current;
       setScanSeq(myScanId);
@@ -355,7 +677,7 @@ export function MobileGuardApp() {
 
         // Verify full 256-bit HMAC origin tag on active-PC BACKUP / APPROVE / BURN QRs
         // BEFORE auto-displaying any idempotent code or enabling confirmation!
-        const latestGuard = loadMobileGuardState();
+        const latestGuard = await readLatestGuardState();
         if (
           (parsed.action === "backup" ||
             parsed.action === "approve" ||
@@ -400,7 +722,7 @@ export function MobileGuardApp() {
             ) {
               return;
             }
-            const fresh = loadMobileGuardState();
+            const fresh = await readLatestGuardState();
             if (!fresh.paired || !fresh.pairingSecretHex) {
               return;
             }
@@ -540,7 +862,16 @@ export function MobileGuardApp() {
         setNotice({ kind: "err", text: String(err) });
       }
     },
-    [runLocked, stopCamera, t.mobile.pairBaseMismatch, t.mobile.pairIdempotentNote, t.mobile.handoverIdempotentNote],
+    [
+      locale,
+      readLatestGuardState,
+      runLocked,
+      sandboxReady,
+      stopCamera,
+      t.mobile.pairBaseMismatch,
+      t.mobile.pairIdempotentNote,
+      t.mobile.handoverIdempotentNote,
+    ],
   );
 
   const startCamera = async () => {
@@ -685,10 +1016,63 @@ export function MobileGuardApp() {
       controller.abort();
     }, 12_000);
     try {
-      const res = await fetch("/guard-pair-base.json", {
+      const tokenHex = await computeLanPairBaseTokenHex(
+        curScan.payload.pairingSecretHex,
+        curScan.payload.keystoreDigestHex,
+      );
+      const parsedEntry = lanEntryUrl.trim() ? parseLanEntryUrl(lanEntryUrl) : null;
+
+      if (isTauriSandbox) {
+        if (!parsedEntry) {
+          setNotice({
+            kind: "err",
+            text:
+              locale === "zh"
+                ? "请先扫描或粘贴电脑端的 LAN 入口 URL（https://<LAN_IP>:<端口>/?mode=guard&fp=...），或手动选择 .woov 文件。"
+                : "Please scan or paste your PC's LAN Entry URL (https://<LAN_IP>:<port>/?mode=guard&fp=...) first, or attach the .woov file manually.",
+          });
+          return;
+        }
+        const expectedFp = parsedEntry.fp ?? lanCertFp ?? null;
+        const jsonStr = await invoke<string>("mobile_guard_fetch_lan_pair_base", {
+          url: parsedEntry.origin,
+          tokenHex,
+          expectedCertSha256: expectedFp,
+          expectedKdfSaltB64: curScan.payload.kdfSaltB64,
+          expectedKeystoreDigestHex: curScan.payload.keystoreDigestHex,
+        });
+        if (scanIdRef.current !== myScanId) return;
+        const parsed = JSON.parse(jsonStr) as EncryptedEnvelope;
+        await applyVerifiedPairBase(parsed, curScan, myScanId);
+        return;
+      }
+
+      let fetchUrl: string;
+      if (parsedEntry) {
+        fetchUrl = `${parsedEntry.origin}/guard-pair-base.json?token=${tokenHex}`;
+      } else if (
+        typeof window !== "undefined" &&
+        !isPrivateOrLoopbackHostname(window.location.hostname)
+      ) {
+        setNotice({
+          kind: "err",
+          text:
+            locale === "zh"
+              ? "当前为公网托管页面，无法直接访问局域网电脑。请填写电脑的 https://<LAN_IP>:<端口> 地址，或手动上传 .woov 文件。"
+              : "This page is hosted on an external origin and cannot fetch from your PC directly. Enter your PC's https://<LAN_IP>:<port> URL or attach the .woov file manually.",
+        });
+        return;
+      } else {
+        fetchUrl = `/guard-pair-base.json?token=${tokenHex}`;
+      }
+
+      const res = await fetch(fetchUrl, {
         cache: "no-store",
         signal: controller.signal,
       });
+      if (res.status === 403) {
+        throw new Error("INVALID_PAIR_TOKEN");
+      }
       if (res.status === 404) {
         throw new Error("NO_ACTIVE_PAIR_SESSION");
       }
@@ -703,8 +1087,18 @@ export function MobileGuardApp() {
       const msg = String(err instanceof Error ? err.message : err);
       if (timedOut || (err instanceof Error && err.name === "AbortError")) {
         setNotice({ kind: "err", text: t.mobile.fetchBaseTimeoutErr });
+      } else if (msg.includes("INVALID_PAIR_TOKEN")) {
+        setNotice({
+          kind: "err",
+          text:
+            locale === "zh"
+              ? "配对令牌无效或已过期 (403)。请重新扫描电脑上最新的 PAIR 二维码。"
+              : "Pairing token rejected by PC (403 Forbidden). Re-scan the latest PAIR QR from your PC.",
+        });
       } else if (msg.includes("NO_ACTIVE_PAIR_SESSION")) {
         setNotice({ kind: "err", text: t.mobile.fetchBaseNoSessionErr });
+      } else if (isTauriSandbox) {
+        setNotice({ kind: "err", text: msg });
       } else if (!msg.includes("Invalid .woov")) {
         setNotice({ kind: "err", text: t.mobile.fetchBaseFromPcFailed });
       } else {
@@ -754,7 +1148,7 @@ export function MobileGuardApp() {
     const myScanId = scanIdRef.current;
     await runLocked(async () => {
       if (scanIdRef.current !== myScanId) return;
-      const cur = loadMobileGuardState();
+      const cur = await readLatestGuardState();
       if (
         !cur.paired ||
         cur.activeDeviceId !== p.deviceId ||
@@ -792,7 +1186,7 @@ export function MobileGuardApp() {
     const myScanId = scanIdRef.current;
     await runLocked(async () => {
       if (scanIdRef.current !== myScanId) return;
-      const cur = loadMobileGuardState();
+      const cur = await readLatestGuardState();
       const calcDigest = await computeKeystoreDigestHex(attachedEnv);
       if (scanIdRef.current !== myScanId) return;
       if (
@@ -826,7 +1220,14 @@ export function MobileGuardApp() {
       }
       if (cur.paired && cur.activeDeviceId && p.deviceId !== cur.activeDeviceId) {
         setGuardState(cur);
-        setNotice({ kind: "err", text: t.mobile.pairStateChangedRetryErr });
+        const boundLabel = cur.activeDeviceName || truncateMiddle(cur.activeDeviceId, 10, 6);
+        setNotice({
+          kind: "err",
+          text:
+            locale === "zh"
+              ? `此 Guard 已绑定至另一台电脑（${boundLabel}）。为防止丢失防双签历史（approvedVaults），请使用 HANDOVER（设备交接）或先执行“重置 Guard”。`
+              : `This Guard is already paired to another PC (${boundLabel}). To avoid orphaning anti-double-sign history (approvedVaults), use HANDOVER or Reset Guard first.`,
+        });
         return;
       }
       if (cur.paired && p.rev < cur.revision) {
@@ -853,7 +1254,7 @@ export function MobileGuardApp() {
         lastSavedAtUnix: cur.lastSavedAtUnix,
         updatedAtUnix: Math.floor(Date.now() / 1000),
       };
-      if (!persistInsideLock(next)) return;
+      if (!(await persistInsideLock(next))) return;
       const code6 = await computeGuardCode6(
         p.pairingSecretHex,
         "PAIR",
@@ -882,7 +1283,7 @@ export function MobileGuardApp() {
     // another tab (same deviceId but rotated secret & salt) can never slip in between.
     await runLocked(async () => {
       if (scanIdRef.current !== myScanId) return;
-      const cur = loadMobileGuardState();
+      const cur = await readLatestGuardState();
       if (!cur.paired || !cur.pairingSecretHex || cur.activeDeviceId !== p.deviceId) {
         setGuardState(cur);
         return;
@@ -943,7 +1344,7 @@ export function MobileGuardApp() {
         unsavedChanges: existing ? cur.unsavedChanges : cur.unsavedChanges + 1,
         updatedAtUnix: Math.floor(Date.now() / 1000),
       };
-      if (!persistInsideLock(next)) return;
+      if (!(await persistInsideLock(next))) return;
       const code6 = await computeGuardCode6(
         cur.pairingSecretHex!,
         "BACKUP",
@@ -969,7 +1370,7 @@ export function MobileGuardApp() {
 
     await runLocked(async () => {
       if (scanIdRef.current !== myScanId) return;
-      const cur = loadMobileGuardState();
+      const cur = await readLatestGuardState();
       if (!cur.paired || !cur.pairingSecretHex || cur.activeDeviceId !== p.deviceId) {
         setGuardState(cur);
         return;
@@ -1009,7 +1410,7 @@ export function MobileGuardApp() {
         updatedAtUnix: Math.floor(Date.now() / 1000),
       };
       // Persist approvedVaults BEFORE computing/showing code6 — all inside one lock & binding.
-      if (!persistInsideLock(next)) return;
+      if (!(await persistInsideLock(next))) return;
       const code6 = await computeGuardCode6(
         cur.pairingSecretHex!,
         "APPROVE",
@@ -1035,7 +1436,7 @@ export function MobileGuardApp() {
 
     await runLocked(async () => {
       if (scanIdRef.current !== myScanId) return;
-      const cur = loadMobileGuardState();
+      const cur = await readLatestGuardState();
       if (!cur.paired || !cur.pairingSecretHex || cur.activeDeviceId !== p.deviceId) {
         setGuardState(cur);
         return;
@@ -1113,7 +1514,7 @@ export function MobileGuardApp() {
         unsavedChanges: cur.unsavedChanges + 1,
         updatedAtUnix: now,
       };
-      if (!persistInsideLock(next)) return;
+      if (!(await persistInsideLock(next))) return;
       const code6 = await computeGuardCode6(
         cur.pairingSecretHex!,
         "BURN",
@@ -1138,7 +1539,7 @@ export function MobileGuardApp() {
     const myScanId = scanIdRef.current;
     await runLocked(async () => {
       if (scanIdRef.current !== myScanId) return;
-      const cur = loadMobileGuardState();
+      const cur = await readLatestGuardState();
       if (
         !cur.paired ||
         cur.activeDeviceId !== p.newDeviceId ||
@@ -1248,6 +1649,7 @@ export function MobileGuardApp() {
         dismissScan();
         setIssuedCode(null);
       },
+      { allowDestructiveReplace: true },
     );
   };
 
@@ -1267,7 +1669,15 @@ export function MobileGuardApp() {
       async (committed) => {
         const assembled = assemblePhoneShadowBackupEnvelope(committed);
         const filename = `woov-shadow-rev${committed.revision}-${new Date().toISOString().slice(0, 10)}.woov`;
-        const blob = new Blob([JSON.stringify(assembled, null, 2)], {
+        const content = JSON.stringify(assembled, null, 2);
+        let nativeSavedPath: string | null = null;
+        if (isTauriSandbox) {
+          nativeSavedPath = await invoke<string>("mobile_guard_export_snapshot", {
+            fileName: filename,
+            content,
+          });
+        }
+        const blob = new Blob([content], {
           type: "application/json",
         });
         const url = URL.createObjectURL(blob);
@@ -1278,14 +1688,20 @@ export function MobileGuardApp() {
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
-        setNotice({ kind: "ok", text: t.mobile.savedShadowOk(filename) });
+        setNotice({
+          kind: "ok",
+          text: nativeSavedPath
+            ? `${t.mobile.savedShadowOk(filename)} (${nativeSavedPath})`
+            : t.mobile.savedShadowOk(filename),
+        });
       },
     );
   };
 
   const handleExportGuardState = () => {
     const filename = `woov-guard-state-rev${guardState.revision}.json`;
-    const blob = new Blob([JSON.stringify(guardState, null, 2)], {
+    const content = JSON.stringify(guardState, null, 2);
+    const blob = new Blob([content], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
@@ -1296,11 +1712,26 @@ export function MobileGuardApp() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    if (isTauriSandbox) {
+      void invoke<string>("mobile_guard_export_snapshot", {
+        fileName: filename,
+        content,
+      })
+        .then((nativePath) => {
+          setNotice({ kind: "ok", text: `${t.mobile.stateExportedOk} (${nativePath})` });
+        })
+        .catch((err) => {
+          setNotice({ kind: "err", text: String(err) });
+        });
+      return;
+    }
     setNotice({ kind: "ok", text: t.mobile.stateExportedOk });
   };
 
   const applyImportedState = async (state: MobileGuardState) => {
-    const ok = await commitAtomic(() => ({ next: state }));
+    const ok = await commitAtomic(() => ({ next: state }), undefined, {
+      allowDestructiveReplace: true,
+    });
     if (!ok) return;
     setPendingImport(null);
     dismissScan();
@@ -1339,9 +1770,13 @@ export function MobileGuardApp() {
   };
 
   const handleResetGuard = async () => {
-    const ok = await commitAtomic(() => ({
-      next: createEmptyMobileGuardState(),
-    }));
+    const ok = await commitAtomic(
+      () => ({
+        next: createEmptyMobileGuardState(),
+      }),
+      undefined,
+      { allowDestructiveReplace: true },
+    );
     if (!ok) return;
     setConfirmResetOpen(false);
     setPendingImport(null);
@@ -1427,13 +1862,29 @@ export function MobileGuardApp() {
           </section>
         )}
 
-        {!isSecureCtx && (
+        {isTauriSandbox && (
+          <div
+            className="mg-ok-strip"
+            style={{ marginBottom: 10 }}
+            data-testid="mobile-native-sandbox-badge"
+          >
+            <ShieldCheck size={15} />
+            <span>
+              {locale === "zh"
+                ? "原生 App 文件沙盒（系统保护 · 无 5 MiB 配额限制）"
+                : "Native App File Sandbox (OS-Protected · No 5 MiB Quota)"}
+              {runtimeInfo ? ` · ${(runtimeInfo.stateBytes / 1024).toFixed(1)} KiB` : ""}
+            </span>
+          </div>
+        )}
+
+        {!isSecureCtx && !isTauriSandbox && (
           <div className="ok-warn-strip" role="alert" data-testid="mobile-insecure-context">
             {t.mobile.insecureContextWarn}
           </div>
         )}
 
-        {storageUsedBytes >= MOBILE_GUARD_STORAGE_WARN_BYTES && !storageError && (
+        {!isTauriSandbox && storageUsedBytes >= MOBILE_GUARD_STORAGE_WARN_BYTES && !storageError && (
           <div className="ok-inline-info" role="status">
             <span>
               {t.mobile.storageQuotaWarn(
@@ -1641,6 +2092,31 @@ export function MobileGuardApp() {
                   ) : (
                     <div className="mg-base-needed-box">
                       <span>{t.mobile.pairNeedBase}</span>
+                      {(isTauriSandbox ||
+                        (typeof window !== "undefined" &&
+                          !isPrivateOrLoopbackHostname(window.location.hostname))) && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
+                          <input
+                            type="text"
+                            className="ok-input ok-input-sm mono"
+                            placeholder="https://<LAN_IP>:17820/?mode=guard&fp=..."
+                            value={lanEntryUrl}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setLanEntryUrl(v);
+                              const parsedLan = parseLanEntryUrl(v);
+                              if (parsedLan?.fp) setLanCertFp(parsedLan.fp);
+                            }}
+                            aria-label="PC LAN Entry URL"
+                            data-testid="pair-lan-entry-url-input"
+                          />
+                          {lanCertFp && (
+                            <span className="ok-row-sub mono" style={{ fontSize: 10.5 }}>
+                              TLS pin: {lanCertFp.slice(0, 12)}…{lanCertFp.slice(-8)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="mg-inline-actions">
                         <button
                           type="button"
@@ -2341,7 +2817,11 @@ export function MobileGuardApp() {
                 )}
               </button>
               <span className="ok-row-sub num-tabular" style={{ fontSize: 11 }}>
-                {t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
+                {isTauriSandbox
+                  ? locale === "zh"
+                    ? `原生沙盒 ${(storageUsedBytes / 1024).toFixed(1)} KiB`
+                    : `Native sandbox ${(storageUsedBytes / 1024).toFixed(1)} KiB`
+                  : t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
               </span>
             </div>
           )}
@@ -2351,7 +2831,9 @@ export function MobileGuardApp() {
         <details className="mg-card mg-manage-card">
           <summary className="mg-howto-summary">{t.mobile.manageToolsTitle}</summary>
           <div className="mg-manage-body">
-            <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.itpWarning}</p>
+            {!isTauriSandbox && (
+              <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.itpWarning}</p>
+            )}
             <div className="mg-util-row">
               <label className="ok-chip" style={{ cursor: "pointer" }}>
                 <FileUp size={11} style={{ marginRight: 4 }} />

@@ -2,21 +2,35 @@ pub mod chain;
 pub mod guard;
 pub mod keystore;
 pub mod lan_server;
+pub mod mobile_sandbox;
+pub mod tx_builder;
 pub mod vault;
 
-use chain::{BURN_MIN_CONFIRMATIONS, CkbRpcClient, query_uncached_tx};
+use chain::{
+    BURN_MIN_CONFIRMATIONS, CkbRpcClient, RpcScript, SweepRpcClient, TxRpcQuerier,
+    query_uncached_tx,
+};
+use ckb_types::prelude::Entity;
 use guard::{DeviceGuardState, GuardQrSession, GuardStatus};
 use keystore::{KeystoreStatus, UnlockedKeystore, disable_core_dumps};
+use mobile_sandbox::{MobileGuardRuntimeInfo, MobileGuardSandbox, MobileGuardSaveResult};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::State;
+use tauri::{Manager, State};
+use tx_builder::{
+    SweepBuildParams, assemble_and_verify_sponsored_partial_tx, build_unsigned_sweep_tx,
+    collect_verified_vault_inputs, hash_type_to_byte, inject_wots_witness, parse_ckb_address,
+};
 use vault::{
     BurnLifecycle, BurnReceiptUpdate, BurnRecord, ChainInspection, ChainSafetyReport,
-    DualChainInspection, FrozenInputRef, SighashModeArg, SignRequest, SignVaultResult,
-    VaultChainObservation, VaultVariant, WalletSnapshot, decode_hex_32, encode_0x, inspect_message,
+    DualChainInspection, FrozenInputRef, PreparedSweepQuote, SighashModeArg, SignRequest,
+    SignVaultResult, VaultChainObservation, VaultVariant, WalletSnapshot, decode_hex_32, encode_0x,
+    inspect_message,
 };
+use wots_plus::{encode_witness_lock, sign, verify, wots_c};
+use zeroize::{Zeroize, Zeroizing};
 
 struct AppState {
     keystore: Mutex<Option<UnlockedKeystore>>,
@@ -157,12 +171,28 @@ fn parse_deployments_from_str(raw: &str) -> Result<Vec<DeploymentConfig>, String
 }
 
 fn read_all_deployments() -> Result<Vec<DeploymentConfig>, String> {
-    if let Ok(path) = find_deployment_scripts_json() {
+    #[cfg(not(debug_assertions))]
+    let allow_custom = std::env::var("WOOV_ALLOW_CUSTOM_DEPLOYMENT").ok().as_deref() == Some("1");
+    #[cfg(debug_assertions)]
+    let allow_custom = true;
+
+    if allow_custom
+        && let Ok(path) = find_deployment_scripts_json()
+    {
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
         return parse_deployments_from_str(&raw);
     }
     parse_deployments_from_str(EMBEDDED_SCRIPTS_JSON)
+}
+
+pub fn find_deployment(network: &str, variant: VaultVariant) -> Result<DeploymentConfig, String> {
+    let want_net = network.trim().to_ascii_lowercase();
+    let want_var = guard::variant_wire_str(variant);
+    let all = read_all_deployments()?;
+    all.into_iter()
+        .find(|d| d.network.eq_ignore_ascii_case(&want_net) && d.variant == want_var)
+        .ok_or_else(|| format!("deployment not found for network='{want_net}', variant='{want_var}'"))
 }
 
 fn parse_variant_opt(variant: Option<String>) -> Result<VaultVariant, String> {
@@ -234,7 +264,7 @@ fn create_keystore(
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let now = now_unix();
-    let store = UnlockedKeystore::create_new(&state.keystore_path, &passphrase, now)?;
+    let store = UnlockedKeystore::create_new_production(&state.keystore_path, &passphrase, now)?;
     guard_st.clear_active_secret();
     guard_st.clear_pending_sessions();
     guard_st.paired = false;
@@ -290,7 +320,7 @@ fn lock_keystore(
 ) -> Result<KeystoreStatus, String> {
     let mut guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     *guard = None;
-    lan.clear_pair_base();
+    lan.stop();
     Ok(KeystoreStatus {
         initialized: state.keystore_path.exists(),
         unlocked: false,
@@ -390,31 +420,81 @@ fn load_wallet(
 fn create_next_vault(
     state: State<'_, AppState>,
     variant: Option<String>,
+    allow_legacy_v1: Option<bool>,
 ) -> Result<WalletSnapshot, String> {
     let v = parse_variant_opt(variant)?;
+    if v == VaultVariant::WotsPlus && allow_legacy_v1 != Some(true) {
+        return Err(
+            "v1 (RFC 8391 WOTS+) is reserved for educational inspection and legacy vault recovery; create v2 WOTS+C (292 B) vaults for funds."
+                .into(),
+        );
+    }
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     guard_st.ensure_operational()?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
     let now = now_unix();
-    let backup_confirmed = !guard_st.paired;
     let next_rev = guard_st.revision.saturating_add(1);
     let mut meta = guard_st.build_envelope_meta(ks.total_vault_count() + 1, now);
     meta.revision = next_rev;
     if meta.guard_enabled {
         ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
     }
-    let snap = ks.create_next_vault_with_options(
+    let snap = ks.create_next_vault_production(
         &state.keystore_path,
         v,
         now,
-        backup_confirmed,
+        guard_st.paired,
         Some(meta),
     )?;
     guard_st.revision = next_rev;
     guard_st.updated_at_unix = now;
     guard_st.save(&state.device_state_path)?;
     Ok(snap)
+}
+
+#[tauri::command]
+fn confirm_local_backup_verified(
+    state: State<'_, AppState>,
+    backup_json: String,
+    passphrase: String,
+) -> Result<WalletSnapshot, String> {
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let now = now_unix();
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    ks.confirm_local_backup_verified(
+        &state.keystore_path,
+        &backup_json,
+        &passphrase,
+        guard_st.paired,
+        now,
+        Some(meta),
+    )
+}
+
+#[tauri::command]
+fn acknowledge_unbacked_vault_risk(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    confirmation_phrase: String,
+) -> Result<WalletSnapshot, String> {
+    let v = parse_variant_opt(variant)?;
+    let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+    let now = now_unix();
+    let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    ks.acknowledge_unbacked_vault_risk(
+        &state.keystore_path,
+        v,
+        index,
+        &confirmation_phrase,
+        now,
+        Some(meta),
+    )
 }
 
 #[tauri::command]
@@ -441,53 +521,595 @@ fn inspect_dual_chains(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn sign_vault_tx(
+    _state: State<'_, AppState>,
+    _variant: Option<String>,
+    _sighash_mode: Option<String>,
+    _index: u32,
+    _message_digest_hex: String,
+    _tx_hash: String,
+    _destination: String,
+    _partial_inputs: Option<Vec<FrozenInputRef>>,
+    _partial_output_shannons: Option<String>,
+    _fee_shannons: Option<u64>,
+    _guard_approval_code: Option<String>,
+    _prepared_tx_json: Option<String>,
+    _script_id: Option<String>,
+) -> Result<SignVaultResult, String> {
+    Err("Direct raw digest signing is disabled for P0-2 safety; use sign_and_precheck_vault_tx".into())
+}
+
+struct VaultPublicSnapshot {
+    variant: VaultVariant,
+    lock_args_hex: String,
+    pk_root_hex: String,
+    pub_seed_hex: String,
+    randomizer_hex: Option<String>,
+}
+
+struct VaultSignKeySnapshot {
+    variant: VaultVariant,
+    lock_args_hex: String,
+    pub_seed_hex: String,
+    randomizer_hex: Option<String>,
+    sk_seed_hex: Zeroizing<String>,
+}
+
+impl VaultSignKeySnapshot {
+    fn sign_digest_in_ram(
+        &self,
+        msg: &[u8; 32],
+        partial: bool,
+    ) -> Result<(Zeroizing<Vec<u8>>, Option<u32>), String> {
+        match self.variant {
+            VaultVariant::WotsC => {
+                let sk_clean = self
+                    .sk_seed_hex
+                    .trim()
+                    .strip_prefix("0x")
+                    .unwrap_or(self.sk_seed_hex.trim());
+                let mut sk_raw = Zeroizing::new(
+                    hex::decode(sk_clean).map_err(|e| format!("invalid sk_seed hex: {e}"))?,
+                );
+                if sk_raw.len() != wots_c::N {
+                    return Err(format!("expected {} byte WOTS+C sk_seed", wots_c::N));
+                }
+                let mut sk_c = Zeroizing::new([0u8; wots_c::N]);
+                sk_c.copy_from_slice(&sk_raw);
+                sk_raw.zeroize();
+
+                let pk_raw = hex::decode(
+                    self.pub_seed_hex
+                        .trim()
+                        .strip_prefix("0x")
+                        .unwrap_or(self.pub_seed_hex.trim()),
+                )
+                .map_err(|e| format!("invalid pub_seed hex: {e}"))?;
+                let pk_c: [u8; wots_c::N] = pk_raw
+                    .try_into()
+                    .map_err(|_| "expected 16 byte WOTS+C pub_seed".to_string())?;
+                let lock_args: [u8; wots_c::LOCK_ARGS_BYTES] = decode_hex_32(&self.lock_args_hex)?;
+                let r_hex = self
+                    .randomizer_hex
+                    .as_deref()
+                    .ok_or_else(|| "missing WOTS+C randomizer".to_string())?;
+                let r = decode_hex_32(r_hex)?;
+
+                let (sig, ctr) = wots_c::sign_with_randomizer(&sk_c, &pk_c, &r, msg)
+                    .ok_or_else(|| "WOTS+C grinding failed".to_string())?;
+                if !wots_c::verify(&lock_args, &sig, msg) {
+                    return Err("internal WOTS+C self-verification failed".to_string());
+                }
+                let mut payload = Zeroizing::new(Vec::with_capacity(sig.len() + usize::from(partial)));
+                if partial {
+                    payload.push(0x01);
+                }
+                payload.extend_from_slice(&sig);
+                Ok((payload, Some(ctr)))
+            }
+            VaultVariant::WotsPlus => {
+                let sk_clean = self
+                    .sk_seed_hex
+                    .trim()
+                    .strip_prefix("0x")
+                    .unwrap_or(self.sk_seed_hex.trim());
+                let mut sk_raw = Zeroizing::new(
+                    hex::decode(sk_clean).map_err(|e| format!("invalid sk_seed hex: {e}"))?,
+                );
+                if sk_raw.len() != 32 {
+                    return Err("expected 32 byte WOTS+ sk_seed".into());
+                }
+                let mut sk_seed = Zeroizing::new([0u8; 32]);
+                sk_seed.copy_from_slice(&sk_raw);
+                sk_raw.zeroize();
+
+                let pub_seed = decode_hex_32(&self.pub_seed_hex)?;
+                let lock_args = decode_hex_32(&self.lock_args_hex)?;
+
+                let sig = sign(&sk_seed, &pub_seed, msg);
+                if !verify(&lock_args, &pub_seed, &sig, msg) {
+                    return Err("internal WOTS+ self-verification failed".to_string());
+                }
+                let raw = encode_witness_lock(&pub_seed, &sig);
+                let mut payload = Zeroizing::new(Vec::with_capacity(raw.len() + usize::from(partial)));
+                if partial {
+                    payload.push(0x01);
+                }
+                payload.extend_from_slice(&raw);
+                Ok((payload, None))
+            }
+        }
+    }
+}
+
+fn build_sweep_quote_from_rpc(
+    rpc: &dyn SweepRpcClient,
+    dep: &DeploymentConfig,
+    snap: &VaultPublicSnapshot,
+    destination: &str,
+    sighash_mode: SighashModeArg,
+    fee_rate_sh_per_kb: Option<u64>,
+    network: &str,
+) -> Result<(tx_builder::BuiltUnsignedSweep, chain::NodeFeePolicy), String> {
+    let lock = RpcScript {
+        code_hash: dep.code_hash.clone(),
+        hash_type: dep.hash_type.clone(),
+        args: snap.lock_args_hex.clone(),
+    };
+    let pq_code_hash = decode_hex_32(&dep.code_hash)?;
+    let pq_hash_type_byte = hash_type_to_byte(&dep.hash_type)?;
+    let dest_script = parse_ckb_address(destination, network)?;
+    let verified_inputs =
+        collect_verified_vault_inputs(rpc, &lock, &dep.dep_tx_hash, dep.dep_index)?;
+    let fee_policy = rpc.get_fee_policy()?;
+    let built = build_unsigned_sweep_tx(SweepBuildParams {
+        variant: snap.variant,
+        sighash_mode,
+        vault_inputs: &verified_inputs,
+        dest_script: &dest_script,
+        dep_tx_hash: &dep.dep_tx_hash,
+        dep_index: dep.dep_index,
+        dep_type: &dep.dep_type,
+        requested_fee_rate_sh_per_kb: fee_rate_sh_per_kb,
+        fee_policy: &fee_policy,
+        pq_code_hash: &pq_code_hash,
+        pq_hash_type_byte,
+    })?;
+    Ok((built, fee_policy))
+}
+
+fn inspect_dual_from_public_snapshot(
+    snap: &VaultPublicSnapshot,
+    msg: &[u8; 32],
+    partial: bool,
+) -> Result<DualChainInspection, String> {
+    let v1 = vault::inspect_message_with_mode(msg, partial);
+    let (pk_seed, pk_root, r) = if snap.variant == VaultVariant::WotsC {
+        let pk_seed_vec = hex::decode(
+            snap.pub_seed_hex
+                .trim()
+                .strip_prefix("0x")
+                .unwrap_or(snap.pub_seed_hex.trim()),
+        )
+        .map_err(|e| format!("invalid pub_seed hex: {e}"))?;
+        let pk_root_vec = hex::decode(
+            snap.pk_root_hex
+                .trim()
+                .strip_prefix("0x")
+                .unwrap_or(snap.pk_root_hex.trim()),
+        )
+        .map_err(|e| format!("invalid pk_root hex: {e}"))?;
+        let pk_seed: [u8; 16] = pk_seed_vec
+            .try_into()
+            .map_err(|_| "expected 16 byte WOTS+C pub_seed".to_string())?;
+        let pk_root: [u8; 16] = pk_root_vec
+            .try_into()
+            .map_err(|_| "expected 16 byte WOTS+C pk_root".to_string())?;
+        let r_hex = snap
+            .randomizer_hex
+            .as_deref()
+            .ok_or_else(|| "missing WOTS+C randomizer".to_string())?;
+        let r = decode_hex_32(r_hex)?;
+        (pk_seed, pk_root, r)
+    } else {
+        use sha2::{Digest, Sha256};
+        let mut h_pk = Sha256::new();
+        h_pk.update(b"woov-preview-v2-pk");
+        h_pk.update(snap.pub_seed_hex.as_bytes());
+        let pk_hash: [u8; 32] = h_pk.finalize().into();
+        let pk_seed: [u8; 16] = pk_hash[..16].try_into().expect("16 bytes");
+        let pk_root: [u8; 16] = pk_hash[16..].try_into().expect("16 bytes");
+        let mut h_r = Sha256::new();
+        h_r.update(b"woov-preview-v2-r");
+        h_r.update(snap.lock_args_hex.as_bytes());
+        let r: [u8; 32] = h_r.finalize().into();
+        (pk_seed, pk_root, r)
+    };
+    let v2 = vault::inspect_wots_c_message(&pk_seed, &pk_root, &r, msg, partial)?;
+    Ok(DualChainInspection { v1, v2 })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn prepare_vault_sweep_tx(
     state: State<'_, AppState>,
     variant: Option<String>,
-    sighash_mode: Option<String>,
     index: u32,
-    message_digest_hex: String,
-    tx_hash: String,
     destination: String,
-    partial_inputs: Option<Vec<FrozenInputRef>>,
-    partial_output_shannons: Option<String>,
-    fee_shannons: Option<u64>,
-    guard_approval_code: Option<String>,
-    prepared_tx_json: Option<String>,
+    sighash_mode: Option<String>,
+    fee_rate_sh_per_kb: Option<u64>,
+    network: String,
+    rpc_url: String,
     script_id: Option<String>,
-) -> Result<SignVaultResult, String> {
+) -> Result<PreparedSweepQuote, String> {
     let parsed_variant = parse_variant_opt(variant)?;
     let parsed_mode = match sighash_mode {
         Some(raw) => SighashModeArg::parse(&raw)?,
         None => SighashModeArg::All,
     };
-    let normalized_msg = encode_0x(&decode_hex_32(&message_digest_hex)?);
+    let dep = find_deployment(&network, parsed_variant)?;
 
+    let snap = {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        let entry = ks.get_entry_summary(parsed_variant, index)?;
+        if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+            return Err(format!("Vault #{index} is already burned."));
+        }
+        if !ks.entry_is_address_unlocked(entry) {
+            return Err(format!(
+                "Vault #{index} backup is not yet verified — verify Guard backup, local .woov backup, or acknowledge disk-only risk first."
+            ));
+        }
+        ensure_entry_chain_cleared(entry, script_id.as_deref())?;
+        VaultPublicSnapshot {
+            variant: entry.variant,
+            lock_args_hex: entry.lock_args_hex.clone(),
+            pk_root_hex: entry.pk_root_hex.clone(),
+            pub_seed_hex: entry.pub_seed_hex.clone(),
+            randomizer_hex: entry.randomizer_hex.clone(),
+        }
+    };
+
+    // Perform network RPC I/O outside mutexes.
+    let rpc = CkbRpcClient::new(&rpc_url)?;
+    let (built, fee_policy) = build_sweep_quote_from_rpc(
+        &rpc,
+        &dep,
+        &snap,
+        &destination,
+        parsed_mode,
+        fee_rate_sh_per_kb,
+        &network,
+    )?;
+    let msg_bytes = decode_hex_32(&built.message_digest_hex)?;
+    let dual_inspection =
+        inspect_dual_from_public_snapshot(&snap, &msg_bytes, parsed_mode.is_partial())?;
+
+    Ok(PreparedSweepQuote {
+        variant: parsed_variant,
+        index,
+        lock_args_hex: snap.lock_args_hex,
+        sighash_mode: parsed_mode,
+        destination,
+        destination_is_pq_vault: built.destination_is_pq_vault,
+        total_input_shannons: built.total_input_shannons.to_string(),
+        output_shannons: built.output_shannons.to_string(),
+        fee_shannons: built.fee_shannons,
+        fee_rate_sh_per_kb: built.fee_rate_sh_per_kb,
+        size_in_block_bytes: built.size_in_block_bytes,
+        tx_hash: built.tx_hash_hex,
+        message_digest_hex: built.message_digest_hex,
+        unsigned_tx_bytes_hex: built.unsigned_tx_bytes_hex,
+        partial_inputs: built.partial_inputs,
+        fee_policy,
+        dual_inspection,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+struct SignPrecheckArgs<'a> {
+    variant: VaultVariant,
+    index: u32,
+    destination: &'a str,
+    sighash_mode: SighashModeArg,
+    fee_rate_sh_per_kb: Option<u64>,
+    expected_message_digest_hex: &'a str,
+    expected_output_shannons: &'a str,
+    expected_fee_shannons: u64,
+    sponsor_signed_tx_bytes_hex: Option<&'a str>,
+    approval_session_id: Option<&'a str>,
+    guard_approval_code: Option<&'a str>,
+    network: &'a str,
+    script_id: Option<&'a str>,
+}
+
+/// 3-phase precheck-before-burn signing pipeline.
+///
+/// Phase A (under mutex): auth, backup gate, chain clearance, lockout, approval verification
+///   (persists failed attempts & lockout before returning Err), snapshot secret key into `Zeroizing`.
+/// Phase B (no mutex, key intact): uncached input re-verification, Rust tx rebuild/verify,
+///   RAM sign + self-verify, node `precheck_signed_transaction`. On Err, zeroizes signature & returns
+///   immediately while `sk_seed` remains intact on disk and RAM and approval session stays unconsumed.
+/// Phase C (under mutex): re-verify unburned, consume approval session, atomically commit
+///   `wipe_secret()` + `signed_tx_bytes_hex` + `cycles` + `fsync`.
+fn sign_and_precheck_inner<R: SweepRpcClient>(
+    state: &AppState,
+    rpc: &R,
+    dep: &DeploymentConfig,
+    args: SignPrecheckArgs<'_>,
+) -> Result<SignVaultResult, String> {
+    let expected_digest = decode_hex_32(args.expected_message_digest_hex)?;
+    let expected_digest_hex = encode_0x(&expected_digest);
+    let expected_fee_str = args.expected_fee_shannons.to_string();
+    let now_a = now_unix();
+
+    // --- Phase A: Pre-IO Auth, Lockout Gate & Secret Snapshot ---
+    let (key_snap, paired_mode, session_id_owned) = {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+        guard_st.ensure_operational()?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        let entry = ks.get_entry_summary(args.variant, args.index)?;
+
+        if !ks.entry_is_address_unlocked(entry) {
+            return Err(format!(
+                "Vault #{} backup is not yet verified — verify Guard backup, local .woov backup, or acknowledge disk-only risk before signing.",
+                args.index
+            ));
+        }
+        if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+            return Err(format!(
+                "Vault #{} ({:?}) has no usable signing key in this active keystore (key already wiped or absent).",
+                args.index, args.variant
+            ));
+        }
+        ensure_entry_chain_cleared(entry, args.script_id)?;
+        guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now_a)?;
+
+        let paired = guard_st.paired;
+        let sid_owned = if paired {
+            let sid = args
+                .approval_session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Mobile Guard approval session_id is required before signing.".to_string()
+                })?;
+            let code = args
+                .guard_approval_code
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Mobile Guard 6-digit APPROVE code is required before signing.".to_string()
+                })?;
+            guard_st.verify_approval_session_code(
+                &state.device_state_path,
+                sid,
+                args.variant,
+                args.index,
+                &entry.lock_args_hex,
+                &expected_digest_hex,
+                args.sighash_mode,
+                args.destination,
+                args.expected_output_shannons,
+                &expected_fee_str,
+                code,
+                now_a,
+            )?;
+            Some(sid.to_string())
+        } else {
+            None
+        };
+
+        let sk_hex = entry
+            .sk_seed_hex
+            .as_deref()
+            .ok_or_else(|| "vault secret key missing".to_string())?;
+        (
+            VaultSignKeySnapshot {
+                variant: entry.variant,
+                lock_args_hex: entry.lock_args_hex.clone(),
+                pub_seed_hex: entry.pub_seed_hex.clone(),
+                randomizer_hex: entry.randomizer_hex.clone(),
+                sk_seed_hex: Zeroizing::new(sk_hex.to_string()),
+            },
+            paired,
+            sid_owned,
+        )
+    };
+
+    // --- Phase B: Uncached Re-Verification, Rust Tx Build, RAM Sign & Node Precheck ---
+    let lock = RpcScript {
+        code_hash: dep.code_hash.clone(),
+        hash_type: dep.hash_type.clone(),
+        args: key_snap.lock_args_hex.clone(),
+    };
+    let pq_code_hash = decode_hex_32(&dep.code_hash)?;
+    let pq_hash_type_byte = hash_type_to_byte(&dep.hash_type)?;
+    let dest_script = parse_ckb_address(args.destination, args.network)?;
+    let verified_inputs =
+        collect_verified_vault_inputs(rpc, &lock, &dep.dep_tx_hash, dep.dep_index)?;
+    let fee_policy = rpc.get_fee_policy()?;
+
+    let (
+        final_tx,
+        tx_hash_hex,
+        partial_inputs,
+        partial_output_shannons,
+        fee_shannons_opt,
+        prepared_tx_json,
+        precheck_cycles,
+    ) = match args.sighash_mode {
+        SighashModeArg::All => {
+            let built = build_unsigned_sweep_tx(SweepBuildParams {
+                variant: args.variant,
+                sighash_mode: SighashModeArg::All,
+                vault_inputs: &verified_inputs,
+                dest_script: &dest_script,
+                dep_tx_hash: &dep.dep_tx_hash,
+                dep_index: dep.dep_index,
+                dep_type: &dep.dep_type,
+                requested_fee_rate_sh_per_kb: args.fee_rate_sh_per_kb,
+                fee_policy: &fee_policy,
+                pq_code_hash: &pq_code_hash,
+                pq_hash_type_byte,
+            })?;
+            if !built.message_digest_hex.eq_ignore_ascii_case(&expected_digest_hex) {
+                return Err(format!(
+                    "recomputed digest ({}) does not match quoted digest ({expected_digest_hex}) — live UTXOs changed; re-prepare before signing",
+                    built.message_digest_hex
+                ));
+            }
+            if built.output_shannons.to_string() != args.expected_output_shannons {
+                return Err(format!(
+                    "recomputed output ({}) does not match quoted output ({})",
+                    built.output_shannons, args.expected_output_shannons
+                ));
+            }
+            if built.fee_shannons != args.expected_fee_shannons {
+                return Err(format!(
+                    "recomputed fee ({}) does not match quoted fee ({})",
+                    built.fee_shannons, args.expected_fee_shannons
+                ));
+            }
+
+            let (mut witness_bytes, _ctr) =
+                key_snap.sign_digest_in_ram(&expected_digest, false)?;
+            let signed_tx = inject_wots_witness(&built.tx, 0, &witness_bytes).inspect_err(|_| {
+                witness_bytes.zeroize();
+            })?;
+            let cycles = match rpc.precheck_signed_transaction(&signed_tx) {
+                Ok(c) => c,
+                Err(e) => {
+                    witness_bytes.zeroize();
+                    return Err(format!(
+                        "Precheck failed BEFORE burning key (sk_seed preserved intact): {e}"
+                    ));
+                }
+            };
+            witness_bytes.zeroize();
+
+            let prep = serde_json::json!({
+                "mode": "all",
+                "unsignedTxBytesHex": built.unsigned_tx_bytes_hex,
+                "outputShannons": built.output_shannons.to_string(),
+                "feeShannons": built.fee_shannons.to_string(),
+                "feeRateShPerKb": built.fee_rate_sh_per_kb.to_string(),
+                "destination": args.destination,
+                "txHash": built.tx_hash_hex,
+            })
+            .to_string();
+            (
+                signed_tx,
+                built.tx_hash_hex,
+                built.partial_inputs,
+                None,
+                Some(built.fee_shannons),
+                prep,
+                cycles,
+            )
+        }
+        SighashModeArg::Partial => {
+            let sponsor_hex = args
+                .sponsor_signed_tx_bytes_hex
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "sponsor_signed_tx_bytes_hex is required for PartialSingle precheck-before-burn signing"
+                        .to_string()
+                })?;
+            let expected_sum: u64 = verified_inputs.iter().try_fold(0u64, |acc, c| {
+                acc.checked_add(c.capacity_shannons)
+                    .ok_or_else(|| "group input capacity overflow".to_string())
+            })?;
+            if expected_sum.to_string() != args.expected_output_shannons {
+                return Err(format!(
+                    "verified live vault inputs sum ({expected_sum}) does not match quoted output ({})",
+                    args.expected_output_shannons
+                ));
+            }
+            // Verify sponsor-signed tx invariants & digest BEFORE generating the WOTS signature.
+            assemble_and_verify_sponsored_partial_tx(
+                sponsor_hex,
+                &verified_inputs,
+                &dest_script,
+                &expected_digest,
+                None,
+            )?;
+
+            let (mut witness_bytes, _ctr) =
+                key_snap.sign_digest_in_ram(&expected_digest, true)?;
+            let (signed_tx, _digest) = assemble_and_verify_sponsored_partial_tx(
+                sponsor_hex,
+                &verified_inputs,
+                &dest_script,
+                &expected_digest,
+                Some(&witness_bytes),
+            )
+            .inspect_err(|_| {
+                witness_bytes.zeroize();
+            })?;
+            let cycles = match rpc.precheck_signed_transaction(&signed_tx) {
+                Ok(c) => c,
+                Err(e) => {
+                    witness_bytes.zeroize();
+                    return Err(format!(
+                        "Precheck failed BEFORE burning key (sk_seed preserved intact): {e}"
+                    ));
+                }
+            };
+            witness_bytes.zeroize();
+
+            let tx_hash_hex = encode_0x(signed_tx.calc_tx_hash().as_slice());
+            let partial_inputs: Vec<FrozenInputRef> = verified_inputs
+                .iter()
+                .map(|inp| FrozenInputRef {
+                    tx_hash: inp.tx_hash.to_ascii_lowercase(),
+                    index: inp.index,
+                    capacity_shannons: inp.capacity_shannons.to_string(),
+                    output_data_hex: encode_0x(&inp.output_data),
+                })
+                .collect();
+            let prep = serde_json::json!({
+                "mode": "partial",
+                "partialInputs": partial_inputs,
+                "outputShannons": expected_sum.to_string(),
+                "feeShannons": args.expected_fee_shannons.to_string(),
+                "destination": args.destination,
+                "txHash": tx_hash_hex,
+            })
+            .to_string();
+            (
+                signed_tx,
+                tx_hash_hex,
+                partial_inputs,
+                Some(expected_sum.to_string()),
+                Some(args.expected_fee_shannons),
+                prep,
+                cycles,
+            )
+        }
+    };
+
+    let signed_tx_bytes_hex = encode_0x(final_tx.as_slice());
+    drop(key_snap);
+
+    // --- Phase C: Atomic Commit (consume approval session + wipe_secret + fsync) ---
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     guard_st.ensure_operational()?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
-
-    // Check per-vault shadow backup confirmation and Mobile Guard approval BEFORE touching sk_seed.
-    let entry_summary = ks.get_entry_summary(parsed_variant, index)?;
-    if !entry_summary.backup_confirmed {
+    let entry_check = ks.get_entry_summary(args.variant, args.index)?;
+    if entry_check.burn_record.is_some() || entry_check.sk_seed_hex.is_none() {
         return Err(format!(
-            "Vault #{index} shadow backup is not confirmed by Mobile Guard yet — complete Backup QR first."
+            "Vault #{} was already burned while precheck was in flight.",
+            args.index
         ));
     }
-    ensure_entry_chain_cleared(entry_summary, script_id.as_deref())?;
-    if guard_st.paired {
-        let code = guard_approval_code
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                "Mobile Guard 6-digit APPROVE code is required before signing.".to_string()
-            })?;
-        guard_st.verify_approve_code(&entry_summary.lock_args_hex, &normalized_msg, code)?;
-    }
 
-    let now = now_unix();
+    let now_c = now_unix();
     let next_rev = guard_st.revision.saturating_add(1);
-    let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+    let mut meta = guard_st.build_envelope_meta(ks.total_vault_count(), now_c);
     meta.revision = next_rev;
     if meta.guard_enabled {
         ks.set_guard_binding(true, next_rev, Some(guard_st.device_id.clone()));
@@ -496,35 +1118,89 @@ fn sign_vault_tx(
     let sign_res = ks.sign_once_and_burn_with_meta(
         &state.keystore_path,
         SignRequest {
-            variant: parsed_variant,
-            sighash_mode: parsed_mode,
-            index,
-            msg_hex: normalized_msg,
-            tx_hash,
-            destination,
-            partial_inputs: partial_inputs.unwrap_or_default(),
+            variant: args.variant,
+            sighash_mode: args.sighash_mode,
+            index: args.index,
+            msg_hex: expected_digest_hex,
+            tx_hash: tx_hash_hex,
+            destination: args.destination.to_string(),
+            partial_inputs,
             partial_output_shannons,
-            fee_shannons,
-            prepared_tx_json,
+            fee_shannons: fee_shannons_opt,
+            prepared_tx_json: Some(prepared_tx_json),
+            signed_tx_bytes_hex: Some(signed_tx_bytes_hex),
+            cycles: Some(precheck_cycles),
         },
-        now,
+        now_c,
         Some(meta),
     );
     let res = match sign_res {
         Ok(r) => r,
         Err(e) => {
             if ks.ensure_io_durable().is_err() {
-                // Post-rename durability uncertain: lock Rust session immediately so no IPC can
-                // read wallet/witness from the uncertain session.
                 *ks_guard = None;
             }
             return Err(e);
         }
     };
+
+    if paired_mode
+        && let Some(sid) = session_id_owned.as_deref()
+    {
+        guard_st.consume_approval_session(&state.device_state_path, sid, now_c)?;
+    }
     guard_st.revision = next_rev;
-    guard_st.updated_at_unix = now;
+    guard_st.updated_at_unix = now_c;
     guard_st.save(&state.device_state_path)?;
     Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn sign_and_precheck_vault_tx(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    destination: String,
+    sighash_mode: Option<String>,
+    fee_rate_sh_per_kb: Option<u64>,
+    expected_message_digest_hex: String,
+    expected_output_shannons: String,
+    expected_fee_shannons: u64,
+    sponsor_signed_tx_bytes_hex: Option<String>,
+    approval_session_id: Option<String>,
+    guard_approval_code: Option<String>,
+    network: String,
+    rpc_url: String,
+    script_id: Option<String>,
+) -> Result<SignVaultResult, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let parsed_mode = match sighash_mode {
+        Some(raw) => SighashModeArg::parse(&raw)?,
+        None => SighashModeArg::All,
+    };
+    let dep = find_deployment(&network, parsed_variant)?;
+    let rpc = CkbRpcClient::new(&rpc_url)?;
+    sign_and_precheck_inner(
+        state.inner(),
+        &rpc,
+        &dep,
+        SignPrecheckArgs {
+            variant: parsed_variant,
+            index,
+            destination: &destination,
+            sighash_mode: parsed_mode,
+            fee_rate_sh_per_kb,
+            expected_message_digest_hex: &expected_message_digest_hex,
+            expected_output_shannons: &expected_output_shannons,
+            expected_fee_shannons,
+            sponsor_signed_tx_bytes_hex: sponsor_signed_tx_bytes_hex.as_deref(),
+            approval_session_id: approval_session_id.as_deref(),
+            guard_approval_code: guard_approval_code.as_deref(),
+            network: &network,
+            script_id: script_id.as_deref(),
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,23 +1296,44 @@ fn set_guard_device_name(
     ))
 }
 
-#[tauri::command]
-fn begin_guard_pairing(
-    state: State<'_, AppState>,
-    lan: State<'_, lan_server::LanGuardServer>,
+fn begin_guard_pairing_inner(
+    state: &AppState,
+    lan: &lan_server::LanGuardServer,
+    passphrase: Option<&str>,
 ) -> Result<GuardQrSession, String> {
     let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+    if guard_st.paired || guard_st.needs_resync {
+        let pass = passphrase
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Keystore passphrase is required to re-pair or resync Mobile Guard.".to_string()
+            })?;
+        ks.verify_passphrase(pass)?;
+    }
     let now = now_unix();
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     let env = ks.read_or_seal_envelope(&state.keystore_path, Some(meta))?;
     let pair_base_json = lan_server::build_pair_base_json(&env)?;
     let session = guard_st.begin_pairing(&state.device_state_path, &env, now)?;
-    // Expose the already-encrypted base `.woov` on LAN HTTPS only while this PAIR session is
-    // pending; phone verifies its SHA-256 digest against the PAIR QR before accepting it.
-    lan.set_pair_base(pair_base_json);
+    if let Some(pending_secret) = guard_st.pending_pairing_secret() {
+        let _ = lan.ensure_started();
+        let token_hex =
+            lan_server::compute_lan_pair_base_token_hex(pending_secret, &session.digest_hex);
+        lan.set_pair_base_with_token(pair_base_json, token_hex, lan_server::PAIR_BASE_TTL_SECS);
+    }
     Ok(session)
+}
+
+#[tauri::command]
+fn begin_guard_pairing(
+    state: State<'_, AppState>,
+    lan: State<'_, lan_server::LanGuardServer>,
+    passphrase: Option<String>,
+) -> Result<GuardQrSession, String> {
+    begin_guard_pairing_inner(state.inner(), lan.inner(), passphrase.as_deref())
 }
 
 #[tauri::command]
@@ -720,40 +1417,81 @@ fn get_sign_approval_qr(
     state: State<'_, AppState>,
     variant: Option<String>,
     index: u32,
-    sighash_digest_hex: String,
-    sighash_mode: Option<String>,
     destination: String,
-    amount_shannons: String,
-    fee_shannons: String,
+    sighash_mode: Option<String>,
+    rpc_url: String,
+    network: String,
+    fee_rate_sh_per_kb: Option<u64>,
+    expected_fee_shannons: Option<String>,
     script_id: Option<String>,
+    // Legacy parameters kept optional for backward compatibility — NEVER trusted for digest or amount.
+    sighash_digest_hex: Option<String>,
+    amount_shannons: Option<String>,
+    fee_shannons: Option<String>,
 ) -> Result<GuardQrSession, String> {
+    let _ = (sighash_digest_hex, amount_shannons);
     let parsed_variant = parse_variant_opt(variant)?;
     let parsed_mode = match sighash_mode {
         Some(raw) => SighashModeArg::parse(&raw)?,
         None => SighashModeArg::All,
     };
-    let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-    let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
-    let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
-    let entry = ks.get_entry_summary(parsed_variant, index)?;
-    if !entry.backup_confirmed {
-        return Err(format!(
-            "Vault #{index} shadow backup must be confirmed before requesting sign approval."
-        ));
-    }
-    if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
-        return Err(format!("Vault #{index} is already burned."));
-    }
-    ensure_entry_chain_cleared(entry, script_id.as_deref())?;
-    guard_st.build_approve_qr_session(
+    let dep = find_deployment(&network, parsed_variant)?;
+
+    let snap = {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        let entry = ks.get_entry_summary(parsed_variant, index)?;
+        if !ks.entry_is_address_unlocked(entry) {
+            return Err(format!(
+                "Vault #{index} shadow backup must be confirmed before requesting sign approval."
+            ));
+        }
+        if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+            return Err(format!("Vault #{index} is already burned."));
+        }
+        ensure_entry_chain_cleared(entry, script_id.as_deref())?;
+        guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now_unix())?;
+        VaultPublicSnapshot {
+            variant: entry.variant,
+            lock_args_hex: entry.lock_args_hex.clone(),
+            pk_root_hex: entry.pk_root_hex.clone(),
+            pub_seed_hex: entry.pub_seed_hex.clone(),
+            randomizer_hex: entry.randomizer_hex.clone(),
+        }
+    };
+
+    // Always recompute authoritative digest, output amount, and fee in Rust from live RPC cells.
+    let rpc = CkbRpcClient::new(&rpc_url)?;
+    let (built, _fee_policy) = build_sweep_quote_from_rpc(
+        &rpc,
+        &dep,
+        &snap,
+        &destination,
+        parsed_mode,
+        fee_rate_sh_per_kb,
+        &network,
+    )?;
+    let display_fee = if parsed_mode.is_partial() {
+        expected_fee_shannons
+            .or(fee_shannons)
+            .unwrap_or_else(|| "0".to_string())
+    } else {
+        built.fee_shannons.to_string()
+    };
+
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    guard_st.build_approve_qr_session_with_persisted(
+        &state.device_state_path,
         parsed_variant,
         index,
-        &entry.lock_args_hex,
-        &sighash_digest_hex,
+        &snap.lock_args_hex,
+        &built.message_digest_hex,
         parsed_mode,
         destination,
-        amount_shannons,
-        fee_shannons,
+        built.output_shannons.to_string(),
+        display_fee,
+        now_unix(),
     )
 }
 
@@ -1011,22 +1749,27 @@ fn reset_guard_for_lost_phone(
     lan: State<'_, lan_server::LanGuardServer>,
     passphrase: String,
     confirmed_primary: bool,
-    synced_tip_block: u64,
+    rpc_url: Option<String>,
+    synced_tip_block: Option<u64>,
 ) -> Result<GuardQrSession, String> {
+    // Never trust caller-supplied `synced_tip_block`.
+    let _ = synced_tip_block;
     if !confirmed_primary {
         return Err(
             "You must explicitly confirm that this PC is your latest primary keystore before resetting Mobile Guard."
                 .into(),
         );
     }
-    // Verifies online chain inspection succeeded on the client before permitting recovery reset
-    // (paired with passphrase verification and explicit primary-PC confirmation).
-    if synced_tip_block == 0 {
+    let url = require_rpc_url(rpc_url)?;
+    // Query live chain tip outside mutexes to prove online reachability in Rust.
+    let live_tip = CkbRpcClient::new(&url)?.get_tip_block_number()?;
+    if live_tip == 0 {
         return Err(
-            "Online on-chain history sync must succeed (syncedTipBlock > 0) before resetting Mobile Guard."
+            "Online on-chain history sync must succeed (live tip block > 0) before resetting Mobile Guard."
                 .into(),
         );
     }
+
     let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
     let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
     let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
@@ -1043,10 +1786,12 @@ fn reset_guard_for_lost_phone(
     let env = ks.read_or_seal_envelope(&state.keystore_path, None)?;
     let pair_base_json = lan_server::build_pair_base_json(&env)?;
     let session = guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)?;
-    // Lost-phone recovery also uses a lightweight PAIR QR: mount this exact base envelope on LAN
-    // so the replacement phone can fetch it directly (digest-verified against the PAIR QR)
-    // instead of forcing manual file export + transfer during disaster recovery.
-    lan.set_pair_base(pair_base_json);
+    if let Some(pending_secret) = guard_st.pending_pairing_secret() {
+        let _ = lan.ensure_started();
+        let token_hex =
+            lan_server::compute_lan_pair_base_token_hex(pending_secret, &session.digest_hex);
+        lan.set_pair_base_with_token(pair_base_json, token_hex, lan_server::PAIR_BASE_TTL_SECS);
+    }
     Ok(session)
 }
 
@@ -1105,55 +1850,160 @@ fn get_guard_lan_info(lan: State<'_, lan_server::LanGuardServer>) -> lan_server:
 }
 
 #[tauri::command]
+fn start_guard_lan_server(
+    lan: State<'_, lan_server::LanGuardServer>,
+) -> Result<lan_server::GuardLanInfo, String> {
+    lan.ensure_started()
+}
+
+#[tauri::command]
+fn stop_guard_lan_server(lan: State<'_, lan_server::LanGuardServer>) -> lan_server::GuardLanInfo {
+    lan.stop();
+    lan.info()
+}
+
+#[tauri::command]
+fn mobile_guard_runtime_info(
+    sandbox: State<'_, MobileGuardSandbox>,
+) -> MobileGuardRuntimeInfo {
+    sandbox.runtime_info()
+}
+
+#[tauri::command]
+fn mobile_guard_load_state(
+    sandbox: State<'_, MobileGuardSandbox>,
+) -> Result<Option<String>, String> {
+    sandbox.load_state()
+}
+
+#[tauri::command]
+fn mobile_guard_save_state(
+    sandbox: State<'_, MobileGuardSandbox>,
+    state_json: String,
+    allow_destructive_replace: bool,
+) -> Result<MobileGuardSaveResult, String> {
+    sandbox.save_state(&state_json, allow_destructive_replace)
+}
+
+#[tauri::command]
+fn mobile_guard_export_snapshot(
+    sandbox: State<'_, MobileGuardSandbox>,
+    file_name: String,
+    content: String,
+) -> Result<String, String> {
+    sandbox.export_snapshot(&file_name, &content)
+}
+
+#[tauri::command]
+fn mobile_guard_fetch_lan_pair_base(
+    sandbox: State<'_, MobileGuardSandbox>,
+    url: String,
+    token_hex: String,
+    expected_cert_sha256: Option<String>,
+    expected_kdf_salt_b64: String,
+    expected_keystore_digest_hex: String,
+) -> Result<String, String> {
+    sandbox.fetch_lan_pair_base_verified(
+        &url,
+        &token_hex,
+        expected_cert_sha256.as_deref(),
+        &expected_kdf_salt_b64,
+        &expected_keystore_digest_hex,
+        |val| {
+            let env: keystore::EncryptedEnvelope = serde_json::from_value(val.clone())
+                .map_err(|e| format!("invalid pairing base envelope structure: {e}"))?;
+            Ok(guard::compute_keystore_digest_hex(&env))
+        },
+    )
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let validated = validate_external_url(&url)?;
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(validated);
-        c
-    };
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(validated);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", validated]);
-        c
-    };
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed opening browser: {e}"))
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = validated;
+        return Err("external browser launch unsupported on this platform".into());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("open");
+            c.arg(validated);
+            c
+        };
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(validated);
+            c
+        };
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("rundll32");
+            c.args(["url.dll,FileProtocolHandler", validated]);
+            c
+        };
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed opening browser: {e}"))
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     disable_core_dumps();
-    let keystore_path = resolve_keystore_path();
-    let device_state_path = keystore_path.with_file_name("device.json");
-    let woov_dir = keystore_path
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".woov"));
-    let instance_lock = acquire_instance_lock(&keystore_path)
-        .expect("failed acquiring WOOV single-instance keystore lock");
-    let lan_server = lan_server::LanGuardServer::start(&woov_dir);
-    let guard_state = DeviceGuardState::load_or_init(&device_state_path, now_unix())
-        .expect("failed initializing WOOV device guard state");
-
     tauri::Builder::default()
-        .manage(AppState {
-            keystore: Mutex::new(None),
-            guard: Mutex::new(guard_state),
-            keystore_path,
-            device_state_path,
-            _instance_lock: instance_lock,
+        .setup(|app| {
+            let is_mobile_mode = cfg!(mobile)
+                || std::env::var("WOOV_FORCE_MOBILE_GUARD").ok().as_deref() == Some("1");
+
+            let app_data_dir = app.path().app_data_dir().ok();
+            let keystore_path = if cfg!(mobile) {
+                let dir = app_data_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(".woov"));
+                std::fs::create_dir_all(&dir)?;
+                dir.join("keystore.enc")
+            } else {
+                resolve_keystore_path()
+            };
+            let device_state_path = keystore_path.with_file_name("device.json");
+            let woov_dir = keystore_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".woov"));
+            let instance_lock = acquire_instance_lock(&keystore_path)
+                .expect("failed acquiring WOOV single-instance keystore lock");
+
+            let lan_server = if cfg!(mobile) {
+                lan_server::LanGuardServer::disabled()
+            } else {
+                lan_server::LanGuardServer::new_on_demand(woov_dir.clone())
+            };
+            let sandbox_dir = if let Ok(custom) = std::env::var("WOOV_MOBILE_GUARD_DIR") {
+                PathBuf::from(custom)
+            } else if let Some(dir) = app_data_dir {
+                dir.join("mobile-guard")
+            } else {
+                woov_dir.join("mobile-guard")
+            };
+            let mobile_sandbox = MobileGuardSandbox::new(sandbox_dir, is_mobile_mode);
+            let guard_state = DeviceGuardState::load_or_init(&device_state_path, now_unix())
+                .expect("failed initializing WOOV device guard state");
+
+            app.manage(AppState {
+                keystore: Mutex::new(None),
+                guard: Mutex::new(guard_state),
+                keystore_path,
+                device_state_path,
+                _instance_lock: instance_lock,
+            });
+            app.manage(lan_server);
+            app.manage(mobile_sandbox);
+            Ok(())
         })
-        .manage(lan_server)
         .invoke_handler(tauri::generate_handler![
             get_deployments,
             get_deployment_config,
@@ -1166,8 +2016,12 @@ pub fn run() {
             import_encrypted_backup,
             load_wallet,
             create_next_vault,
+            confirm_local_backup_verified,
+            acknowledge_unbacked_vault_risk,
             preview_message_chains,
             inspect_dual_chains,
+            prepare_vault_sweep_tx,
+            sign_and_precheck_vault_tx,
             sign_vault_tx,
             update_burn_receipt,
             check_burn_tx_status,
@@ -1188,6 +2042,13 @@ pub fn run() {
             apply_chain_safety_observations,
             confirm_restored_vaults_chain_status,
             get_guard_lan_info,
+            start_guard_lan_server,
+            stop_guard_lan_server,
+            mobile_guard_runtime_info,
+            mobile_guard_load_state,
+            mobile_guard_save_state,
+            mobile_guard_export_snapshot,
+            mobile_guard_fetch_lan_pair_base,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1233,6 +2094,9 @@ mod tests {
             burn_record: None,
             created_at_unix: 1,
             backup_confirmed: true,
+            guard_backup_verified: true,
+            local_backup_exported_at: None,
+            unbacked_risk_acknowledged: false,
             pending_backup_patch: None,
             chain_unverified: true,
             restored_from_backup: true,
@@ -1289,6 +2153,265 @@ mod tests {
         drop(first);
         let second = acquire_instance_lock(&ks_path).expect("lock released after first dropped");
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MockSweepRpc {
+        live_cell: chain::LiveInputCell,
+        fee_policy: chain::NodeFeePolicy,
+        precheck_res: Mutex<Result<u64, String>>,
+    }
+
+    impl SweepRpcClient for MockSweepRpc {
+        fn get_cells_by_lock(&self, _lock: &RpcScript) -> Result<Vec<chain::LiveInputCell>, String> {
+            Ok(vec![self.live_cell.clone()])
+        }
+        fn get_live_cell_uncached(
+            &self,
+            _tx_hash: &str,
+            _index: u32,
+        ) -> Result<chain::LiveInputCell, String> {
+            Ok(self.live_cell.clone())
+        }
+        fn verify_cell_dep_live(&self, _tx_hash: &str, _index: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_fee_policy(&self) -> Result<chain::NodeFeePolicy, String> {
+            Ok(self.fee_policy.clone())
+        }
+        fn precheck_signed_transaction(
+            &self,
+            _tx: &ckb_types::packed::Transaction,
+        ) -> Result<u64, String> {
+            self.precheck_res.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn test_precheck_failure_preserves_key_and_success_commits_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_precheck_burn_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks_path = dir.join("keystore.enc");
+        let dev_path = dir.join("device.json");
+        let pass = "StrongPrecheck!9";
+        let now = now_unix();
+        let mut ks = UnlockedKeystore::create_new_production(&ks_path, pass, now).unwrap();
+        let mut guard_st = DeviceGuardState::load_or_init(&dev_path, now).unwrap();
+        let env = ks
+            .read_or_seal_envelope(&ks_path, Some(guard_st.build_envelope_meta(ks.total_vault_count(), now)))
+            .unwrap();
+        let pair_sess = guard_st.begin_pairing(&dev_path, &env, now).unwrap();
+        let pp: guard::GuardPairPayload = guard::decode_guard_uri(&pair_sess.uri, "pair").unwrap();
+        let pair_code = guard::compute_guard_code6(
+            &pp.pairing_secret_hex,
+            "PAIR",
+            &pp.device_id,
+            "pair",
+            &pp.keystore_digest_hex,
+        )
+        .unwrap();
+        guard_st
+            .confirm_pairing(&dev_path, &pair_code, ks.kdf_salt_b64(), now)
+            .unwrap();
+        ks.set_guard_binding(true, guard_st.revision, Some(guard_st.device_id.clone()));
+        ks.mark_all_backups_confirmed(
+            &ks_path,
+            Some(guard_st.build_envelope_meta(ks.total_vault_count(), now)),
+        )
+        .unwrap();
+
+        let lock_args = ks.snapshot(VaultVariant::WotsC).vaults[0].lock_args_hex.clone();
+        let orig_sk = ks
+            .get_entry_summary(VaultVariant::WotsC, 0)
+            .unwrap()
+            .sk_seed_hex
+            .clone()
+            .unwrap();
+        let lock_file = acquire_instance_lock(&ks_path).unwrap();
+        let state = AppState {
+            keystore: Mutex::new(Some(ks)),
+            guard: Mutex::new(guard_st),
+            keystore_path: ks_path.clone(),
+            device_state_path: dev_path.clone(),
+            _instance_lock: lock_file,
+        };
+
+        // Re-pairing while already paired MUST require passphrase.
+        let lan_disabled = lan_server::LanGuardServer::disabled();
+        assert!(begin_guard_pairing_inner(&state, &lan_disabled, None).is_err());
+        assert!(begin_guard_pairing_inner(&state, &lan_disabled, Some("wrong-passphrase-99")).is_err());
+
+        let dep = find_deployment("testnet", VaultVariant::WotsC).unwrap();
+        let dest_script = tx_builder::parse_ckb_address(
+            "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqt435c3epyrupszm7khk6weq5lrlyt52lg48ucew",
+            "testnet",
+        )
+        .unwrap();
+        let dest_addr = tx_builder::encode_ckb_address(&dest_script, "testnet").unwrap();
+        let mock_rpc = MockSweepRpc {
+            live_cell: chain::LiveInputCell {
+                tx_hash: encode_0x(&[0xab; 32]),
+                index: 0,
+                capacity_shannons: 20_000_000_000,
+                lock: RpcScript {
+                    code_hash: dep.code_hash.clone(),
+                    hash_type: dep.hash_type.clone(),
+                    args: lock_args.clone(),
+                },
+                type_script_present: false,
+                output_data: vec![],
+            },
+            fee_policy: chain::NodeFeePolicy {
+                min_fee_rate_sh_per_kb: 1000,
+                min_rbf_rate_sh_per_kb: 1000,
+                low_sh_per_kb: 1000,
+                normal_sh_per_kb: 1500,
+                high_sh_per_kb: 2000,
+                source: "mock".into(),
+            },
+            precheck_res: Mutex::new(Err("PoolRejectedTransactionByMinFeeRate".into())),
+        };
+
+        let snap = {
+            let ks_g = state.keystore.lock().unwrap();
+            let e = ks_g.as_ref().unwrap().get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+            VaultPublicSnapshot {
+                variant: e.variant,
+                lock_args_hex: e.lock_args_hex.clone(),
+                pk_root_hex: e.pk_root_hex.clone(),
+                pub_seed_hex: e.pub_seed_hex.clone(),
+                randomizer_hex: e.randomizer_hex.clone(),
+            }
+        };
+        let (built, _) = build_sweep_quote_from_rpc(
+            &mock_rpc,
+            &dep,
+            &snap,
+            &dest_addr,
+            SighashModeArg::All,
+            Some(1500),
+            "testnet",
+        )
+        .unwrap();
+
+        let (approve_sid, approve_code) = {
+            let mut g = state.guard.lock().unwrap();
+            let sess = g
+                .build_approve_qr_session_with_persisted(
+                    &state.device_state_path,
+                    VaultVariant::WotsC,
+                    0,
+                    &lock_args,
+                    &built.message_digest_hex,
+                    SighashModeArg::All,
+                    dest_addr.clone(),
+                    built.output_shannons.to_string(),
+                    built.fee_shannons.to_string(),
+                    now,
+                )
+                .unwrap();
+            let code = guard::compute_guard_code6(
+                g.active_pairing_secret_hex.as_deref().unwrap(),
+                "APPROVE",
+                &g.device_id,
+                &lock_args,
+                &built.message_digest_hex,
+            )
+            .unwrap();
+            (sess.session_id.unwrap(), code)
+        };
+
+        // 1. Precheck failure MUST preserve sk_seed on disk & RAM and leave approval session unconsumed!
+        let err = sign_and_precheck_inner(
+            &state,
+            &mock_rpc,
+            &dep,
+            SignPrecheckArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: &dest_addr,
+                sighash_mode: SighashModeArg::All,
+                fee_rate_sh_per_kb: Some(1500),
+                expected_message_digest_hex: &built.message_digest_hex,
+                expected_output_shannons: &built.output_shannons.to_string(),
+                expected_fee_shannons: built.fee_shannons,
+                sponsor_signed_tx_bytes_hex: None,
+                approval_session_id: Some(&approve_sid),
+                guard_approval_code: Some(&approve_code),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("sk_seed preserved"), "got: {err}");
+        assert_eq!(
+            state
+                .keystore
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get_entry_summary(VaultVariant::WotsC, 0)
+                .unwrap()
+                .sk_seed_hex
+                .as_deref(),
+            Some(orig_sk.as_str())
+        );
+        let disk_ks = UnlockedKeystore::unlock(&ks_path, pass).unwrap();
+        assert_eq!(
+            disk_ks
+                .get_entry_summary(VaultVariant::WotsC, 0)
+                .unwrap()
+                .sk_seed_hex
+                .as_deref(),
+            Some(orig_sk.as_str())
+        );
+        assert!(state.guard.lock().unwrap().pending_approval_session.is_some());
+
+        // 2. Precheck success wipes sk_seed, commits signed_tx_bytes_hex + cycles atomically, and consumes session.
+        *mock_rpc.precheck_res.lock().unwrap() = Ok(9_876_543);
+        let ok_res = sign_and_precheck_inner(
+            &state,
+            &mock_rpc,
+            &dep,
+            SignPrecheckArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: &dest_addr,
+                sighash_mode: SighashModeArg::All,
+                fee_rate_sh_per_kb: Some(1500),
+                expected_message_digest_hex: &built.message_digest_hex,
+                expected_output_shannons: &built.output_shannons.to_string(),
+                expected_fee_shannons: built.fee_shannons,
+                sponsor_signed_tx_bytes_hex: None,
+                approval_session_id: Some(&approve_sid),
+                guard_approval_code: Some(&approve_code),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_res.cycles, Some(9_876_543));
+        assert!(ok_res.signed_tx_bytes_hex.is_some());
+        assert_eq!(ok_res.burn_record.cycles, Some(9_876_543));
+        assert_eq!(ok_res.burn_record.signed_tx_bytes_hex, ok_res.signed_tx_bytes_hex);
+        assert!(state.guard.lock().unwrap().pending_approval_session.is_none());
+
+        let disk_after = UnlockedKeystore::unlock(&ks_path, pass).unwrap();
+        let burned = disk_after.get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+        assert!(burned.sk_seed_hex.is_none());
+        assert_eq!(burned.burn_record.as_ref().unwrap().cycles, Some(9_876_543));
+        assert_eq!(
+            burned.burn_record.as_ref().unwrap().signed_tx_bytes_hex,
+            ok_res.signed_tx_bytes_hex
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

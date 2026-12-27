@@ -11,7 +11,9 @@ use wots_vault_lib::guard::{
     DeviceGuardState, GuardPairPayload, compute_guard_code6, decode_guard_uri,
 };
 use wots_vault_lib::keystore::UnlockedKeystore;
-use wots_vault_lib::lan_server::{LanGuardServer, build_pair_base_json};
+use wots_vault_lib::lan_server::{
+    LanGuardServer, PAIR_BASE_TTL_SECS, build_pair_base_json, compute_lan_pair_base_token_hex,
+};
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -51,11 +53,12 @@ fn main() {
 
     let pair_base_json = build_pair_base_json(&base_env).unwrap();
     let lan = LanGuardServer::start(&dir.join("woov"));
-    lan.set_pair_base(pair_base_json.clone());
-    let info = lan.info();
 
     let session = guard.begin_pairing(&dev_path, &base_env, now).unwrap();
     let pp: GuardPairPayload = decode_guard_uri(&session.uri, "pair").unwrap();
+    let token_hex = compute_lan_pair_base_token_hex(&pp.pairing_secret_hex, &pp.keystore_digest_hex);
+    lan.set_pair_base_with_token(pair_base_json.clone(), token_hex.clone(), PAIR_BASE_TTL_SECS);
+    let info = lan.info();
     let code6 = compute_guard_code6(
         &pp.pairing_secret_hex,
         "PAIR",
@@ -72,6 +75,8 @@ fn main() {
             "port": info.port,
             "primaryUrl": info.primary_url,
             "candidateUrls": info.candidate_urls,
+            "certFingerprintSha256": info.cert_fingerprint_sha256,
+            "pairBaseTokenHex": token_hex,
             "pairUri": session.uri,
             "expectedPairCode6": code6,
             "baseEnvelopeJson": serde_json::from_str::<serde_json::Value>(&pair_base_json).unwrap(),

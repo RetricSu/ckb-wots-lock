@@ -1,8 +1,6 @@
 # P0-2 阶段性整改：广播后状态机与恢复材料生命周期
 
-> 基线：`origin/main` `fa914f0`。
-> 范围：**仅修复“广播后状态与恢复材料生命周期”**。不包含不可变部署改造，也不包含 `.woov` 备份导入合并（后者由 `task_40cb2fee9c` 负责）。
-> **结论：P0-2 尚未完全关闭。** 本文记录已完成的状态/缓存/清理生命周期修复，以及仍然存在的擦私钥前预检架构风险。
+> **状态更新**：Phase 1（PR #11 广播后状态机与 `>= 6` 块无缓存确认门）与 Phase 2（Rust 侧交易构造、摘要复核、擦私钥前 `estimate_cycles` + `test_tx_pool_accept` 预检及 `All` 动态费率档位）均已落地，**P0-2 核心事故链已关闭**。本文保留 Phase 1 详细设计与 Phase 2 闭环说明，以及仍需诚实知情的单一 RPC 节点信任边界。
 
 ## 1. 明确的状态机（不再用单个 boolean 混淆 pending 与 confirmed）
 
@@ -59,9 +57,9 @@
   - `waitForTxCommitted` 对 `rejected`、`unknown`（查无此交易或持续 RPC 错误）和超时 `pending` 返回真实观测状态，由 UI/后端按未确认处理。
 - **UI/i18n**：所有 Retry 按钮以 `canRetryFrozenBurn`（`signed_frozen` / `rpc_accepted_pending`）判断；Sync Burn 按钮仅在 `confirmed_on_chain` 且未同步时出现；`broadcastOk` / `retryBroadcastOk` / 钱包余额副标题 / 手机拦截文案均区分“已提交 RPC/pending”与“已链上确认（≥6 块）”。活动列表不再把未选中的 burn record 默认显示为 `committed`。
 
-## 4. 仍未关闭的 P0-2 架构风险（必须继续整改）
+## 4. Phase 2 闭环与剩余固有边界
 
-以下问题**不在本次任务范围内**，因此不能宣称 P0-2 整体关闭：
+> **Phase 2 更新**：以下第 1–3 项均已通过 `tx_builder.rs`、`chain.rs`、`prepare_vault_sweep_tx`、`sign_and_precheck_vault_tx` 与桌面端动态 `All` 费率档位关闭（旧 `sign_vault_tx` 裸摘要入口已禁用）；第 4–5 项属于历史数据不可逆与单节点信任固有边界。其余独立问题（**P0-1** 可变测试网代码 cell、**P1-2** WebView Sponsor 热私钥）仍在跟进。
 
 1. **交易构造与摘要仍在 WebView TS 计算，Rust 尚未下沉组装与输入核对**：`prepareSweepTx`、`computeCkbTxMessageAll` / `computeCkbTxPartialMessage` 仍由前端传入 `inputCells` 与摘要。被污染的前端或与链上真实 cell 不一致的分页结果，仍可能导致签出的 witness 对链上真实摘要不匹配或签名内容被前端替换。
 2. **擦私钥前仍没有 Rust 侧 `test_tx_pool_accept` / 完整脚本执行预检**：当前仍是 `sign_once_and_burn` 先擦除 `sk_seed` 落盘，之后才在 TS 中做 `estimateCycles` 和广播。若脚本验证失败、交易结构无效或费率低于节点 `min_fee_rate`（尤其 `All` 模式固定约 2,000 sh/KB、拥堵时或低于 `min_fee_rate` 的边界），交易可能永远无法进入节点内存池。此时冻结交易与 witness 虽完整保留、绝不会触发二次签名或提前 BURN 清理，但 **All 模式私钥已擦且交易若永久无效，资金仍可能锁死**。

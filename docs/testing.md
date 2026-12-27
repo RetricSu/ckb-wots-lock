@@ -56,7 +56,7 @@
 2. **Rust 测试参考端**：`tests/src/tests.rs` 中的测试辅助构造函数（`compute_tx_message_all`，配合 `ckb-testtool` 真实 VM 验签）；
 3. **独立极简参考脚本**：`scripts/verify_rfc446.py`（解析 Molecule `WitnessArgs` 表偏移提取原始 `BytesOpt` 切片，按提案字段顺序 + 本仓库 16 B 私有域标签 `b"ckb-wots-msg----"` 拼接后用 SHA-256 计算）。
 
-> 范围说明：PR #446 本身仅定义字节拼接顺序（哈希算法可选），本仓库自定义了 16 B 域前缀与 SHA-256，因此上述互验验证的是**本仓库采用的变体**。当前 Python 对拍用例（`test_rfc446_python_crosscheck`）只跑 1 个向量，且组首 witness 的 `input_type` / `output_type` 均为 `Some(...)`，未覆盖 `None` 空 `BytesOpt` 切片（`as_slice()` 长 0、外层仍写 4 B 零长度前缀）路径的 Python 交叉比对。桌面端前端另有 `apps/wots-vault/src/rfc446.ts` 中的 `computeCkbTxMessageAll` 与 `computeCkbTxPartialMessage`（由 `ckb.ts` 调用）供 UI 计算摘要，它们**不在当前 `make test` 的 Python 互验覆盖内**（相关 TS/Rust 摘要输入一致性风险见评审 P0-2）。
+> 范围说明：PR #446 本身仅定义字节拼接顺序（哈希算法可选），本仓库自定义了 16 B 域前缀与 SHA-256，因此上述互验验证的是**本仓库采用的变体**。除了 `tests/src/tests.rs` 的 `test_rfc446_python_crosscheck` 外，桌面端 Rust 后端 `apps/wots-vault/src-tauri/src/tx_builder.rs` 现已通过 `rfc446_message_all_matches_python_reference` 对 `scripts/verify_rfc446.py` 完成了**空 `None` 与非空 `Some(...)` `WitnessArgs` `BytesOpt` 切片、多输入及尾部 witness** 的逐字节交叉比对；正式签名链路（`prepare_vault_sweep_tx` / `sign_and_precheck_vault_tx`）均已改用 Rust `tx_builder` 而非前端 TS。
 
 ### 2.2 RFC PR #446 提案布局与流式边界用例
 
@@ -132,15 +132,15 @@
 - **状态机防复签（M4 已实现）**：同一 Vault 完成一次签名后，本地立即持久化为 `Burned`（本机活跃库 `sk_seed` 置空 + `burn_record`）；模拟强行再次发起本地签名 → **必须被拒绝**（仅限本机活跃库，旧备份/快照的残余密文不在此保证内，见 P2-1）。
 - **桌面钱包精修（M7 已实现）**：Devnet / Testnet 网络切换、钱包内一键 Partial Sighash Bump Fee 真实上链验证、v1/v2 Inspector 数据一致。
 - **Mobile Guard 验收（M8 已实现，协议 `v: 2`）**：
-  - Rust 后端 `guard.rs` / `keystore.rs` 单元测试覆盖：6 位 HMAC 码与 URI 编码、认证 tag 防篡改、tombstone AAD 绑定防伪造擦除、配对/交接/重同步边界、恢复库链上核对隔离与防复活合并、签名前后写盘故障收敛等；
-  - 前端/跨语言脚本：`pnpm --dir apps/wots-vault verify:guard`（52 组生产参数 QR 体积与 `jsQR` 解码、超容降级卡片、无 Web Locks fail-closed、TS 组装影子 `.woov` → Rust 真实导入的 A/B/C 防复活闭环）、`verify:guard-tabs`（真实双 Chrome 标签 Web Locks 并发互斥）、`verify:lan`（局域网 HTTPS 静态页与配对窗口基座下发）；
-  - **不作为已验收项的安全声明**：Mobile Guard 在“PC WebView / Tauri IPC 已被恶意代码控制”模型下的拦截能力**未通过且按当前架构不成立**（P0-3，详见 [`product-security-review.md`](product-security-review.md)）；真机 iOS Safari 的 `<a download>` 落盘路径与 7 天 ITP 清理、P0-2 完整“卡池→误标完成→BURN 同步→交易淘汰锁币”事故序列均未做端到端动态实跑。
+  - Rust 后端 `guard.rs` / `keystore.rs` / `chain.rs` / `tx_builder.rs` / `lan_server.rs` / `mobile_sandbox.rs` 单元测试（当前共 **88 个测试全过**）覆盖：6 位 HMAC 码与 URI 编码、认证 tag 防篡改、tombstone AAD 绑定防伪造擦除、跨会话 5 次失败锁定与重配对验密、Rust 预检先于擦钥、原生沙盒反双签账本单调校验与 TLS 指纹钉扎、按需启停 Token/TTL LAN HTTPS 服务、`>= 12` 位弱口令拦截与旧 8 位兼容、分离备份门与 `DISK ONLY` 确认、恢复库链上核对隔离与防复活合并等；
+  - 前端/跨语言脚本：`pnpm --dir apps/wots-vault verify:guard`（53 组生产参数 QR 体积与 `jsQR` 解码、超容降级卡片、无 Web Locks fail-closed、TS 组装影子 `.woov` → Rust 真实导入的 A/B/C 防复活闭环）、`verify:guard-tabs`（真实双 Chrome 标签 Web Locks 并发互斥）、`verify:guard-ux`（配对/交接重显与内联报错 UX 回归）、`verify:lan`（局域网 HTTPS `403`/`200` Token 鉴权、证书指纹与配对全链路）、`verify:remediations`（密码策略与 Token 一致性、扫空文案、金库接力、非 PQ 警告、未配对备份向导与二次入账红警）；
+  - **未作为已验收项的安全边界**：Mobile Guard 在“PC 已被恶意软件完全控制”模型下的拦截能力仍不成立（P0-3 Route A 边界，详见 [`product-security-review.md`](product-security-review.md)）；真机 iOS 签名/相机扫码/文件导出与 Android SDK 构建尚未在实体设备上实跑（当前环境无 Apple 签名证书与 Android SDK）。
 
 > **历史口径修正**：M8 在早期草案中指 “CCC Remote Signing”，后来已正式改为 **WOOV Mobile Guard** 并完成（README 与 `spec.md` 一致）。CCC Remote Signing 已降级为“可能取消”，不再占用 M8 编号，相关旧护栏设想不再作为当前 M8 验收门禁。
 
 ## 5. 按里程碑的验收门禁（Exit Criteria）
 
-> 注：下表为各里程碑合入时的历史验收记录；其中体积 / cycles / 单测数量为当时里程碑快照值（例如 M3 的 `65.77 KiB`、M7 的“后端 5 个单测”——截至当前 `main` 本地实测 `src-tauri` `cargo test --lib` 已为 54 个测试全过）。当前未解决问题与威胁模型边界以 [`product-security-review.md`](product-security-review.md) 为准。
+> 注：下表为各里程碑合入时的历史验收记录；其中体积 / cycles / 单测数量为当时里程碑快照值（例如 M3 的 `65.77 KiB`、M7 的“后端 5 个单测”——截至当前分支实测 `src-tauri` `cargo test --offline` 已为 **88 个测试全过**）。当前未解决问题与威胁模型边界以 [`product-security-review.md`](product-security-review.md) 为准。
 
 | 里程碑 | 必须满足的合入门禁 |
 | :--- | :--- |
@@ -150,4 +150,4 @@
 | **M5（v2 `WOTS+C` + Partial Sighash）** | ✅ `WOTS+C` (292 B) 与 `XuJiandong/shrincs-rs` 100 组双向差分互验全绿；两套合约 ELF 体积 `66.45 KiB` / `63.11 KiB`；Partial Sighash 攻防用例与 `offckb` devnet 实测 E2E 全绿，并产出四档方案实测 cycles 对比表（`wots-c` **~10.4M** cycles）。 |
 | **M6（Pudge Testnet 回归）** | ✅ v2 `wots-c-lock`（Type ID，`47.37 KiB`）部署至 Pudge Testnet 并留存部署记录（`codeHash = 0xfe32c5bd...`）；真实 Testnet 上跑通单输入（`9,793,226 cycles`）、多输入同 Group（`9,802,454 cycles`）及 Partial Sighash RBF 提费重发交易（`0x8ba362b1...`，`11,452,227 cycles`）。 |
 | **M7（桌面应用打磨）** | ✅ `apps/wots-vault` 支持 Testnet / Devnet 切换、v2 `WOTS+C` 默认接入与 v1 兼容、持久化冻结签名的一键 Partial Sighash Bump Fee 与 v1/v2 Dual Inspector 对比（后端 5 个单测 + `clippy` + 前端 `tsc && vite build` 全绿，且脚本层已在 Pudge Testnet 端到端验证）。 |
-| **M8（WOOV Mobile Guard，`v0.2.3` 已完成，协议 `v: 2`）** | ✅ `guard.rs` / `keystore.rs` 单元测试与 `pnpm verify:guard`（v2 QR 指标、fail-closed 存储与 Web Locks、TS→Rust 影子恢复 A/B/C 闭环）通过；另有 `verify:guard-tabs`、`verify:lan` 浏览器脚本覆盖多标签互斥与 LAN HTTPS。⚠️ 验收范围仅限“防误操作 + 加密影子备份”威胁模型；P0-3 的 PC 被控绕过路径、P0-2 事故闭环与真机 iOS 长期存储未作为已防御项验收。 |
+| **M8（WOOV Mobile Guard，`v0.2.3` 已完成，协议 `v: 2`）** | ✅ `src-tauri` 88 个单测、`pnpm verify:guard`、`verify:guard-tabs`、`verify:guard-ux`、`verify:lan`、`verify:remediations`、`verify:partial`、`test:lifecycle` 全绿，并新增 `mobile_sandbox.rs` 与 `tauri.ios.conf.json`（`cargo tauri ios init`）。⚠️ 验收范围仍限于“防误操作 + 加密影子备份”威胁模型；P0-1、P1-2 与真机 iOS/Android 签名构建仍待后续完成。 |

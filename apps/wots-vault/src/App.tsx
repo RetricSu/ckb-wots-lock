@@ -41,9 +41,8 @@ import {
   getSponsorBalance,
   getTxStatus,
   planSponsoredPartialTx,
-  prepareSweepTx,
   resolveFrozenSignedTxHex,
-  serializePreparedAllTx,
+  signSponsoredPartialWithDummyWitness,
   vaultLockToAddress,
   type PreparedSweepTx,
 } from "./ckb";
@@ -67,7 +66,9 @@ import {
   type Locale,
 } from "./i18n";
 import {
+  estimatePassphraseStrength,
   normalizeGuardCodeInput,
+  validateNewPassphraseClient,
   verifyGuardCode6,
   type GuardQrSession,
   type GuardStatus,
@@ -101,6 +102,8 @@ import type {
   DualChainInspection,
   ImportBackupResult,
   KeystoreStatus,
+  NodeFeePolicy,
+  PreparedSweepQuote,
   SighashMode,
   SignVaultResult,
   TxOnChainStatus,
@@ -134,6 +137,10 @@ const parseWholeBigInt = (raw: string): bigint | null => {
 
 function scriptIdOfDeployment(dep: DeploymentConfig): string {
   return `${dep.network}|${dep.codeHash.toLowerCase()}|${dep.hashType.toLowerCase()}`;
+}
+
+function isVaultAddressUnlocked(v: VaultInfo): boolean {
+  return v.addressUnlocked !== undefined ? v.addressUnlocked : v.backupConfirmed !== false;
 }
 
 function truncateMiddle(value: string, head = 10, tail = 6): string {
@@ -256,6 +263,10 @@ export function App() {
 
   const [destAddress, setDestAddress] = useState<string>("");
   const [sighashMode, setSighashMode] = useState<SighashMode>("all");
+  const [allFeeTier, setAllFeeTier] = useState<"low" | "normal" | "high" | "custom">("normal");
+  const [allCustomFeeRate, setAllCustomFeeRate] = useState<string>("2000");
+  const [preparedQuote, setPreparedQuote] = useState<PreparedSweepQuote | null>(null);
+  const [feePolicyHint, setFeePolicyHint] = useState<NodeFeePolicy | null>(null);
   const [partialFeeRate, setPartialFeeRate] = useState<string>("1000");
   const [partialFeeQuote, setPartialFeeQuote] = useState<{
     feeShannons: bigint;
@@ -264,6 +275,22 @@ export function App() {
   } | null>(null);
   const [bumpFeeInput, setBumpFeeInput] = useState<string>("500000");
   const [speedupTarget, setSpeedupTarget] = useState<BurnRecord | null>(null);
+
+  // Re-Pair passphrase modal (Route A: required when paired || needsResync in Tauri mode)
+  const [repairPassModalOpen, setRepairPassModalOpen] = useState<boolean>(false);
+  const [repairPassInput, setRepairPassInput] = useState<string>("");
+  const [repairPassError, setRepairPassError] = useState<string | null>(null);
+
+  // Unpaired Backup Unlock Setup Wizard modal
+  const [backupWizardVault, setBackupWizardVault] = useState<{
+    variant: VaultVariant;
+    index: number;
+  } | null>(null);
+  const [wizardBackupJson, setWizardBackupJson] = useState<string>("");
+  const [wizardPassInput, setWizardPassInput] = useState<string>("");
+  const [wizardDiskOnlyPhrase, setWizardDiskOnlyPhrase] = useState<string>("");
+  const [wizardError, setWizardError] = useState<string | null>(null);
+  const [hasLegacyV1Vaults, setHasLegacyV1Vaults] = useState<boolean>(false);
 
   const [prepared, setPrepared] = useState<PreparedSweepTx | null>(null);
   const [dualInspection, setDualInspection] = useState<DualChainInspection | null>(null);
@@ -315,12 +342,25 @@ export function App() {
   };
 
   useEffect(() => {
-    if (activeSheet === "none" && !importModalOpen && !guardModal && !lostPhoneModalOpen) return;
+    if (
+      activeSheet === "none" &&
+      !importModalOpen &&
+      !guardModal &&
+      !lostPhoneModalOpen &&
+      !repairPassModalOpen &&
+      !backupWizardVault
+    ) {
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setActiveSheet("none");
         setSendStep("form");
         setImportModalOpen(false);
+        setRepairPassModalOpen(false);
+        setRepairPassError(null);
+        setBackupWizardVault(null);
+        setWizardError(null);
         if (guardModal?.kind === "pair") {
           if (!previewMode) {
             void invoke("cancel_guard_pairing").catch(() => {});
@@ -342,7 +382,16 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeSheet, importModalOpen, guardModal, lostPhoneModalOpen, previewMode, previewGuard]);
+  }, [
+    activeSheet,
+    importModalOpen,
+    guardModal,
+    lostPhoneModalOpen,
+    repairPassModalOpen,
+    backupWizardVault,
+    previewMode,
+    previewGuard,
+  ]);
 
   const activeDeployment = useMemo(() => {
     const exact = deployments.find(
@@ -651,11 +700,13 @@ export function App() {
         setBusyAction(t.messages.connecting(netLabel));
         setPrepared(null);
         setDualInspection(null);
-        const [snap, ckbClient] = await Promise.all([
+        const [snap, ckbClient, snapPlus] = await Promise.all([
           invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant }),
           createNetworkClient(activeDeployment),
+          invoke<WalletSnapshot>("load_wallet", { variant: "wots-plus" }).catch(() => null),
         ]);
         if (cancelled) return;
+        setHasLegacyV1Vaults(Boolean(snapPlus && snapPlus.vaults.length > 0));
         setClient(ckbClient);
         setWallet(snap);
         await syncChain(snap, activeDeployment, ckbClient, feePayerPrivKey, () => !cancelled);
@@ -951,6 +1002,14 @@ export function App() {
 
   const handleOpenBackupQr = async (variant: VaultVariant, index: number, explicitVault?: VaultInfo) => {
     if (busyAction) return;
+    if (!guardStatus?.paired) {
+      setWizardBackupJson("");
+      setWizardPassInput("");
+      setWizardDiskOnlyPhrase("");
+      setWizardError(null);
+      setBackupWizardVault({ variant, index });
+      return;
+    }
     setGuardCodeInput("");
     setGuardModalError(null);
     setBusyAction(t.guard.preparingGuardQr);
@@ -972,6 +1031,108 @@ export function App() {
       setGuardModal({ kind: "backup", session, variant, index });
     } catch (err) {
       setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConfirmLocalBackupWizard = async () => {
+    if (!backupWizardVault || busyAction) return;
+    setWizardError(null);
+    if (!wizardBackupJson.trim()) {
+      setWizardError(t.auth.missingBackupErr);
+      return;
+    }
+    if (!wizardPassInput) {
+      setWizardError(t.auth.passphraseTooShort);
+      return;
+    }
+    if (previewMode) {
+      const now = Math.floor(Date.now() / 1000);
+      setPreviewStore((prev) => ({
+        ...prev,
+        [backupWizardVault.variant]: prev[backupWizardVault.variant].map((v) => ({
+          ...v,
+          info: {
+            ...v.info,
+            localBackupExportedAt: now,
+            addressUnlocked: true,
+          },
+        })),
+      }));
+      setBackupWizardVault(null);
+      setNotice({ kind: "ok", text: t.guard.localBackupVerifiedOk });
+      return;
+    }
+    try {
+      setBusyAction(t.auth.importingBusy);
+      const snap = await invoke<WalletSnapshot>("confirm_local_backup_verified", {
+        backupJson: wizardBackupJson,
+        passphrase: wizardPassInput,
+      });
+      setWallet(snap);
+      if (activeDeployment && client) {
+        await syncChain(snap, activeDeployment, client, feePayerPrivKey).catch(() => {});
+      }
+      setBackupWizardVault(null);
+      setWizardBackupJson("");
+      setWizardPassInput("");
+      setNotice({ kind: "ok", text: t.guard.localBackupVerifiedOk });
+    } catch (err) {
+      setWizardError(String(err instanceof Error ? err.message : err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConfirmDiskOnlyWizard = async () => {
+    if (!backupWizardVault || busyAction) return;
+    setWizardError(null);
+    if (wizardDiskOnlyPhrase.trim().toUpperCase() !== "DISK ONLY") {
+      setWizardError('Please type "DISK ONLY" to confirm.');
+      return;
+    }
+    if (previewMode) {
+      const { variant, index } = backupWizardVault;
+      setPreviewStore((prev) => ({
+        ...prev,
+        [variant]: prev[variant].map((v) =>
+          v.info.index === index
+            ? {
+                ...v,
+                info: {
+                  ...v.info,
+                  guardBackupVerified: false,
+                  unbackedRiskAcknowledged: true,
+                  addressUnlocked: true,
+                  backupConfirmed: false,
+                },
+              }
+            : v,
+        ),
+      }));
+      setBackupWizardVault(null);
+      setWizardDiskOnlyPhrase("");
+      setNotice({ kind: "ok", text: t.guard.diskOnlyUnlockedOk(index) });
+      return;
+    }
+    try {
+      const { variant, index } = backupWizardVault;
+      setBusyAction(t.messages.syncingChain);
+      const snap = await invoke<WalletSnapshot>("acknowledge_unbacked_vault_risk", {
+        variant,
+        index,
+        confirmationPhrase: wizardDiskOnlyPhrase.trim(),
+      });
+      setWallet(snap);
+      if (activeDeployment && client) {
+        await syncChain(snap, activeDeployment, client, feePayerPrivKey).catch(() => {});
+      }
+      setBackupWizardVault(null);
+      setWizardDiskOnlyPhrase("");
+      setNotice({ kind: "ok", text: t.guard.diskOnlyUnlockedOk(index) });
+    } catch (err) {
+      setWizardError(String(err instanceof Error ? err.message : err));
     } finally {
       setBusyAction(null);
     }
@@ -1007,6 +1168,12 @@ export function App() {
 
   const handleStartPairing = async () => {
     if (busyAction) return;
+    if (!previewMode && (guardStatus?.paired || guardStatus?.needsResync)) {
+      setRepairPassInput("");
+      setRepairPassError(null);
+      setRepairPassModalOpen(true);
+      return;
+    }
     setGuardCodeInput("");
     setGuardModalError(null);
     setBusyAction(t.guard.preparingGuardQr);
@@ -1017,10 +1184,32 @@ export function App() {
         setGuardModal({ kind: "pair", session });
         return;
       }
-      const session = await invoke<GuardQrSession>("begin_guard_pairing");
+      const session = await invoke<GuardQrSession>("begin_guard_pairing", {
+        passphrase: null,
+      });
       setGuardModal({ kind: "pair", session });
     } catch (err) {
       setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConfirmRepairPassphrase = async () => {
+    if (busyAction || !repairPassInput) return;
+    setRepairPassError(null);
+    setBusyAction(t.guard.preparingGuardQr);
+    try {
+      const session = await invoke<GuardQrSession>("begin_guard_pairing", {
+        passphrase: repairPassInput,
+      });
+      setRepairPassModalOpen(false);
+      setRepairPassInput("");
+      setGuardCodeInput("");
+      setGuardModalError(null);
+      setGuardModal({ kind: "pair", session });
+    } catch (err) {
+      setRepairPassError(String(err instanceof Error ? err.message : err));
     } finally {
       setBusyAction(null);
     }
@@ -1290,7 +1479,7 @@ export function App() {
       const session = await invoke<GuardQrSession>("reset_guard_for_lost_phone", {
         passphrase: lostPhonePass,
         confirmedPrimary: lostPhoneConfirmed,
-        syncedTipBlock: lostPhoneSyncedTip,
+        rpcUrl: activeDeployment?.rpcUrl ?? null,
       });
       await refreshGuardStatus();
       setLostPhoneModalOpen(false);
@@ -1508,6 +1697,10 @@ export function App() {
   };
 
   const handleCreateVault = async () => {
+    if (selectedVariant === "wots-plus") {
+      setNotice({ kind: "err", text: t.settings.v1CreateDisabledHint });
+      return;
+    }
     if (previewMode) {
       if (previewGuard.recoveryPending) {
         setNotice({ kind: "err", text: t.guard.recoveryBanner });
@@ -1535,7 +1728,9 @@ export function App() {
           pkRootHex: "0xa7e5c0139b4f218c6e0d33a18f2b9c71",
           pubSeedHex: "0x3c91a47d2f0e8815b4c2619e08d37f12",
           hasSecretKey: true,
-          backupConfirmed: !previewGuard.paired,
+          backupConfirmed: false,
+          guardBackupVerified: false,
+          addressUnlocked: false,
           burnRecord: null,
         },
         address: `ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287qpreview${nextIdx}k3j3s7ke3xuypyyss29zymv0`,
@@ -1575,6 +1770,7 @@ export function App() {
       setBusyAction(t.messages.creatingVault);
       const snap = await invoke<WalletSnapshot>("create_next_vault", {
         variant: selectedVariant,
+        allowLegacyV1: false,
       });
       setWallet(snap);
       const newest = snap.vaults[snap.vaults.length - 1];
@@ -1583,11 +1779,96 @@ export function App() {
       await syncChain(snap, activeDeployment, client, feePayerPrivKey);
       await refreshGuardStatus();
       setNotice({ kind: "ok", text: t.messages.createdVaultOk(newest.index) });
-      if (newest.backupConfirmed === false) {
-        await handleOpenBackupQr(selectedVariant, newest.index);
+      if (!isVaultAddressUnlocked(newest)) {
+        await handleOpenBackupQr(selectedVariant, newest.index, newest);
       }
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVaultRelay = async () => {
+    if (!selectedVault) return;
+    const candidate = vaultViews.find(
+      (v) =>
+        v.variant === "wots-c" &&
+        v.index !== selectedVault.index &&
+        !v.burnRecord &&
+        v.chainStatus.lifecycle === "UNUSED" &&
+        isVaultAddressUnlocked(v),
+    );
+    if (candidate) {
+      setDestAddress(candidate.address);
+      setSendError(null);
+      return;
+    }
+    if (previewMode) {
+      const list = previewStore["wots-c"] ?? [];
+      const fallback = list.find(
+        (v) =>
+          v.info.index !== selectedVault.index &&
+          !v.info.burnRecord &&
+          v.chainStatus.lifecycle === "UNUSED" &&
+          isVaultAddressUnlocked(v.info),
+      );
+      if (fallback) {
+        setDestAddress(fallback.address);
+        return;
+      }
+      const nextIdx = list.length;
+      const addr = `ckt1qrlr93daetaet5lnzj3c2mk6pjdqchqakeutv6gcc7r5keuxjk287qrelay${nextIdx}k3j3s7ke3xuypyyss29zymv0`;
+      setPreviewStore((prev) => ({
+        ...prev,
+        "wots-c": [
+          ...prev["wots-c"],
+          {
+            info: {
+              index: nextIdx,
+              variant: "wots-c",
+              lockArgsHex: `0x${nextIdx.toString(16).padStart(2, "0")}${"9a".repeat(31)}`,
+              pkRootHex: `0x${"ab".repeat(16)}`,
+              pubSeedHex: `0x${"cd".repeat(16)}`,
+              hasSecretKey: true,
+              backupConfirmed: true,
+              addressUnlocked: true,
+              burnRecord: null,
+            },
+            address: addr,
+            chainStatus: {
+              lifecycle: "UNUSED",
+              balanceShannons: 0n,
+              liveCellCount: 0,
+              historyTxHashes: [],
+            },
+            txStatus: "unknown",
+          },
+        ],
+      }));
+      setDestAddress(addr);
+      setNotice({ kind: "ok", text: t.send.vaultRelayCreated(nextIdx) });
+      return;
+    }
+    if (!activeDeployment || !client) return;
+    try {
+      setBusyAction(t.messages.creatingVault);
+      const snap = await invoke<WalletSnapshot>("create_next_vault", {
+        variant: "wots-c",
+        allowLegacyV1: false,
+      });
+      setWallet(snap);
+      await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+      const newest = snap.vaults[snap.vaults.length - 1];
+      const lockScript = buildVaultLockScript(newest.lockArgsHex, activeDeployment);
+      const addr = vaultLockToAddress(lockScript, client);
+      setDestAddress(addr);
+      setNotice({ kind: "ok", text: t.send.vaultRelayCreated(newest.index) });
+      if (!isVaultAddressUnlocked(newest)) {
+        await handleOpenBackupQr("wots-c", newest.index, newest);
+      }
+    } catch (err) {
+      reportSendError(String(err));
     } finally {
       setBusyAction(null);
     }
@@ -1606,6 +1887,17 @@ export function App() {
     setNotice({ kind: "err", text });
   };
 
+  const resolveAllFeeRateParam = (): number | null => {
+    if (allFeeTier === "custom") {
+      const n = Number.parseInt(allCustomFeeRate.trim(), 10);
+      return Number.isFinite(n) && n >= 1000 ? n : null;
+    }
+    if (!feePolicyHint) return null;
+    if (allFeeTier === "low") return feePolicyHint.lowShPerKb;
+    if (allFeeTier === "high") return feePolicyHint.highShPerKb;
+    return feePolicyHint.normalShPerKb;
+  };
+
   const handlePrepareSendStep = async () => {
     if (!selectedVault || !activeDeployment) return;
     setSendError(null);
@@ -1613,7 +1905,7 @@ export function App() {
       reportSendError(t.messages.enterDestErr);
       return;
     }
-    if (selectedVault.backupConfirmed === false) {
+    if (!isVaultAddressUnlocked(selectedVault)) {
       reportSendError(t.guard.pendingBackupBanner(selectedVault.index));
       return;
     }
@@ -1640,10 +1932,35 @@ export function App() {
       return;
     }
 
+    if (sighashMode === "all" && allFeeTier === "custom") {
+      const customN = Number.parseInt(allCustomFeeRate.trim(), 10);
+      if (!Number.isFinite(customN) || customN < 1000) {
+        reportSendError(t.messages.minInitFeeErr);
+        return;
+      }
+    }
+
     if (previewMode) {
       const digest = buildPreviewDigest(selectedVault.index, sighashMode);
       const total = selectedVault.chainStatus.balanceShannons;
-      const fee = sighashMode === "partial" ? 0n : 116_400n;
+      const previewPolicy: NodeFeePolicy = {
+        minFeeRateShPerKb: 1000,
+        minRbfRateShPerKb: 1000,
+        lowShPerKb: 1000,
+        normalShPerKb: 2000,
+        highShPerKb: 5000,
+        source: "preview",
+      };
+      const allRate =
+        allFeeTier === "low"
+          ? previewPolicy.lowShPerKb
+          : allFeeTier === "high"
+            ? previewPolicy.highShPerKb
+            : allFeeTier === "custom"
+              ? Math.max(1000, Number.parseInt(allCustomFeeRate.trim(), 10) || 2000)
+              : previewPolicy.normalShPerKb;
+      const fee =
+        sighashMode === "partial" ? 0n : BigInt(Math.ceil((582 * allRate) / 1000));
       const out = total - fee;
       const rate = parsedFeeRate ?? 1_000n;
       const estSize = estimatePartialSponsoredTxSizeBytes({
@@ -1652,6 +1969,44 @@ export function App() {
       });
       const initFee =
         sighashMode === "partial" ? (BigInt(estSize) * rate + 999n) / 1_000n : fee;
+      const destLower = destAddress.trim().toLowerCase();
+      const destIsPq = [
+        ...(previewStore["wots-c"] ?? []),
+        ...(previewStore["wots-plus"] ?? []),
+      ].some((v) => v.address.toLowerCase() === destLower);
+      const dual = buildPreviewDualInspection(digest, sighashMode === "partial", 1389);
+      const partialInputs =
+        sighashMode === "partial"
+          ? [
+              {
+                txHash:
+                  "0x14f579c08fc022942956d53fe2b8a1c29a49e3f596c5bcaabe353013ac1a2143",
+                index: 0,
+                capacityShannons: total.toString(),
+                outputDataHex: "0x",
+              },
+            ]
+          : [];
+      setFeePolicyHint(previewPolicy);
+      setPreparedQuote({
+        variant: selectedVariant,
+        index: selectedVault.index,
+        lockArgsHex: selectedVault.lockArgsHex,
+        sighashMode,
+        destination: destAddress.trim(),
+        destinationIsPqVault: destIsPq,
+        totalInputShannons: total.toString(),
+        outputShannons: out.toString(),
+        feeShannons: Number(fee),
+        feeRateShPerKb: sighashMode === "all" ? allRate : Number(rate),
+        sizeInBlockBytes: sighashMode === "all" ? 582 : estSize,
+        txHash: digest,
+        messageDigestHex: digest,
+        unsignedTxBytesHex: "0x",
+        partialInputs,
+        feePolicy: previewPolicy,
+        dualInspection: dual,
+      });
       setPartialFeeQuote(
         sighashMode === "partial"
           ? { feeShannons: initFee, feeRateShannonsPerKb: rate, sizeBytes: estSize }
@@ -1665,20 +2020,9 @@ export function App() {
         feeShannons: fee,
         outputShannons: out,
         groupIndices: [0],
-        partialInputs:
-          sighashMode === "partial"
-            ? [
-                {
-                  txHash:
-                    "0x14f579c08fc022942956d53fe2b8a1c29a49e3f596c5bcaabe353013ac1a2143",
-                  index: 0,
-                  capacityShannons: total.toString(),
-                  outputDataHex: "0x",
-                },
-              ]
-            : [],
+        partialInputs,
       });
-      setDualInspection(buildPreviewDualInspection(digest, sighashMode === "partial", 1389));
+      setDualInspection(dual);
       setSendApproveCode("");
       if (previewGuard.paired) {
         const approveSession = await previewBuildApproveQr(
@@ -1701,58 +2045,71 @@ export function App() {
     if (!client) return;
     try {
       setBusyAction(t.messages.preparingTx);
-      const prep = await prepareSweepTx(
-        client,
-        activeDeployment,
-        selectedVault.liveCells,
-        destAddress,
-        sighashMode,
-      );
-      const dual = await invoke<DualChainInspection>("inspect_dual_chains", {
+      const requestedFeeRate =
+        sighashMode === "partial"
+          ? Number(parsedFeeRate ?? 1_000n)
+          : resolveAllFeeRateParam();
+      const quote = await invoke<PreparedSweepQuote>("prepare_vault_sweep_tx", {
         variant: selectedVariant,
         index: selectedVault.index,
-        messageDigestHex: prep.messageDigestHex,
-        partial: sighashMode === "partial",
+        destination: destAddress.trim(),
+        sighashMode,
+        feeRateShPerKb: requestedFeeRate,
+        network: activeDeployment.network,
+        rpcUrl: activeDeployment.rpcUrl,
+        scriptId: scriptIdOfDeployment(activeDeployment),
       });
-      let quoteFeeShannons = prep.feeShannons;
+      setFeePolicyHint(quote.feePolicy);
+      setPreparedQuote(quote);
+
+      let quoteFeeShannons = BigInt(quote.feeShannons);
       if (sighashMode === "partial") {
-        const quote = await planSponsoredPartialTx(client, {
+        const sponsorQuote = await planSponsoredPartialTx(client, {
           deployment: activeDeployment,
-          partialInputs: prep.partialInputs,
+          partialInputs: quote.partialInputs,
           destinationAddress: destAddress.trim(),
-          outputShannons: prep.outputShannons,
+          outputShannons: BigInt(quote.outputShannons),
           frozenWitnessLockHex: `0x01${"00".repeat(selectedVariant === "wots-c" ? 292 : 2176)}`,
           sponsorPrivKeyHex: feePayerPrivKey.trim(),
           fee: { feeRateShannonsPerKb: parsedFeeRate ?? 1_000n },
         });
-        quoteFeeShannons = quote.feeShannons;
+        quoteFeeShannons = sponsorQuote.feeShannons;
         setPartialFeeQuote({
-          feeShannons: quote.feeShannons,
-          feeRateShannonsPerKb: quote.effectiveFeeRateShannonsPerKb,
-          sizeBytes: quote.sizeBytes,
+          feeShannons: sponsorQuote.feeShannons,
+          feeRateShannonsPerKb: sponsorQuote.effectiveFeeRateShannonsPerKb,
+          sizeBytes: sponsorQuote.sizeBytes,
         });
       } else {
         setPartialFeeQuote(null);
       }
       setSendApproveCode("");
       if (guardStatus?.paired) {
-        const feeForQr = quoteFeeShannons.toString();
         const approveSession = await invoke<GuardQrSession>("get_sign_approval_qr", {
           variant: selectedVariant,
           index: selectedVault.index,
-          sighashDigestHex: prep.messageDigestHex,
-          sighashMode: prep.sighashMode,
           destination: destAddress.trim(),
-          amountShannons: prep.outputShannons.toString(),
-          feeShannons: feeForQr,
-          scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
+          sighashMode: quote.sighashMode,
+          rpcUrl: activeDeployment.rpcUrl,
+          network: activeDeployment.network,
+          feeRateShPerKb: requestedFeeRate,
+          expectedFeeShannons: quoteFeeShannons.toString(),
+          scriptId: scriptIdOfDeployment(activeDeployment),
         });
         setSendApproveSession(approveSession);
       } else {
         setSendApproveSession(null);
       }
-      setPrepared(prep);
-      setDualInspection(dual);
+      setPrepared({
+        tx: {} as ccc.Transaction,
+        txHash: quote.txHash,
+        messageDigestHex: quote.messageDigestHex,
+        sighashMode: quote.sighashMode,
+        feeShannons: BigInt(quote.feeShannons),
+        outputShannons: BigInt(quote.outputShannons),
+        groupIndices: quote.partialInputs.map((_, i) => i),
+        partialInputs: quote.partialInputs,
+      });
+      setDualInspection(quote.dualInspection);
       setSendStep("confirm");
     } catch (err) {
       reportSendError(String(err));
@@ -1873,7 +2230,7 @@ export function App() {
       return;
     }
 
-    if (!client) return;
+    if (!client || !preparedQuote) return;
 
     let keyAlreadyBurned = false;
     try {
@@ -1894,72 +2251,65 @@ export function App() {
         return;
       }
 
+      let sponsorSignedTxBytesHex: string | null = null;
       if (prepared.sighashMode === "partial" && plannedInitFee !== null) {
-        // Re-check uncached coin selection & fee BEFORE burning the one-time WOTS key.
-        const freshPlan = await planSponsoredPartialTx(client, {
+        // Build & Sponsor-sign tx with dummy placeholder witness BEFORE calling Rust precheck/burn.
+        const dummySigned = await signSponsoredPartialWithDummyWitness(client, {
           deployment: activeDeployment,
-          partialInputs: prepared.partialInputs,
+          partialInputs: preparedQuote.partialInputs,
           destinationAddress: destAddress.trim(),
-          outputShannons: prepared.outputShannons,
+          outputShannons: BigInt(preparedQuote.outputShannons),
           frozenWitnessLockHex: `0x01${"00".repeat(selectedVariant === "wots-c" ? 292 : 2176)}`,
           sponsorPrivKeyHex: feePayerPrivKey.trim(),
           fee: { feeRateShannonsPerKb: feeRateBigInt },
         });
         try {
-          assertApprovedPartialFeeUnchanged(plannedInitFee, freshPlan.feeShannons);
+          assertApprovedPartialFeeUnchanged(plannedInitFee, dummySigned.plan.feeShannons);
         } catch {
           setPartialFeeQuote(null);
           setSendStep("form");
           reportSendError(
             t.messages.partialFeeChangedErr(
               plannedInitFee.toLocaleString(),
-              freshPlan.feeShannons.toLocaleString(),
+              dummySigned.plan.feeShannons.toLocaleString(),
             ),
           );
           return;
         }
+        sponsorSignedTxBytesHex = dummySigned.signedTxBytesHex;
       }
 
-      const preparedTxJson =
-        prepared.sighashMode === "partial"
-          ? JSON.stringify({
-              mode: "partial",
-              partialInputs: prepared.partialInputs,
-              destination: destAddress.trim(),
-              outputShannons: prepared.outputShannons.toString(),
-              feeShannons: (plannedInitFee ?? 0n).toString(),
-            })
-          : serializePreparedAllTx(prepared);
-
+      // Rust rebuilds/verifies invariants, signs in RAM, runs `estimate_cycles` + `test_tx_pool_accept`
+      // BEFORE wiping `sk_seed`, and atomically commits `signedTxBytesHex`!
       setBusyAction(t.messages.signingAndBurning(selectedVault.index));
-      const signRes = await invoke<SignVaultResult>("sign_vault_tx", {
+      const signRes = await invoke<SignVaultResult>("sign_and_precheck_vault_tx", {
         variant: selectedVariant,
-        sighashMode: prepared.sighashMode,
         index: selectedVault.index,
-        messageDigestHex: prepared.messageDigestHex,
-        txHash: prepared.txHash,
         destination: destAddress.trim(),
-        partialInputs: prepared.partialInputs,
-        partialOutputShannons:
-          prepared.sighashMode === "partial" ? prepared.outputShannons.toString() : null,
-        feeShannons:
-          prepared.sighashMode === "partial" ? Number(plannedInitFee) : Number(prepared.feeShannons),
+        sighashMode: prepared.sighashMode,
+        feeRateShPerKb:
+          prepared.sighashMode === "partial"
+            ? Number(feeRateBigInt)
+            : preparedQuote.feeRateShPerKb,
+        expectedMessageDigestHex: preparedQuote.messageDigestHex,
+        expectedOutputShannons: preparedQuote.outputShannons,
+        expectedFeeShannons:
+          prepared.sighashMode === "partial"
+            ? Number(plannedInitFee ?? 0n)
+            : preparedQuote.feeShannons,
+        sponsorSignedTxBytesHex,
+        approvalSessionId: sendApproveSession?.sessionId ?? null,
         guardApprovalCode: guardStatus?.paired ? normalizeGuardCodeInput(sendApproveCode) : null,
-        preparedTxJson,
-        scriptId: activeDeployment ? scriptIdOfDeployment(activeDeployment) : null,
+        network: activeDeployment.network,
+        rpcUrl: activeDeployment.rpcUrl,
+        scriptId: scriptIdOfDeployment(activeDeployment),
       });
       keyAlreadyBurned = true;
 
-      const persistSignedBeforeSend = async (signedTxBytesHex: string) => {
-        await invoke("update_burn_receipt", {
-          variant: selectedVariant,
-          index: selectedVault.index,
-          txHash: signRes.burnRecord.txHash,
-          feeShannons: Number(prepared.feeShannons || plannedInitFee || 0n),
-          incrementBump: false,
-          signedTxBytesHex,
-        });
-      };
+      const finalSignedHex = signRes.signedTxBytesHex ?? signRes.burnRecord.signedTxBytesHex;
+      if (!finalSignedHex) {
+        throw new Error("Backend returned burn record without signedTxBytesHex");
+      }
 
       const recordAndCheckChain = async (
         txHash: string,
@@ -2017,6 +2367,7 @@ export function App() {
         await refreshGuardStatus();
         setBurnedTxStatus(uiTxStatusForBurn(checked));
         setPrepared(null);
+        setPreparedQuote(null);
         setSendApproveSession(null);
         setSendApproveCode("");
         setActiveSheet("none");
@@ -2035,72 +2386,33 @@ export function App() {
         }
       };
 
-      if (prepared.sighashMode === "partial") {
-        setBusyAction(t.messages.broadcastingPartial);
-        try {
-          // PR #10: preserves approved fee, uncached tx-pool precheck, and conflict-safe sponsor selection.
-          const res = await broadcastSponsoredPartialTx(
-            client,
-            {
-              deployment: activeDeployment,
-              partialInputs: prepared.partialInputs,
-              destinationAddress: destAddress.trim(),
-              outputShannons: prepared.outputShannons,
-              frozenWitnessLockHex: signRes.witnessLockHex,
-              sponsorPrivKeyHex: feePayerPrivKey.trim(),
-              fee: {
-                targetFeeShannons: plannedInitFee ?? undefined,
-                feeRateShannonsPerKb: feeRateBigInt,
-              },
-            },
-            { beforeSend: persistSignedBeforeSend },
-          );
-          const checked = await recordAndCheckChain(
-            res.txHash,
-            res.cycles,
-            Number(res.feeShannons),
-            "pending",
-          );
-          await finishAfterSend(checked, res.txHash, res.cycles);
-        } catch (sendErr) {
-          await invoke("update_burn_receipt", {
-            variant: selectedVariant,
-            index: selectedVault.index,
-            txHash: signRes.burnRecord.txHash,
-            incrementBump: false,
-            broadcastOutcome: "rpc_error",
-          }).catch(() => {});
-          throw sendErr;
-        }
-      } else {
-        setBusyAction(t.messages.waitingCommit);
-        const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
-        try {
-          const { txHash, cycles, status } = await finalizeAndBroadcastSweep(
-            client,
-            prepared,
-            signRes.witnessLockHex,
-            true,
-            timeoutMs,
-            { beforeSend: persistSignedBeforeSend },
-          );
-          const checked = await recordAndCheckChain(
-            txHash,
-            cycles,
-            Number(prepared.feeShannons),
-            status,
-          );
-          await finishAfterSend(checked, txHash, cycles);
-        } catch (sendErr) {
-          await invoke("update_burn_receipt", {
-            variant: selectedVariant,
-            index: selectedVault.index,
-            txHash: signRes.burnRecord.txHash,
-            incrementBump: false,
-            broadcastOutcome: "rpc_error",
-          }).catch(() => {});
-          throw sendErr;
-        }
+      const isPartial = prepared.sighashMode === "partial";
+      setBusyAction(isPartial ? t.messages.broadcastingPartial : t.messages.waitingCommit);
+      const timeoutMs = activeDeployment.network === "testnet" ? 180_000 : 30_000;
+      try {
+        const broadcastRes = await broadcastFrozenSignedTxHex(
+          client,
+          finalSignedHex,
+          !isPartial,
+          timeoutMs,
+        );
+        const effCycles = broadcastRes.cycles ?? signRes.cycles ?? signRes.burnRecord.cycles ?? null;
+        const checked = await recordAndCheckChain(
+          broadcastRes.txHash,
+          effCycles,
+          isPartial ? Number(plannedInitFee ?? 0n) : preparedQuote.feeShannons,
+          isPartial ? "pending" : broadcastRes.status,
+        );
+        await finishAfterSend(checked, broadcastRes.txHash, effCycles);
+      } catch (sendErr) {
+        await invoke("update_burn_receipt", {
+          variant: selectedVariant,
+          index: selectedVault.index,
+          txHash: signRes.burnRecord.txHash,
+          incrementBump: false,
+          broadcastOutcome: "rpc_error",
+        }).catch(() => {});
+        throw sendErr;
       }
     } catch (err) {
       const freshStatus = await invoke<KeystoreStatus>("get_keystore_status").catch(() => null);
@@ -2279,8 +2591,13 @@ export function App() {
   };
 
   const handleCreateKeystore = async () => {
-    if (authPassphrase.length < 8) {
+    if (authPassphrase.length < 12) {
       setNotice({ kind: "err", text: t.auth.passphraseTooShort });
+      return;
+    }
+    const passErr = validateNewPassphraseClient(authPassphrase);
+    if (passErr) {
+      setNotice({ kind: "err", text: passErr });
       return;
     }
     if (authPassphrase !== authConfirmPass) {
@@ -2457,8 +2774,13 @@ export function App() {
 
   const handleChangePassphrase = async () => {
     if (previewMode) return;
-    if (newPassInput.length < 8) {
+    if (newPassInput.length < 12) {
       setNotice({ kind: "err", text: t.auth.passphraseTooShort });
+      return;
+    }
+    const passErr = validateNewPassphraseClient(newPassInput);
+    if (passErr) {
+      setNotice({ kind: "err", text: passErr });
       return;
     }
     if (newPassInput !== confirmNewPassInput) {
@@ -2670,6 +2992,35 @@ export function App() {
                       onChange={(e) => setAuthPassphrase(e.target.value)}
                       autoFocus
                     />
+                    {(() => {
+                      const s = estimatePassphraseStrength(authPassphrase);
+                      if (s.level === "empty") return null;
+                      const label =
+                        s.level === "pq"
+                          ? t.auth.strengthPq
+                          : s.level === "strong"
+                            ? t.auth.strengthStrong
+                            : s.level === "fair"
+                              ? t.auth.strengthFair
+                              : t.auth.strengthWeak;
+                      return (
+                        <div className="woov-strength-wrap" data-testid="create-pass-strength">
+                          <div className="woov-strength-track">
+                            <div
+                              className={`woov-strength-fill woov-strength-${s.level}`}
+                              style={{ width: `${s.score}%` }}
+                            />
+                          </div>
+                          <div className="woov-strength-meta">
+                            <span>
+                              {t.auth.strengthLabel}: <strong>{label}</strong> (~{s.entropyBits} bits)
+                            </span>
+                            <span>{t.auth.passphraseLengthCount(s.length)}</span>
+                          </div>
+                          {s.error && <span className="woov-strength-err">{s.error}</span>}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="ok-field">
                     <div className="ok-label-row">
@@ -2710,12 +3061,12 @@ export function App() {
                   </div>
                   <div className="ok-field">
                     <div className="ok-label-row">
-                      <span>{t.auth.passphraseLabel}</span>
+                      <span>{t.auth.unlockPassphraseLabel}</span>
                     </div>
                     <input
                       className="ok-input"
                       type="password"
-                      placeholder={t.auth.passphrasePlaceholder}
+                      placeholder={t.auth.unlockPassphraseLabel}
                       value={authPassphrase}
                       onChange={(e) => setAuthPassphrase(e.target.value)}
                       autoFocus
@@ -2883,8 +3234,12 @@ export function App() {
               type="button"
               className="ok-icon-btn"
               onClick={handleCreateVault}
-              disabled={!!busyAction}
-              title={t.nav.createVaultAria}
+              disabled={!!busyAction || selectedVariant === "wots-plus"}
+              title={
+                selectedVariant === "wots-plus"
+                  ? t.settings.v1CreateDisabledHint
+                  : t.nav.createVaultAria
+              }
               aria-label={t.nav.createVaultAria}
             >
               <Plus size={14} strokeWidth={2.2} />
@@ -2898,7 +3253,7 @@ export function App() {
                 : v.index === selectedVault?.index
                   ? burnedTxStatus
                   : undefined;
-              const isPendingBackup = v.backupConfirmed === false && !v.burnRecord;
+              const isPendingBackup = !isVaultAddressUnlocked(v) && !v.burnRecord;
               const isPending =
                 isPendingBackup ||
                 (v.burnRecord && !isBurnConfirmedOnChain(v.burnRecord)) ||
@@ -2928,7 +3283,7 @@ export function App() {
                   </span>
                   <span className="ok-vault-bal num-tabular">
                     {isPendingBackup
-                      ? t.badge.pendingBackup
+                      ? t.badge.backupRequired
                       : `${formatCkb(v.chainStatus.balanceShannons)} CKB`}
                   </span>
                 </button>
@@ -3074,17 +3429,18 @@ export function App() {
                   <div className="ok-hero-meta">
                     <div className="ok-account-line">
                       <span className="ok-account-title">{t.hero.vaultName(selectedVault.index)}</span>
-                      {selectedVault.backupConfirmed === false && !selectedVault.burnRecord ? (
+                      {!isVaultAddressUnlocked(selectedVault) && !selectedVault.burnRecord ? (
                         <button
                           type="button"
                           className="ok-addr-pill"
+                          data-testid="hero-backup-gate-btn"
                           onClick={() =>
-                            void handleOpenBackupQr(selectedVault.variant, selectedVault.index)
+                            void handleOpenBackupQr(selectedVault.variant, selectedVault.index, selectedVault)
                           }
                           title={t.guard.receiveLockedHint}
                         >
                           <Lock size={12} />
-                          <span>{t.badge.pendingBackup}</span>
+                          <span>{t.badge.backupRequired}</span>
                         </button>
                       ) : (
                         <button
@@ -3113,8 +3469,24 @@ export function App() {
                           {t.badge.guardPaired}
                         </span>
                       )}
-                      {selectedVault.backupConfirmed === false && !selectedVault.burnRecord && (
-                        <span className="ok-badge ok-badge-pending">{t.badge.pendingBackup}</span>
+                      {!selectedVault.burnRecord && (
+                        selectedVault.guardBackupVerified ? (
+                          <span className="ok-badge ok-badge-funded" data-testid="vault-backup-badge">
+                            {t.badge.guardBackedUp}
+                          </span>
+                        ) : selectedVault.localBackupExportedAt ? (
+                          <span className="ok-badge ok-badge-teal" data-testid="vault-backup-badge">
+                            {t.badge.localBackupVerified}
+                          </span>
+                        ) : selectedVault.unbackedRiskAcknowledged ? (
+                          <span className="ok-badge ok-badge-pending" data-testid="vault-backup-badge">
+                            {t.badge.diskOnlyUnbacked}
+                          </span>
+                        ) : !isVaultAddressUnlocked(selectedVault) ? (
+                          <span className="ok-badge ok-badge-pending" data-testid="vault-backup-badge">
+                            {t.badge.backupRequired}
+                          </span>
+                        ) : null
                       )}
                       {!selectedVault.hasSecretKey && (
                         <span className="ok-badge ok-badge-burned">{t.badge.keyErased}</span>
@@ -3122,14 +3494,30 @@ export function App() {
                     </div>
                   </div>
 
-                  {selectedVault.backupConfirmed === false && !selectedVault.burnRecord && (
+                  {(selectedVault.burnRecord !== null || !selectedVault.hasSecretKey) &&
+                    selectedVault.chainStatus.balanceShannons > 0n && (
+                      <div
+                        className="ok-danger-strip"
+                        role="alert"
+                        data-testid="burned-late-deposit-alert"
+                      >
+                        <ShieldAlert size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>
+                          {t.send.lateDepositAlert(
+                            formatCkb(selectedVault.chainStatus.balanceShannons),
+                          )}
+                        </span>
+                      </div>
+                    )}
+
+                  {!isVaultAddressUnlocked(selectedVault) && !selectedVault.burnRecord && (
                     <div className="ok-inline-info">
                       <span>{t.guard.pendingBackupBanner(selectedVault.index)}</span>
                       <button
                         type="button"
                         className="ok-btn ok-btn-sm ok-btn-amber"
                         onClick={() =>
-                          void handleOpenBackupQr(selectedVault.variant, selectedVault.index)
+                          void handleOpenBackupQr(selectedVault.variant, selectedVault.index, selectedVault)
                         }
                       >
                         <Smartphone size={13} />
@@ -3195,10 +3583,12 @@ export function App() {
                     <button
                       type="button"
                       className="ok-btn ok-btn-primary"
+                      data-testid="hero-send-btn"
                       disabled={
                         selectedVault.chainStatus.lifecycle !== "FUNDED" ||
+                        !selectedVault.hasSecretKey ||
                         !!selectedVault.burnRecord ||
-                        selectedVault.backupConfirmed === false ||
+                        !isVaultAddressUnlocked(selectedVault) ||
                         guardStatus?.recoveryPending ||
                         guardStatus?.needsHandover ||
                         guardStatus?.needsResync ||
@@ -3206,6 +3596,7 @@ export function App() {
                       }
                       onClick={() => {
                         setPrepared(null);
+                        setPreparedQuote(null);
                         setSendApproveSession(null);
                         setSendApproveCode("");
                         setSendError(null);
@@ -3222,20 +3613,20 @@ export function App() {
                       className="ok-btn ok-btn-secondary"
                       disabled={selectedVault.chainStatus.lifecycle === "BURNED" || !!selectedVault.burnRecord || !!busyAction}
                       onClick={() => {
-                        if (selectedVault.backupConfirmed === false && !selectedVault.burnRecord) {
-                          void handleOpenBackupQr(selectedVault.variant, selectedVault.index);
+                        if (!isVaultAddressUnlocked(selectedVault) && !selectedVault.burnRecord) {
+                          void handleOpenBackupQr(selectedVault.variant, selectedVault.index, selectedVault);
                         } else {
                           setActiveSheet("receive");
                         }
                       }}
                     >
-                      {selectedVault.backupConfirmed === false && !selectedVault.burnRecord ? (
+                      {!isVaultAddressUnlocked(selectedVault) && !selectedVault.burnRecord ? (
                         <Lock size={14} strokeWidth={2.1} />
                       ) : (
                         <ArrowDownLeft size={15} strokeWidth={2.1} />
                       )}
                       <span>
-                        {selectedVault.backupConfirmed === false && !selectedVault.burnRecord
+                        {!isVaultAddressUnlocked(selectedVault) && !selectedVault.burnRecord
                           ? t.guard.completeBackupBtn
                           : t.hero.receive}
                       </span>
@@ -3360,7 +3751,7 @@ export function App() {
                           <div>
                             <div className="ok-row-title">{t.home.noAssetsTitle}</div>
                             <div className="ok-row-sub">
-                              {selectedVault.backupConfirmed === false
+                              {!isVaultAddressUnlocked(selectedVault)
                                 ? t.guard.receiveLockedHint
                                 : t.home.noAssetsSub}
                             </div>
@@ -3370,14 +3761,14 @@ export function App() {
                           type="button"
                           className="ok-btn ok-btn-sm ok-btn-secondary"
                           onClick={() => {
-                            if (selectedVault.backupConfirmed === false) {
-                              void handleOpenBackupQr(selectedVault.variant, selectedVault.index);
+                            if (!isVaultAddressUnlocked(selectedVault)) {
+                              void handleOpenBackupQr(selectedVault.variant, selectedVault.index, selectedVault);
                             } else {
                               setActiveSheet("receive");
                             }
                           }}
                         >
-                          {selectedVault.backupConfirmed === false
+                          {!isVaultAddressUnlocked(selectedVault)
                             ? t.guard.completeBackupBtn
                             : t.home.getReceiveAddr}
                         </button>
@@ -3470,7 +3861,7 @@ export function App() {
                 {homeTab === "vaults" && (
                   <div className="ok-list">
                     {vaultViews.map((v) => {
-                      const isPendingBackup = v.backupConfirmed === false && !v.burnRecord;
+                      const isPendingBackup = !isVaultAddressUnlocked(v) && !v.burnRecord;
                       return (
                         <div
                           key={`${v.variant}-${v.index}`}
@@ -3499,7 +3890,7 @@ export function App() {
                                   }`}
                                 >
                                   {isPendingBackup
-                                    ? t.badge.pendingBackup
+                                    ? t.badge.backupRequired
                                     : v.chainStatus.lifecycle === "FUNDED"
                                       ? t.badge.funded
                                       : v.burnRecord && !isBurnConfirmedOnChain(v.burnRecord)
@@ -3508,6 +3899,12 @@ export function App() {
                                           ? t.badge.burned
                                           : t.badge.unused}
                                 </span>
+                                {!v.burnRecord && v.unbackedRiskAcknowledged && !v.guardBackupVerified && !v.localBackupExportedAt && (
+                                  <span className="ok-badge ok-badge-pending">{t.badge.diskOnlyUnbacked}</span>
+                                )}
+                                {!v.burnRecord && !v.guardBackupVerified && v.localBackupExportedAt && (
+                                  <span className="ok-badge ok-badge-teal">{t.badge.localBackupVerified}</span>
+                                )}
                               </div>
                               <div className="ok-row-sub mono">
                                 {isPendingBackup
@@ -3522,7 +3919,7 @@ export function App() {
                               <button
                                 type="button"
                                 className="ok-btn ok-btn-sm ok-btn-amber"
-                                onClick={() => void handleOpenBackupQr(v.variant, v.index)}
+                                onClick={() => void handleOpenBackupQr(v.variant, v.index, v)}
                               >
                                 {t.guard.completeBackupBtn}
                               </button>
@@ -3548,7 +3945,12 @@ export function App() {
                         type="button"
                         className="ok-btn ok-btn-sm ok-btn-secondary"
                         onClick={handleCreateVault}
-                        disabled={!!busyAction}
+                        disabled={!!busyAction || selectedVariant === "wots-plus"}
+                        title={
+                          selectedVariant === "wots-plus"
+                            ? t.settings.v1CreateDisabledHint
+                            : t.home.createVaultBtn
+                        }
                       >
                         <Plus size={13} />
                         <span>{t.home.createVaultBtn}</span>
@@ -3785,7 +4187,11 @@ export function App() {
               <div className="ok-setting-row">
                 <div className="ok-setting-label">
                   <strong>{t.settings.protocolTitle}</strong>
-                  <span>{t.settings.protocolSub}</span>
+                  <span>
+                    {selectedVariant === "wots-plus"
+                      ? t.settings.v1LegacyNote
+                      : t.settings.protocolSub}
+                  </span>
                 </div>
                 <div className="segmented">
                   <button
@@ -3796,14 +4202,16 @@ export function App() {
                   >
                     v2 WOTS+C (292 B)
                   </button>
-                  <button
-                    type="button"
-                    className={`seg-btn ${selectedVariant === "wots-plus" ? "seg-active" : ""}`}
-                    onClick={() => setSelectedVariant("wots-plus")}
-                    disabled={!availableVariantsForNetwork.has("wots-plus")}
-                  >
-                    v1 RFC 8391 (2,144 B)
-                  </button>
+                  {(hasLegacyV1Vaults || previewMode) && (
+                    <button
+                      type="button"
+                      className={`seg-btn ${selectedVariant === "wots-plus" ? "seg-active" : ""}`}
+                      onClick={() => setSelectedVariant("wots-plus")}
+                      disabled={!availableVariantsForNetwork.has("wots-plus")}
+                    >
+                      v1 RFC 8391 (2,144 B)
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -4047,6 +4455,11 @@ export function App() {
                       {t.guard.saveNameBtn}
                     </button>
                   </div>
+                </div>
+
+                <div className="ok-route-a-note" style={{ margin: "0 18px 10px" }} data-testid="settings-route-a-note">
+                  <ShieldAlert size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{t.guard.routeABoundaryNote}</span>
                 </div>
 
                 {guardStatus.paired &&
@@ -4304,6 +4717,35 @@ export function App() {
                       {t.settings.changePassBtn}
                     </button>
                   </div>
+                  {(() => {
+                    const s = estimatePassphraseStrength(newPassInput);
+                    if (s.level === "empty") return null;
+                    const label =
+                      s.level === "pq"
+                        ? t.auth.strengthPq
+                        : s.level === "strong"
+                          ? t.auth.strengthStrong
+                          : s.level === "fair"
+                            ? t.auth.strengthFair
+                            : t.auth.strengthWeak;
+                    return (
+                      <div className="woov-strength-wrap" data-testid="change-pass-strength">
+                        <div className="woov-strength-track">
+                          <div
+                            className={`woov-strength-fill woov-strength-${s.level}`}
+                            style={{ width: `${s.score}%` }}
+                          />
+                        </div>
+                        <div className="woov-strength-meta">
+                          <span>
+                            {t.auth.strengthLabel}: <strong>{label}</strong> (~{s.entropyBits} bits)
+                          </span>
+                          <span>{t.auth.passphraseLengthCount(s.length)}</span>
+                        </div>
+                        {s.error && <span className="woov-strength-err">{s.error}</span>}
+                      </div>
+                    );
+                  })()}
                 </div>
               </section>
             )}
@@ -4420,8 +4862,17 @@ export function App() {
                 <div className="ok-field">
                   <div className="ok-label-row">
                     <span>{t.send.destLabel}</span>
-                    {selectedNetwork === "devnet" && (
-                      <div className="ok-chip-row">
+                    <div className="ok-chip-row">
+                      <button
+                        type="button"
+                        className="ok-chip"
+                        data-testid="vault-relay-btn"
+                        disabled={!!busyAction}
+                        onClick={() => void handleVaultRelay()}
+                      >
+                        {t.send.vaultRelayBtn}
+                      </button>
+                      {selectedNetwork === "devnet" && (
                         <button
                           type="button"
                           className="ok-chip"
@@ -4429,8 +4880,8 @@ export function App() {
                         >
                           Devnet #1
                         </button>
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </div>
                   <input
                     className="ok-input mono"
@@ -4475,6 +4926,53 @@ export function App() {
                     >
                       {t.send.goToSettings}
                     </button>
+                  </div>
+                )}
+
+                {sighashMode === "all" && (
+                  <div className="ok-field" data-testid="all-fee-tier-selector">
+                    <div className="ok-label-row">
+                      <span>{t.send.allFeeTierLabel}</span>
+                    </div>
+                    <div className="ok-chip-row">
+                      {(
+                        [
+                          {
+                            id: "low",
+                            label: `${t.send.allFeeLow} (${(feePolicyHint?.lowShPerKb ?? 1000).toLocaleString()} sh/KB)`,
+                          },
+                          {
+                            id: "normal",
+                            label: `${t.send.allFeeNormal} (${(feePolicyHint?.normalShPerKb ?? 2000).toLocaleString()} sh/KB)`,
+                          },
+                          {
+                            id: "high",
+                            label: `${t.send.allFeeHigh} (${(feePolicyHint?.highShPerKb ?? 5000).toLocaleString()} sh/KB)`,
+                          },
+                          { id: "custom", label: t.send.allFeeCustom },
+                        ] as const
+                      ).map((tier) => (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          className={`ok-chip num-tabular ${allFeeTier === tier.id ? "ok-chip-active" : ""}`}
+                          onClick={() => setAllFeeTier(tier.id)}
+                        >
+                          {tier.label}
+                        </button>
+                      ))}
+                    </div>
+                    {allFeeTier === "custom" && (
+                      <input
+                        className="ok-input num-tabular"
+                        type="number"
+                        min={1000}
+                        step={100}
+                        placeholder={t.send.allFeeCustomPlaceholder}
+                        value={allCustomFeeRate}
+                        onChange={(e) => setAllCustomFeeRate(e.target.value)}
+                      />
+                    )}
                   </div>
                 )}
 
@@ -4551,7 +5049,14 @@ export function App() {
                               (partialFeeQuote?.feeShannons ?? 0n).toLocaleString(),
                               (partialFeeQuote?.feeRateShannonsPerKb ?? parseWholeBigInt(partialFeeRate) ?? 1_000n).toLocaleString(),
                             )
-                          : t.send.receiptFeeVault(formatCkb(prepared.feeShannons))}
+                          : preparedQuote
+                            ? t.send.allFeeQuoteSummary(
+                                preparedQuote.feeRateShPerKb.toLocaleString(),
+                                formatCkb(prepared.feeShannons),
+                                prepared.feeShannons.toLocaleString(),
+                                preparedQuote.sizeInBlockBytes,
+                              )
+                            : t.send.receiptFeeVault(formatCkb(prepared.feeShannons))}
                       </span>
                     </div>
                     <div className="ok-receipt-row">
@@ -4568,6 +5073,17 @@ export function App() {
                       </span>
                     </div>
                   </div>
+
+                  {preparedQuote?.destinationIsPqVault === false && (
+                    <div
+                      className="ok-warn-strip"
+                      role="alert"
+                      data-testid="non-pq-dest-warning"
+                    >
+                      <AlertTriangle size={14} style={{ display: "inline", marginRight: 6, verticalAlign: "text-bottom" }} />
+                      {t.send.nonPqDestWarning}
+                    </div>
+                  )}
 
                   <div className="ok-warn-strip">{t.send.burnWarning(selectedVault.index)}</div>
 
@@ -4638,6 +5154,10 @@ export function App() {
                               />
                             </div>
                             <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
+                            <div className="ok-route-a-note" data-testid="send-route-a-note">
+                              <ShieldAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                              <span>{t.guard.routeABoundaryNote}</span>
+                            </div>
                             <div className="guard-send-body">
                               <QrCodeBox
                                 value={sendApproveSession.uri}
@@ -4734,7 +5254,7 @@ export function App() {
                       <HoldToSignButton
                         onConfirm={() => void handleConfirmSignAndSend()}
                         disabled={!!busyAction}
-                        idleLabel={t.send.holdToSignIdle}
+                        idleLabel={t.send.sweepAllBurnCta}
                         holdingLabel={t.send.holdToSignHolding}
                       />
                     </>
@@ -5237,6 +5757,213 @@ export function App() {
               <ShieldAlert size={15} />
               <span>{t.guard.lostPhoneConfirmBtn}</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== Focused Sheet 7: Re-Pair Passphrase Gate (Route A) ==================== */}
+      {repairPassModalOpen && (
+        <div
+          className="ok-backdrop"
+          onClick={() => {
+            setRepairPassModalOpen(false);
+            setRepairPassError(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.guard.repairPassTitle}
+        >
+          <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="ok-sheet-head">
+              <h2 className="ok-sheet-title">{t.guard.repairPassTitle}</h2>
+              <button
+                type="button"
+                className="ok-icon-btn"
+                onClick={() => {
+                  setRepairPassModalOpen(false);
+                  setRepairPassError(null);
+                }}
+                aria-label={t.common.close}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="muted" style={{ margin: 0 }}>{t.guard.repairPassSub}</p>
+            <form
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleConfirmRepairPassphrase();
+              }}
+            >
+              <div className="ok-field">
+                <div className="ok-label-row">
+                  <span>{t.guard.repairPassLabel}</span>
+                </div>
+                <input
+                  className="ok-input"
+                  type="password"
+                  placeholder={t.auth.unlockPassphraseLabel}
+                  value={repairPassInput}
+                  onChange={(e) => {
+                    setRepairPassInput(e.target.value);
+                    if (repairPassError) setRepairPassError(null);
+                  }}
+                  autoFocus
+                />
+              </div>
+              {repairPassError && (
+                <div className="ok-warn-strip" role="alert" data-testid="repair-pass-error">
+                  {repairPassError}
+                </div>
+              )}
+              <button
+                type="submit"
+                className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                disabled={!!busyAction || !repairPassInput}
+              >
+                <ShieldCheck size={15} />
+                <span>{t.guard.repairPassConfirmBtn}</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== Focused Sheet 8: Backup Unlock Setup Wizard ==================== */}
+      {backupWizardVault && (
+        <div
+          className="ok-backdrop"
+          onClick={() => {
+            setBackupWizardVault(null);
+            setWizardError(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.guard.backupWizardTitle(backupWizardVault.index)}
+          data-testid="backup-wizard-modal"
+        >
+          <div className="ok-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="ok-sheet-head">
+              <h2 className="ok-sheet-title">{t.guard.backupWizardTitle(backupWizardVault.index)}</h2>
+              <button
+                type="button"
+                className="ok-icon-btn"
+                onClick={() => {
+                  setBackupWizardVault(null);
+                  setWizardError(null);
+                }}
+                aria-label={t.common.close}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="muted" style={{ margin: 0 }}>{t.guard.backupWizardSub}</p>
+
+            {/* Option 1: Pair Mobile Guard */}
+            <div className="woov-wizard-card">
+              <strong>{t.guard.wizardPairGuardTitle}</strong>
+              <p>{t.guard.wizardPairGuardSub}</p>
+              <button
+                type="button"
+                className="ok-btn ok-btn-sm ok-btn-primary"
+                style={{ alignSelf: "flex-start" }}
+                onClick={() => {
+                  setBackupWizardVault(null);
+                  void handleStartPairing();
+                }}
+              >
+                <Smartphone size={13} />
+                <span>{t.guard.pairBtn}</span>
+              </button>
+            </div>
+
+            {/* Option 2: Export & Verify Local .woov */}
+            <div className="woov-wizard-card">
+              <strong>{t.guard.wizardLocalBackupTitle}</strong>
+              <p>{t.guard.wizardLocalBackupSub}</p>
+              <div className="ok-row-right" style={{ justifyContent: "flex-start", flexWrap: "wrap", gap: 8 }}>
+                <button
+                  type="button"
+                  className="ok-btn ok-btn-sm ok-btn-secondary"
+                  onClick={() => void handleExportBackup()}
+                >
+                  <Download size={13} />
+                  <span>{t.guard.wizardLocalExportBtn}</span>
+                </button>
+                <label className="ok-chip" style={{ cursor: "pointer" }}>
+                  <Upload size={11} style={{ marginRight: 4 }} />
+                  {t.guard.wizardLocalFileLabel}
+                  <input
+                    type="file"
+                    accept=".woov,.json,application/json"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void f.text().then((txt) => setWizardBackupJson(txt));
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+              <textarea
+                className="ok-textarea"
+                style={{ minHeight: 56, fontSize: 11.5 }}
+                placeholder={t.auth.backupPastePlaceholder}
+                value={wizardBackupJson}
+                onChange={(e) => setWizardBackupJson(e.target.value)}
+              />
+              <input
+                className="ok-input ok-input-sm"
+                type="password"
+                placeholder={t.guard.wizardLocalPassLabel}
+                value={wizardPassInput}
+                onChange={(e) => setWizardPassInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="ok-btn ok-btn-sm ok-btn-secondary"
+                style={{ alignSelf: "flex-start" }}
+                disabled={!!busyAction || !wizardBackupJson.trim() || !wizardPassInput}
+                onClick={() => void handleConfirmLocalBackupWizard()}
+              >
+                {t.guard.wizardLocalVerifyBtn}
+              </button>
+            </div>
+
+            {/* Option 3: Advanced Skip (Disk-Only Risk) */}
+            <div className="woov-wizard-card" style={{ borderColor: "rgba(245, 165, 36, 0.45)" }}>
+              <strong>{t.guard.wizardDiskOnlyTitle}</strong>
+              <p>{t.guard.wizardDiskOnlySub}</p>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  className="ok-input ok-input-sm mono"
+                  data-testid="wizard-disk-only-input"
+                  type="text"
+                  placeholder={t.guard.wizardDiskOnlyPlaceholder}
+                  value={wizardDiskOnlyPhrase}
+                  onChange={(e) => {
+                    setWizardDiskOnlyPhrase(e.target.value);
+                    if (wizardError) setWizardError(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="ok-btn ok-btn-sm ok-btn-amber"
+                  data-testid="wizard-disk-only-confirm-btn"
+                  disabled={!!busyAction || wizardDiskOnlyPhrase.trim().toUpperCase() !== "DISK ONLY"}
+                  onClick={() => void handleConfirmDiskOnlyWizard()}
+                >
+                  {t.guard.wizardDiskOnlyConfirmBtn}
+                </button>
+              </div>
+            </div>
+
+            {wizardError && (
+              <div className="ok-warn-strip" role="alert" data-testid="wizard-error">
+                {wizardError}
+              </div>
+            )}
           </div>
         </div>
       )}

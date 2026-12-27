@@ -103,6 +103,8 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
           pubSeedHex: "0x9e348a10c4f82e71b30562d917440bc1",
           hasSecretKey: true,
           backupConfirmed: true,
+          guardBackupVerified: true,
+          addressUnlocked: true,
           burnRecord: null,
         },
         address:
@@ -127,6 +129,8 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
           pubSeedHex: "0x3c91a47d2f0e8815b4c2619e08d37f12",
           hasSecretKey: true,
           backupConfirmed: true,
+          guardBackupVerified: true,
+          addressUnlocked: true,
           burnRecord: null,
         },
         address:
