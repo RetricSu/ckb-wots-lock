@@ -124,10 +124,61 @@ try {
   assert.equal(probeInfo.running, true, "LanGuardServer must report running=true");
   assert.ok(probeInfo.port > 0, "port must be bound");
   assert.ok(
-    probeInfo.primaryUrl.startsWith(`https://`) && probeInfo.primaryUrl.endsWith(`:${probeInfo.port}/?mode=guard`),
-    `primaryUrl must be LAN https URL with ?mode=guard: ${probeInfo.primaryUrl}`,
+    typeof probeInfo.pairBaseTokenHex === "string" && /^[0-9a-f]{64}$/.test(probeInfo.pairBaseTokenHex),
+    `pairBaseTokenHex must be 64 lowercase hex chars: ${String(probeInfo.pairBaseTokenHex)}`,
   );
-  console.log(`LAN server running: primaryUrl=${probeInfo.primaryUrl}`);
+  assert.ok(
+    typeof probeInfo.certFingerprintSha256 === "string" && /^[0-9a-f]{64}$/.test(probeInfo.certFingerprintSha256),
+    `certFingerprintSha256 must be 64 lowercase hex chars: ${String(probeInfo.certFingerprintSha256)}`,
+  );
+  assert.ok(
+    probeInfo.primaryUrl.startsWith(`https://`) &&
+      probeInfo.primaryUrl.endsWith(`:${probeInfo.port}/?mode=guard&fp=${probeInfo.certFingerprintSha256}`),
+    `primaryUrl must be LAN https URL with ?mode=guard&fp=<certFingerprintSha256>: ${probeInfo.primaryUrl}`,
+  );
+  console.log(`LAN server running: primaryUrl=${probeInfo.primaryUrl} fp=${probeInfo.certFingerprintSha256.slice(0, 12)}…`);
+
+  // Verify token-gated `/guard-pair-base.json` using Node HTTPS (self-signed allowed only for probe test).
+  const httpsMod = await import("node:https");
+  const httpsGetStatus = (reqPath) =>
+    new Promise((resolve, reject) => {
+      const req = httpsMod.get(
+        {
+          hostname: "127.0.0.1",
+          port: probeInfo.port,
+          path: reqPath,
+          rejectUnauthorized: false,
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => {
+            body += c;
+          });
+          res.on("end", () => resolve({ status: res.statusCode, body }));
+        },
+      );
+      req.on("error", reject);
+    });
+
+  const unauthRes = await httpsGetStatus("/guard-pair-base.json");
+  assert.ok(
+    unauthRes.status === 403 || unauthRes.status === 404,
+    `unauthenticated GET /guard-pair-base.json must return 403 (or 404), got ${unauthRes.status}`,
+  );
+  const badTokenRes = await httpsGetStatus(`/guard-pair-base.json?token=${"0".repeat(64)}`);
+  assert.equal(
+    badTokenRes.status,
+    403,
+    `wrong-token GET /guard-pair-base.json must return 403, got ${badTokenRes.status}`,
+  );
+  const authRes = await httpsGetStatus(`/guard-pair-base.json?token=${probeInfo.pairBaseTokenHex}`);
+  assert.equal(
+    authRes.status,
+    200,
+    `authenticated GET /guard-pair-base.json?token=... must return 200, got ${authRes.status}`,
+  );
+  console.log("PASS: /guard-pair-base.json rejects unauthenticated/wrong-token (403) and accepts valid token (200)");
 
   let cdpReady = false;
   for (let i = 0; i < 100; i++) {

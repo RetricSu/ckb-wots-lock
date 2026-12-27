@@ -362,7 +362,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
    - 在 `apps/wots-vault`（品牌正式定名为 **WOOV — WOTS One-Off Vault**）落地 Testnet / Devnet 切换、v2 `wots-c-lock` 默认接入（兼容 Devnet v1）、冻结 Witness 持久化的一键 Partial Sighash Bump Fee、三层原理透视、EN（默认）/ 中文多语言切换、移除内置测试热钱包；并升级为 **Per-Vault `OsRng` 独立密钥 + `Argon2id + AES-256-GCM` 本地密钥库（`~/.woov/keystore.enc` `0600`）+ 签发后从本机活跃密钥库删除并 zeroize `sk_seed`（`RLIMIT_CORE=0`）+ `.woov` 加密导出/导入与密码修改**，完成 GitHub Actions 跨平台 Release 打包（`x86_64` Linux & `macOS ARM64`）。
 6. **WOOV Mobile Guard（M8，已完成，`v0.2.3` 起上线，协议 `v: 2`）**：
    - 相比让一次性金库暴露给外部 dApp，解决 **“新建库防忘备份 + 防多台诚实电脑误操作双签”** 优先级远高于远程签名；M8 已落地 `v: 2` 紧凑二进制 QR 与加密增量 patch / burn tombstone、防复活链上核对隔离、Web Locks 互斥与配额防爆、`device.json` 绑定核对和内置局域网 HTTPS 静态页与入口码，完整协议与边缘场景见 [`docs/mobile-guard.md`](mobile-guard.md)。
-   - **威胁模型边界（P0-3）**：Mobile Guard 是**防误操作与加密影子备份工具**，不是硬件钱包，也不能在 PC 被恶意软件完全控制时充当可靠 2FA（PC `device.json` 持有对称 `pairing_secret`，重配对无需旧手机授权、6 位 APPROVE 无爆破限次、QR 展示字段与摘要未重算绑定）。
+   - **威胁模型边界（P0-3 Route A 已加固）**：Mobile Guard 是**防误操作与加密影子备份工具**，不是硬件钱包，也不能在 PC 被恶意软件完全控制时充当可靠 2FA。已落地跨会话按 `lock_args` 5 次失败锁定、已配对重配对强制验密、`reset_guard_for_lost_phone` Rust RPC 实时 tip 核验、严格 CSP 与按需启停 Token/TTL LAN HTTPS 服务；但因 PC `device.json` 仍持有对称 `pairing_secret` 且手机未重算原始交易摘要，不宣称抵御 PC 完全失陷。
    - **关于 CCC Remote Signing（已降级 / 大概率取消，不属于 M8）**：原设想的 `@ckb-ccc/core` 远程签名扩展已被 Mobile Guard 取代优先级；由于 WOOV 定位于极简低频的抗量子一次性冷储蓄金库，对外暴露 dApp 远程签名交互会显著扩大风险面，后续大概率不再推进该方向。
 7. **远期探索 — 向 XMSS 演进（v3）**：
    - 生成 $2^h$ 个 WOTS+ 公钥根作为 Merkle 树叶子，启用 `ADRS` 中的 `ots_address = leaf_index` 与 `ltree_address = leaf_index`，Witness 中追加 `leaf_index (4 B)` + `auth_path (h * 32 B)`；并探索用链上 Cell 的 Data / Type Script 强制约束 `output_state.next_leaf_index == input_state.next_leaf_index + 1`。
@@ -380,7 +380,7 @@ v2:  [    pk_seed (16 bytes)    |    pk_root (16 bytes)    ]
   4. **独立加密密钥库与本机私钥擦除**：采用独立随机 `sk_seed`、Rust 后端 `Argon2id + AES-256-GCM` 持久化、签发后从活跃密钥库删除私钥并在 RAM 中 `zeroize`（配合加密 `.woov` 备份导入导出，前端 WebView 不接触 WOTS 私钥）。
 - **Mobile Guard 协同防误双签与自动影子备份（M8，已完成，协议 `v: 2`）**：
   - 核心痛点：每库独立 `OsRng` 随机密钥支持本机活跃私钥擦除，但带来“新建后忘手动备份丢币”与“多台电脑误共用同一 `.woov` 触发双签”两大风险。
-  - 核心方案：**电脑管主库、手机保管加密影子备份并做防误操作协同确认**——手机网页端不存解锁密码、只保存加密增量密文 + `activeDeviceId` / `revision` / `approvedVaults`。交互采用 **电脑出单张静态 QR → 手机扫码确认 → 电脑敲 6 位 HMAC 确认码**（具体初始 2 库预建与未配对自动 `backup_confirmed` 语义、LAN HTTPS 入口与威胁模型上限见 [`docs/mobile-guard.md`](mobile-guard.md)）。
+  - 核心方案：**电脑管主库、手机保管加密影子备份并做防误操作协同确认**——手机端支持浏览器 `localStorage`（Web Locks）以及 **Tauri v2 Mobile 原生文件沙盒**（`mobile_sandbox.rs` + `tauri.ios.conf.json`），不存解锁密码、只保存加密增量密文 + `activeDeviceId` / `revision` / `approvedVaults`。交互采用 **电脑出单张静态 QR → 手机扫码确认 → 电脑敲 6 位 HMAC 确认码**；生产建库默认仅创建 `v2#0` 并启用 `addressUnlocked` 分离备份门（详情见 [`docs/mobile-guard.md`](mobile-guard.md)）。
 - **已降级 / 可能取消的探索：CCC Remote Signing**：
   - 原先曾参考 [`ckb-devrel/ccc#667`](https://github.com/ckb-devrel/ccc/pull/667) 规划过基于 `SignerJsonRpcProviderSession` + `@ckb-ccc/libp2p` 的远程 dApp 签名（含禁用 `sign_message`、单签熔断、单 Vault 配对三条护栏）。经评估与 WOOV 的“一次一库、低频冷金库”产品定位存在冲突且优先级远低于 Mobile Guard，目前已降级并大概率取消。
 

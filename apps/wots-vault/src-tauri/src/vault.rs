@@ -234,6 +234,14 @@ pub struct VaultInfo {
     pub has_secret_key: bool,
     #[serde(default = "default_true")]
     pub backup_confirmed: bool,
+    #[serde(default)]
+    pub guard_backup_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_backup_exported_at: Option<u64>,
+    #[serde(default)]
+    pub unbacked_risk_acknowledged: bool,
+    #[serde(default = "default_true")]
+    pub address_unlocked: bool,
     pub burn_record: Option<BurnRecord>,
     #[serde(default)]
     pub chain_unverified: bool,
@@ -316,11 +324,37 @@ pub struct DualChainInspection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreparedSweepQuote {
+    pub variant: VaultVariant,
+    pub index: u32,
+    pub lock_args_hex: String,
+    pub sighash_mode: SighashModeArg,
+    pub destination: String,
+    pub destination_is_pq_vault: bool,
+    pub total_input_shannons: String,
+    pub output_shannons: String,
+    pub fee_shannons: u64,
+    pub fee_rate_sh_per_kb: u64,
+    pub size_in_block_bytes: usize,
+    pub tx_hash: String,
+    pub message_digest_hex: String,
+    pub unsigned_tx_bytes_hex: String,
+    pub partial_inputs: Vec<FrozenInputRef>,
+    pub fee_policy: crate::chain::NodeFeePolicy,
+    pub dual_inspection: DualChainInspection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SignVaultResult {
     pub witness_lock_hex: String,
     pub inspection: ChainInspection,
     pub dual_inspection: DualChainInspection,
     pub burn_record: BurnRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_tx_bytes_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +384,8 @@ pub struct SignRequest {
     pub partial_output_shannons: Option<String>,
     pub fee_shannons: Option<u64>,
     pub prepared_tx_json: Option<String>,
+    pub signed_tx_bytes_hex: Option<String>,
+    pub cycles: Option<u64>,
 }
 
 pub fn decode_hex_32(hex_str: &str) -> Result<[u8; N], String> {

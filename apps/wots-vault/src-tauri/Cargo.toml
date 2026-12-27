@@ -16,6 +16,8 @@ tauri-build = { version = "2", features = [] }
 aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
+bech32 = "0.8"
+ckb-types = { package = "ckb-gen-types", version = "1.1.2", default-features = false, features = ["calc-hash", "serialized-size"] }
 hex = "0.4"
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

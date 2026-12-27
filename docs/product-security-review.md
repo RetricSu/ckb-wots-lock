@@ -26,18 +26,18 @@
 
 | 编号 | 级别 | 问题摘要 | 核心后果 | 核验状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| **P0-1** | P0 | 全部金库共用 `hashType: "type"` 代码 cell，而该 Type ID cell 由单把 secp256k1 私钥控制 | 持钥者（或攻破 secp256k1 的量子攻击者）可替换代码解锁全部存量金库，或销毁代码 cell 冻结全部旧地址交易 | **源码 + 实时链上 RPC 已证实** |
-| **P0-2** | P0 | 擦私钥早于链上预检；`broadcast_completed` 混淆“已发送/待确认/已上链”；CCC 缓存掩盖交易被淘汰 | 低费率或异常 `All` 交易卡内存池 → 误同步 BURN 删除 PC 冻结交易原文与手机私钥补丁 → 交易掉出内存池后永久锁币 | **源码与 CCC 源码已证实；端到端事故序列未实跑** |
-| **P0-3** | P0 | Mobile Guard 实为“防误操作锁”，但可被 PC 侧单方面绕过（自配对、6 位码无限制爆破、展示字段与 digest 未绑定） | 在“PC 前端被污染 / 能调 Tauri IPC”模型下，手机授权可被完全绕过；用户却容易把手机核对当成硬件 2FA | **源码已证实（纯代码路径推导）** |
-| **P0-4** | P0 | 导入 `.woov` 直接覆盖本地 `keystore.enc`，不合并、不自动备份原库 | 导入旧备份会不可恢复地抹掉当前本地未包含于该备份的新建金库私钥（未配对时无其他副本即永久丢币） | **源码已证实** |
-| **P1-1** | P1 | “Send”实为全额无找零扫空，且可扫往非 PQ 地址；已烧毁地址二次入账无专门告警 | 部分支付需多跳中转；转出到普通 secp 地址后抗量子保护终止；旧地址收到延迟/误转款后不可花 | 源码已证实 |
-| **P1-2** | P1 | Partial 代付要求把 secp256k1 热钱包私钥粘贴进 WebView | 热钱包私钥暴露在前端 JS / React state / 无 CSP 环境，破坏冷私钥隔离边界 | 源码已证实 |
-| **P1-3** | P1 | Partial sponsor 单 UTXO 选取 + CCC 缓存优先 + 固定 2,000 shannons 初始手续费 | Bump Fee 可能选中上笔未确认找零导致替换失败；多输入或 v1 Partial 费率低于 `min_fee_rate` 被节点拒收 | 费率坑已有真节点实测；缓存选币失败为源码推断 |
-| **P1-4** | P1 | 未配对默认模式下所有新库直接 `backup_confirmed = true`，且建库预生成两个随机金库 | UI 与字段语义显示“备份已确认”，实际除本机硬盘外无任何副本，主打的防忘备份门默认不生效 | 源码已证实 |
-| **P2-1** | P2 | “True Cryptographic Burn / 数学上不存在”表述过度 | 同一 `enc_key` 重加密覆盖无法抹除 SSD/快照/旧备份中的旧密文；BURN 同步前手机本就保留 `sk_seed` | 源码与设计事实 |
-| **P2-2** | P2 | 密钥库密码最低长度仅 8 字符 | 冷存储文件失窃后，离线 Argon2id 字典破解门槛偏低 | 源码事实 |
-| **P2-3** | P2 | v2 `N=16` 注释写 “128-bit PQ security”；PR #446 被当作已定稿 RFC 引用；`PartialSingle` 文档写 `Output[i]` 实现为 `Output[0]` | 技术表述精度不足，易误导外部评审与第三方集成 | 源码 + GitHub 原文已证实 |
-| **P2-4** | P2 | 文档时效与产品暴露面不一致（M8 状态、旧基准报告、v1 真金可用、无严格 CSP / `xattr -cr`） | 读者误把已修复 Bug 当当前问题，或误判当前能力边界 | 源码与提交记录已证实 |
+| **P0-1** | P0 | 全部金库共用 `hashType: "type"` 代码 cell，而该 Type ID cell 由单把 secp256k1 私钥控制 | 持钥者（或攻破 secp256k1 的量子攻击者）可替换代码解锁全部存量金库，或销毁代码 cell 冻结全部旧地址交易 | **OPEN（需不可变 `data2` 或永久不可花 lock 部署）** |
+| **P0-2** | P0 | 擦私钥早于链上预检；`broadcast_completed` 混淆“已发送/待确认/已上链”；CCC 缓存掩盖交易被淘汰 | 低费率或异常 `All` 交易卡内存池 → 误同步 BURN 删除 PC 冻结交易原文与手机私钥补丁 → 交易掉出内存池后永久锁币 | **REMEDIATED（PR #11 + P0-2 Phase 2：Rust 组装 + `test_tx_pool_accept` 预检先于擦钥 + `BurnLifecycle` `>= 6` 块无缓存确认）** |
+| **P0-3** | P0 | Mobile Guard 实为“防误操作锁”，但可被 PC 侧单方面绕过（自配对、6 位码无限制爆破、展示字段与 digest 未绑定） | 在“PC 前端被污染 / 能调 Tauri IPC”模型下，手机授权可被完全绕过；用户却容易把手机核对当成硬件 2FA | **MITIGATED (Route A)：跨会话 5 次尝试锁定、密码门槛重配对、Rust RPC tip 核验、严格 CSP；对称密钥与非硬件 2FA 边界仍在** |
+| **P0-4** | P0 | 导入 `.woov` 直接覆盖本地 `keystore.enc`，不合并、不自动备份原库 | 导入旧备份会不可恢复地抹掉当前本地未包含于该备份的新建金库私钥（未配对时无其他副本即永久丢币） | **REMEDIATED（PR #8：按 `lock_args` 安全合并 + 写前快照 + 隔离核验）** |
+| **P1-1** | P1 | “Send”实为全额无找零扫空，且可扫往非 PQ 地址；已烧毁地址二次入账无专门告警 | 部分支付需多跳中转；转出到普通 secp 地址后抗量子保护终止；旧地址收到延迟/误转款后不可花 | **REMEDIATED（Sweep-All 文案、Vault Relay、非 PQ 警告、已烧毁地址二次入账红警与禁用发送）** |
+| **P1-2** | P1 | Partial 代付要求把 secp256k1 热钱包私钥粘贴进 WebView | 热钱包私钥暴露在前端 JS / React state 环境，破坏冷私钥隔离边界 | **OPEN（需将 Sponsor 签名进一步下沉或接入外部签名器）** |
+| **P1-3** | P1 | Partial sponsor 单 UTXO 选取 + CCC 缓存优先 + 固定 2,000 shannons 初始手续费 | Bump Fee 可能选中上笔未确认找零导致替换失败；多输入或 v1 Partial 费率低于 `min_fee_rate` 被节点拒收 | **REMEDIATED（PR #10：动态费率、多 UTXO 合并、无缓存排除冲突族）** |
+| **P1-4** | P1 | 未配对默认模式下所有新库直接 `backup_confirmed = true`，且建库预生成两个随机金库 | UI 与字段语义显示“备份已确认”，实际除本机硬盘外无任何副本，主打的防忘备份门默认不生效 | **REMEDIATED（分离 `addressUnlocked` 备份门、三选一向导、`DISK ONLY` 显式确认与诚实徽章）** |
+| **P2-1** | P2 | “True Cryptographic Burn / 数学上不存在”表述过度 | 同一 `enc_key` 重加密覆盖无法抹除 SSD/快照/旧备份中的旧密文；BURN 同步前手机本就保留 `sk_seed` | **REMEDIATED（PR #9 文案校准）** |
+| **P2-2** | P2 | 密钥库密码最低长度仅 8 字符 | 冷存储文件失窃后，离线 Argon2id 字典破解门槛偏低 | **REMEDIATED（新建/改密强制 `>= 12` 字符 + 弱模式拦截 + 实时熵值强度条；旧 8–11 位备份仍可解锁导入）** |
+| **P2-3** | P2 | v2 `N=16` 注释写 “128-bit PQ security”；PR #446 被当作已定稿 RFC 引用；`PartialSingle` 文档写 `Output[i]` 实现为 `Output[0]` | 技术表述精度不足，易误导外部评审与第三方集成 | **REMEDIATED（PR #9 已校准 `wots_c.rs` 注释、`spec.md` RFC PR #446 提案状态与 `PartialSingle` 全局 `Output[0]` 规范）** |
+| **P2-4** | P2 | 文档时效与产品暴露面不一致（M8 状态、旧基准报告、v1 真金可用、无严格 CSP / `xattr -cr`） | 读者误把已修复 Bug 当当前问题，或误判当前能力边界 | **REMEDIATED（严格 CSP、v1 仅保留教学/历史恢复并禁用新建资金金库、文档同步）** |
 
 ---
 
@@ -121,7 +121,7 @@
 
 ### P0-2：私钥擦除早于链上预检，且 `broadcast_completed` 状态失真与 CCC 缓存共同构成“永久锁币”事故链
 
-> **阶段性整改进展（非关闭声明）**：广播后状态机、`getTransactionNoCache` 去缓存、确认后 BURN/私钥 patch 清理、原样 Retry 与 HEX 导出已完成代码修复，详见 [`docs/p0-2-broadcast-lifecycle-remediation.md`](./p0-2-broadcast-lifecycle-remediation.md)。擦私钥前的 Rust 交易构造下沉与 `test_tx_pool_accept` 预检仍未完成，**P0-2 仍保持开放**。
+> **修复状态（已闭环）**：Phase 1（PR #11：4 状态 `BurnLifecycle`、`getTransactionNoCache` 去缓存、`>= 6` 块确认后才允许 BURN 归档与清理、原样 Retry 与 HEX 导出）与 Phase 2（Rust 原生 `prepare_vault_sweep_tx` / `sign_and_precheck_vault_tx` 交易构造与摘要复核、擦私钥前强制执行 `estimate_cycles` + `test_tx_pool_accept` 预检、禁用旧 `sign_vault_tx` 裸摘要入口、动态 `All` 矿工费率档位）均已落地，详见 [`docs/p0-2-broadcast-lifecycle-remediation.md`](./p0-2-broadcast-lifecycle-remediation.md)。剩余固有边界为单一 CKB RPC 节点信任假设。
 
 - **核验状态**：每一环代码逻辑均已核实；CCC 1.25.0 缓存源码已核实；完整事故链未在运行节点上动态实跑（见文末未验证事项）。
 - **关键位置**：
@@ -194,6 +194,8 @@
 ---
 
 ### P0-3：Mobile Guard 的安全边界与宣传错位——不是独立 2FA，且可被 PC 侧单方面绕过
+
+> **缓解状态（Route A 已落地）**：已实现跨会话按 `lock_args` 持久化 5 次失败锁定（`approve_failed_attempts` + `PendingApprovalSession`）、已配对 / `needs_resync` 状态下 `begin_guard_pairing` 强制验密、`reset_guard_for_lost_phone` 改为 Rust 直连 RPC 查 live tip（忽略调用方 `syncedTipBlock`）、严格 CSP（`tauri.conf.json`），并在设置页与发送审批卡明确标注非硬件 2FA 边界。对称 `pairing_secret` 仍存于 PC `device.json`，因此若 PC 被恶意软件完全控制，仍不能代替独立硬件签名设备。
 
 - **核验状态**：所有路径均已对照 Rust 与 TS 源码核实（纯代码路径推导，未在编译后的 App 上动态执行绕过脚本）。
 - **关键位置**：
@@ -307,6 +309,8 @@
 
 ### P1-1：“Send”实为全额无找零扫空；可扫往非 PQ 地址终止抗量子保护；已烧毁地址二次入账缺专门告警
 
+> **修复状态（已落地）**：已将发送按钮与确认页文案改为「Sweep All & Burn Key (No Change) / 全额扫空并永久销毁此金库私钥（无找零）」，新增一键「Vault Relay / 金库接力」与非 PQ 目标地址警告（`non-pq-dest-warning`），并在已烧毁/无密钥地址收到新余额时展示红色高危告警（`burned-late-deposit-alert`）且保持禁用发送。
+
 - **关键位置**：`apps/wots-vault/src/ckb.ts:259-362`（`prepareSweepTx` 只接收 `destinationAddress`，把全部 `liveCells` 合并成单个 `outputs[0]`）、`apps/wots-vault/src/ckb.ts:94-122`（`fetchVaultChainStatus` 在 `hasLocalBurnRecord` 为真时 `lifecycle` 恒为 `BURNED`，同时 `balanceShannons` 仍累加 live cells）。
 
 **问题说明**
@@ -381,6 +385,8 @@
 
 ### P1-4：未配对默认模式下“假备份完成”语义失真，首次收款零备份保护
 
+> **修复状态（已落地）**：已拆分为 `guard_backup_verified` / `local_backup_exported_at` / `unbacked_risk_acknowledged` 与统一门禁 `address_unlocked`；生产建库 `create_new_production` 仅创建 `v2#0` 且默认锁地址，未配对时通过三选一备份向导解锁（配对 Guard、导出并解密校验 `.woov`、或手动输入 `DISK ONLY` 并显示诚实的 `Disk-Only (Unbacked)` 徽章）。
+
 - **关键位置**：
   - `apps/wots-vault/src-tauri/src/keystore.rs:1126-1152`（`create_new` 预创建 v2 index 0 与 v1 index 0 两个金库，均传 `backup_confirmed = true`）
   - `apps/wots-vault/src-tauri/src/lib.rs:373`（`create_next_vault` 中 `let backup_confirmed = !guard_st.paired;`）
@@ -413,6 +419,8 @@
 
 ### P2-2：密钥库密码强度下限过低
 
+> **修复状态（已落地）**：`MIN_PASSPHRASE_LEN` 提升至 `12`，在 Rust 与前端新建/改密时拦截全同字符、短周期重复、12 位连续 ASCII 与常见弱口令并展示实时熵值强度条；旧 8–11 位 `.woov` 备份仍可正常解锁与导入。
+
 - **位置**：`apps/wots-vault/src-tauri/src/keystore.rs:26`（`MIN_PASSPHRASE_LEN: usize = 8`）；`KdfParams::new_random`（`m_cost = 65_536`（64 MiB）、`t_cost = 3`、`p_cost = 1`）。
 - **风险**：`Argon2id(64 MiB, t=3)` 参数本身合理，但 8 位字符的密码在离线 GPU/FPGA 破解下强度有限。冷存储文件或手机加密影子备份一旦泄露（它们本就是密文文件，流转渠道多），攻击者可无限离线尝试。对于要对抗量子计算、保护长期大额冷储的密钥库，8 位最小长度与之不匹配。
 - **建议**：将最低要求提升为“≥ 12 位随机字符，或 ≥ 5–6 个 Diceware 随机词”，并在 UI 实时显示基于熵估算的破解时间强度条（拒绝常见弱口令与纯字典词）。
@@ -431,6 +439,8 @@
      - 若要支持更通用的输出布局，改为绑定 `GroupInput` 首个输入在原交易中的绝对位置所对应的 `Output[input_pos]`，并在合约中校验组位置。
 
 ### P2-4：文档时效性、v1 真金暴露与发布信任
+
+> **修复状态（主要项已落地）**：已配置严格 CSP、默认禁用新建 `v1` 资金金库（仅保留教学透视与历史库恢复），并同步 `README.md`、`docs/spec.md`、`docs/mobile-guard.md`、`docs/testing.md` 与 `docs/lan-guard-security-review.md`。Windows 构建与 macOS Developer ID 公证仍待后续发布基建补齐。
 
 1. **M8 完成状态口径矛盾**：`README.md` 里程碑勾选 `M8 — WOOV Mobile Guard` 已完成；`docs/spec.md:359` 与 `spec.md:377` 仍写“M8，设计定稿，待实现”和“高优先级下一阶段”。建议统一更新 `spec.md` §5.3/§5.4 为当前实现状态（并注明协议版本 `v: 2`）。
 2. **`docs/capacity-benchmark.md` 属于旧快照，部分标题级结论已被后续 PR 修复**：

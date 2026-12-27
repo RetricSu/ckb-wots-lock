@@ -76,7 +76,7 @@ fn burn_one(
             },
             fee_shannons: Some(2000),
             prepared_tx_json: prepared_tx_json.clone(),
-        },
+         signed_tx_bytes_hex: None, cycles: None, },
         1_760_001_000,
     )
     .expect("sign_once_and_burn must succeed");
@@ -639,7 +639,7 @@ fn main() {
                 partial_output_shannons: None,
                 fee_shannons: Some(2000),
                 prepared_tx_json: Some(format!("{{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x{}\",\"feeShannons\":\"1200\",\"outputShannons\":\"9999999999\"}}", "ab".repeat(578))),
-            },
+             signed_tx_bytes_hex: None, cycles: None, },
             now + 1000 + tx_tag,
         ).unwrap();
         ks.update_burn_receipt(

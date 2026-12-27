@@ -77,6 +77,10 @@ export interface VaultInfo {
   pubSeedHex: string;
   hasSecretKey: boolean;
   backupConfirmed?: boolean;
+  guardBackupVerified?: boolean;
+  localBackupExportedAt?: number | null;
+  unbackedRiskAcknowledged?: boolean;
+  addressUnlocked?: boolean;
   burnRecord: BurnRecord | null;
   chainUnverified?: boolean;
   restoredFromBackup?: boolean;
@@ -147,11 +151,42 @@ export interface DualChainInspection {
   v2: WotsCInspection;
 }
 
+export interface NodeFeePolicy {
+  minFeeRateShPerKb: number;
+  minRbfRateShPerKb: number;
+  lowShPerKb: number;
+  normalShPerKb: number;
+  highShPerKb: number;
+  source: string;
+}
+
+export interface PreparedSweepQuote {
+  variant: VaultVariant;
+  index: number;
+  lockArgsHex: string;
+  sighashMode: SighashMode;
+  destination: string;
+  destinationIsPqVault: boolean;
+  totalInputShannons: string;
+  outputShannons: string;
+  feeShannons: number;
+  feeRateShPerKb: number;
+  sizeInBlockBytes: number;
+  txHash: string;
+  messageDigestHex: string;
+  unsignedTxBytesHex: string;
+  partialInputs: FrozenInputRef[];
+  feePolicy: NodeFeePolicy;
+  dualInspection: DualChainInspection;
+}
+
 export interface SignVaultResult {
   witnessLockHex: string;
   inspection: ChainInspection;
   dualInspection: DualChainInspection;
   burnRecord: BurnRecord;
+  signedTxBytesHex?: string | null;
+  cycles?: number | null;
 }
 
 export type VaultLifecycle = "UNUSED" | "FUNDED" | "BURNED";

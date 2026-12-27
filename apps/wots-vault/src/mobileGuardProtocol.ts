@@ -173,6 +173,7 @@ export interface GuardQrSession {
   revision: number;
   digestHex: string;
   inlineEnvelopeIncluded: boolean;
+  sessionId?: string | null;
 }
 
 export interface GuardLanInfo {
@@ -180,6 +181,7 @@ export interface GuardLanInfo {
   port: number;
   primaryUrl: string;
   candidateUrls: string[];
+  certFingerprintSha256?: string | null;
   error: string | null;
 }
 
@@ -443,6 +445,172 @@ export function backupSaltMatches(
 export async function computeKeystoreDigestHex(env: EncryptedEnvelope): Promise<string> {
   const canonical = `${env.kdf.saltB64.trim()}|${env.nonceB64.trim()}|${env.ciphertextB64.trim()}`;
   return sha256Hex(canonical);
+}
+
+function normalize0xLower(raw: string): string {
+  const t = raw.trim().toLowerCase();
+  return t.startsWith("0x") ? t : `0x${t}`;
+}
+
+/**
+ * Deterministic SHA-256 token required on `GET /guard-pair-base.json?token=<hex>`.
+ * Matches Rust `lan_server::compute_lan_pair_base_token_hex` byte-for-byte.
+ */
+export async function computeLanPairBaseTokenHex(
+  secretHex: string,
+  digestHex: string,
+): Promise<string> {
+  const msg = `woov-lan-pair-base-v1|${normalize0xLower(secretHex)}|${normalize0xLower(digestHex)}`;
+  const digest = await requireSubtleCrypto().digest("SHA-256", textEncoder.encode(msg));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// ---------------------------------------------------------------------------
+// Passphrase policy & live entropy strength meter (parity with Rust keystore.rs)
+// ---------------------------------------------------------------------------
+
+export const MIN_PASSPHRASE_LEN = 12;
+
+const WEAK_PASSPHRASE_SUBSTRINGS = [
+  "password",
+  "qwerty",
+  "12345678",
+  "letmein",
+  "admin123",
+  "woovvault",
+  "changeme",
+  "iloveyou",
+];
+
+const ASCII_SEQUENCES = [
+  "01234567890123456789",
+  "0123456789abcdef",
+  "abcdefghijklmnopqrstuvwxyz",
+  "98765432109876543210",
+  "fedcba9876543210",
+  "zyxwvutsrqponmlkjihgfedcba",
+];
+
+function hasSequentialRun12(lower: string): boolean {
+  const chars = Array.from(lower);
+  if (chars.length < MIN_PASSPHRASE_LEN) return false;
+  for (let i = 0; i <= chars.length - MIN_PASSPHRASE_LEN; i++) {
+    const win = chars.slice(i, i + MIN_PASSPHRASE_LEN);
+    if (!win.every((c) => c.charCodeAt(0) < 128)) continue;
+    const s = win.join("");
+    if (ASCII_SEQUENCES.some((seq) => seq.includes(s))) return true;
+    let asc = true;
+    let desc = true;
+    for (let j = 1; j < s.length; j++) {
+      const prev = s.charCodeAt(j - 1);
+      const curr = s.charCodeAt(j);
+      if (curr !== ((prev + 1) & 0xff)) asc = false;
+      if (prev !== ((curr + 1) & 0xff)) desc = false;
+    }
+    if (asc || desc) return true;
+  }
+  return false;
+}
+
+export type PassphraseStrengthLevel = "empty" | "weak" | "fair" | "strong" | "pq";
+
+export interface PassphraseStrength {
+  level: PassphraseStrengthLevel;
+  score: number; // 0..100
+  length: number;
+  entropyBits: number;
+  valid: boolean;
+  error: string | null;
+}
+
+/**
+ * Validates a **new** passphrase (keystore creation / passphrase change).
+ * Never call on unlock or `.woov` import so legacy 8–11 char backups stay unlockable.
+ */
+export function validateNewPassphraseClient(passphrase: string): string | null {
+  const chars = Array.from(passphrase);
+  if (chars.length < MIN_PASSPHRASE_LEN) {
+    return `passphrase must be at least ${MIN_PASSPHRASE_LEN} characters`;
+  }
+  if (chars.every((c) => c === chars[0])) {
+    return "passphrase is too weak (all characters are identical)";
+  }
+  for (let period = 1; period <= 3; period++) {
+    if (chars.length > period && chars.every((c, i) => c === chars[i % period])) {
+      return "passphrase is too weak (repeating short pattern)";
+    }
+  }
+  const lower = passphrase.toLowerCase();
+  if (hasSequentialRun12(lower)) {
+    return "passphrase is too weak (contains a sequential ASCII run)";
+  }
+  const strippedAlpha = Array.from(lower)
+    .filter((c) => c >= "a" && c <= "z")
+    .join("");
+  const strippedAlnum = Array.from(lower)
+    .filter((c) => (c >= "a" && c <= "z") || (c >= "0" && c <= "9"))
+    .join("");
+  for (const weak of WEAK_PASSPHRASE_SUBSTRINGS) {
+    if (
+      (chars.length < 16 && lower.includes(weak)) ||
+      strippedAlpha === weak ||
+      strippedAlnum === weak
+    ) {
+      return "passphrase is too weak (matches a common weak phrase)";
+    }
+  }
+  return null;
+}
+
+/** Estimates live passphrase strength & entropy bits for UI feedback. */
+export function estimatePassphraseStrength(passphrase: string): PassphraseStrength {
+  const chars = Array.from(passphrase);
+  const length = chars.length;
+  if (length === 0) {
+    return { level: "empty", score: 0, length: 0, entropyBits: 0, valid: false, error: null };
+  }
+
+  const error = validateNewPassphraseClient(passphrase);
+  let pool = 0;
+  if (/[a-z]/.test(passphrase)) pool += 26;
+  if (/[A-Z]/.test(passphrase)) pool += 26;
+  if (/[0-9]/.test(passphrase)) pool += 10;
+  if (/[\s]/.test(passphrase)) pool += 1;
+  if (/[^a-zA-Z0-9\s]/.test(passphrase)) pool += 32;
+  if (/[^\x00-\x7f]/.test(passphrase)) pool += 64;
+  if (pool === 0) pool = 26;
+
+  // Penalize low uniqueness (repeated characters) when estimating effective entropy.
+  const uniqueRatio = new Set(chars).size / Math.max(1, length);
+  const effectiveFactor = uniqueRatio < 0.35 ? 0.35 : uniqueRatio < 0.55 ? 0.7 : 1.0;
+  const wordCount = passphrase.trim().split(/\s+/).filter(Boolean).length;
+  const rawEntropy = length * Math.log2(pool) * effectiveFactor;
+  // Multi-word passphrases (Diceware style) get a floor reflecting ~11 bits/word (2048+ wordlist).
+  const entropyBits = Math.round(
+    error
+      ? Math.min(rawEntropy, 28)
+      : Math.max(rawEntropy, wordCount >= 4 ? wordCount * 11 : 0),
+  );
+
+  if (error) {
+    return {
+      level: "weak",
+      score: Math.max(10, Math.min(28, Math.round((length / MIN_PASSPHRASE_LEN) * 28))),
+      length,
+      entropyBits,
+      valid: false,
+      error,
+    };
+  }
+  if (entropyBits >= 90 || (length >= 20 && entropyBits >= 75)) {
+    return { level: "pq", score: 100, length, entropyBits, valid: true, error: null };
+  }
+  if (entropyBits >= 68 || length >= 16) {
+    return { level: "strong", score: 78, length, entropyBits, valid: true, error: null };
+  }
+  return { level: "fair", score: 52, length, entropyBits, valid: true, error: null };
 }
 
 /**

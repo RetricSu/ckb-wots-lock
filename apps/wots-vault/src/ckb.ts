@@ -1138,6 +1138,57 @@ export function assertApprovedPartialFeeUnchanged(
   }
 }
 
+export interface SponsoredPartialDummySignResult {
+  signedTxBytesHex: string;
+  plan: SponsoredPartialPlan;
+  signedSize: number;
+  postSignRate: bigint;
+}
+
+/**
+ * Builds and Sponsor-signs a Partial Sighash tx while leaving `witnesses[0]` as a zero
+ * placeholder of exact final byte length. Rust `sign_and_precheck_vault_tx` verifies all
+ * invariants, injects the real WOTS witness in RAM, runs `estimate_cycles` +
+ * `test_tx_pool_accept` BEFORE wiping `sk_seed`, and atomically persists the final bytes.
+ */
+export async function signSponsoredPartialWithDummyWitness(
+  client: ccc.Client,
+  request: SponsoredPartialRequest,
+): Promise<SponsoredPartialDummySignResult> {
+  const plan = await planSponsoredPartialTx(client, request);
+  const destAddr = await ccc.Address.fromString(request.destinationAddress.trim(), client);
+  const sponsorSigner = new ccc.SignerCkbPrivateKey(client, request.sponsorPrivKeyHex);
+
+  const signedTx = await sponsorSigner.signTransaction(plan.tx);
+  assertFrozenPartialInvariants(signedTx, {
+    partialInputs: request.partialInputs,
+    destinationScript: destAddr.script,
+    outputShannons: request.outputShannons,
+    frozenWitnessLockHex: request.frozenWitnessLockHex,
+    sponsorInputCount: plan.sponsorCells.length,
+  });
+
+  const signedSize = partialTxFeeSizeBytes(signedTx);
+  if (signedSize !== plan.sizeBytes) {
+    throw new Error(
+      `Signed Partial tx size (${signedSize} B) differs from planned size (${plan.sizeBytes} B); refusing unverified fee assumptions`,
+    );
+  }
+  const postSignRate = computeEffectiveFeeRateShannonsPerKb(plan.feeShannons, signedSize);
+  if (postSignRate < plan.poolPolicy.minFeeRate || plan.feeShannons < plan.minRequiredFeeShannons) {
+    throw new Error(
+      `Post-sign fee check failed: ${plan.feeShannons} sh (${postSignRate} sh/KB) < required ${plan.minRequiredFeeShannons} sh / min_fee_rate ${plan.poolPolicy.minFeeRate} sh/KB for ${signedSize} B`,
+    );
+  }
+
+  return {
+    signedTxBytesHex: ccc.hexFrom(signedTx.toBytes()),
+    plan,
+    signedSize,
+    postSignRate,
+  };
+}
+
 export async function broadcastSponsoredPartialTx(
   client: ccc.Client,
   request: SponsoredPartialRequest,

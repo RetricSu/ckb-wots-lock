@@ -53,7 +53,7 @@ fn main() {
                 partial_output_shannons: None,
                 fee_shannons: Some(1200),
                 prepared_tx_json: Some(format!("{{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x{}\",\"feeShannons\":\"1160\",\"outputShannons\":\"9999999824\"}}", "ab".repeat(578))),
-            },
+             signed_tx_bytes_hex: None, cycles: None, },
             now + k as u64,
         )
         .unwrap();
@@ -100,7 +100,7 @@ fn main() {
             partial_output_shannons: None,
             fee_shannons: Some(5000),
             prepared_tx_json: Some(format!("{{\"mode\":\"all\",\"unsignedTxBytesHex\":\"0x{}\",\"feeShannons\":\"4932\",\"outputShannons\":\"9999995068\"}}", "ab".repeat(2462))),
-        },
+         signed_tx_bytes_hex: None, cycles: None, },
         now + 50,
     )
     .unwrap();

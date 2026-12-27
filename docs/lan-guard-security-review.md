@@ -151,7 +151,19 @@
 
 ## 4. 文档同步清单
 
-若确认采纳上述判断，`docs/mobile-guard.md` 需要同步修正以下过时/冲突表述（本次评审未改动生产文档与代码）：
+若确认采纳上述判断，`docs/mobile-guard.md` 需要同步修正以下过时/冲突表述（上述结论已同步至最新版 `docs/mobile-guard.md`）：
 
-1. `mobile-guard.md:25`「✅（纯二维码穿透一切网络）」与 `mobile-guard.md:192`「100% 无视一切代理、防火墙与断网环境，桌面端无需监听任何本地网络端口」——当前网页由桌面 `0.0.0.0` 常驻服务分发且无离线缓存，必须改为限定条件说明或随「按需启动 + 离线化」落地后再恢复承诺。
-2. `mobile-guard.md:130`「仅在当前未确认 PAIR 窗口内有效」——补充实际触发清理的条件（锁库 / 配对成功 / 重启；在修复前需如实注明取消弹窗不会立即停止挂载）。
+1. `mobile-guard.md:25`「✅（纯二维码穿透一切网络）」与 `mobile-guard.md:192`「100% 无视一切代理、防火墙与断网环境，桌面端无需监听任何本地网络端口」——当前网页由桌面 `0.0.0.0` 按需服务分发且无离线缓存，须以限定条件说明（原生 Tauri Mobile 沙盒不受此限制）。
+2. `mobile-guard.md:130`「仅在当前未确认 PAIR 窗口内有效」——现已补齐 Token 鉴权、5 分钟 TTL 与关闭弹窗/锁库即刻卸载机制。
+
+---
+
+## 5. 整改状态摘要
+
+| 编号 | 状态 | 落地内容 |
+| :--- | :--- | :--- |
+| **L-1** | 已缓解 | 自签证书与私钥一并持久化，并导出 SHA-256 指纹（`certFingerprintSha256` / `&fp=`）供原生移动端 TLS Pinning；诚实说明自签证书在浏览器首次点击继续时不防主动中间人 |
+| **L-2** | 已修复 | `/guard-pair-base.json` 要求 `?token=<sha256>` 鉴权（未授权/错 token 返回 `403`）、5 分钟 TTL 自动失效、取消/关闭配对弹窗与锁库时立即卸载；`verify:lan` 自动化覆盖 |
+| **L-3** | 已缓解 | `LanGuardServer` 改为按需启停（`start_guard_lan_server` / `stop_guard_lan_server`）；新增 **Tauri v2 Mobile** 原生配置（`tauri.ios.conf.json`，`gen/apple` Xcode 工程受 `.gitignore` 忽略、由 `cargo tauri ios init --ci --skip-targets-install` 生成）与 `mobile_sandbox.rs` 原生文件沙盒/单调防双签账本，消除原生移动端对浏览器 `localStorage` 与常驻 LAN 的存储依赖 |
+| **L-4** | 已缓解 | 增加 VPN 虚拟网卡过滤（优先物理网卡与 `192.168.x.x`），并在外部/跨 PC 配对不匹配时给出明确错误引导 |
+| **L-5** | 已修复 | 增加外部 origin 保护与 `https://` URL 校验；`reset_guard_for_lost_phone` 改为挂载对应加密基座并带 token 鉴权，不再必返 404 |

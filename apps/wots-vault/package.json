@@ -13,6 +13,7 @@
     "e2e:partial": "node scripts/e2e-partial-fee-devnet.mjs",
     "verify:guard-tabs": "node scripts/verify-guard-multitab.mjs",
     "verify:lan": "node scripts/verify-lan-guard.mjs",
+    "verify:remediations": "node scripts/verify-security-remediations.mjs",
     "tauri": "cargo tauri"
   },
   "dependencies": {

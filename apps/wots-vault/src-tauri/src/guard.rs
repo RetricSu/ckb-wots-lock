@@ -21,6 +21,10 @@ pub const GUARD_PROTOCOL_VERSION: u32 = 2;
 /// Hard ceiling on generated `v: 2` guard URI byte length (far below EC-M 2,331B byte cap).
 pub const MAX_V2_GUARD_URI_BYTES: usize = 2200;
 
+pub const APPROVAL_SESSION_TTL_SECS: u64 = 600; // 10 minutes
+pub const APPROVAL_MAX_ATTEMPTS: u32 = 5;
+pub const APPROVAL_LOCKOUT_SECS: u64 = 300; // 5 minutes
+
 const ACTION_CODE_PAIR: u8 = 1;
 const ACTION_CODE_BACKUP: u8 = 2;
 const ACTION_CODE_APPROVE: u8 = 3;
@@ -1192,6 +1196,26 @@ pub struct GuardQrSession {
     pub revision: u64,
     pub digest_hex: String,
     pub inline_envelope_included: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalSession {
+    pub session_id: String,
+    pub variant: VaultVariant,
+    pub index: u32,
+    pub lock_args_hex: String,
+    pub sighash_digest_hex: String,
+    pub sighash_mode: SighashModeArg,
+    pub destination: String,
+    pub amount_shannons: String,
+    pub fee_shannons: String,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub failed_attempts: u32,
+    pub max_attempts: u32,
 }
 
 /// Machine-local Mobile Guard device & pairing state (`~/.woov/device.json`, mode `0600`).
@@ -1227,6 +1251,12 @@ pub struct DeviceGuardState {
     pub pending_handover_digest_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_kdf_salt_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_session: Option<PendingApprovalSession>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub approve_lockout_until_unix: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub approve_failed_attempts: std::collections::BTreeMap<String, u32>,
 }
 
 impl Drop for DeviceGuardState {
@@ -1277,6 +1307,9 @@ impl DeviceGuardState {
             pending_handover_secret_hex: None,
             pending_handover_digest_hex: None,
             paired_kdf_salt_b64: None,
+            pending_approval_session: None,
+            approve_lockout_until_unix: std::collections::BTreeMap::new(),
+            approve_failed_attempts: std::collections::BTreeMap::new(),
         };
         state.save(path)?;
         Ok(state)
@@ -1337,6 +1370,28 @@ impl DeviceGuardState {
         }
         self.pending_handover_secret_hex = None;
         self.pending_handover_digest_hex = None;
+        self.pending_approval_session = None;
+    }
+
+    pub fn pending_pairing_secret(&self) -> Option<&str> {
+        self.pending_pairing_secret_hex.as_deref()
+    }
+
+    pub fn ensure_vault_not_locked_out(
+        &self,
+        lock_args_hex: &str,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        let key = lock_args_hex.trim().to_lowercase();
+        if let Some(&until) = self.approve_lockout_until_unix.get(&key)
+            && now_unix < until
+        {
+            let remaining = until.saturating_sub(now_unix);
+            return Err(format!(
+                "Vault approval is temporarily locked out due to too many invalid codes — retry in {remaining}s."
+            ));
+        }
+        Ok(())
     }
 
     /// Cancels an unconfirmed PAIR session without touching the active pairing binding.
@@ -1505,6 +1560,7 @@ impl DeviceGuardState {
             revision: rev,
             digest_hex,
             inline_envelope_included: inline_included,
+            session_id: None,
         })
     }
 
@@ -1581,6 +1637,7 @@ impl DeviceGuardState {
             revision: rev,
             digest_hex,
             inline_envelope_included: false,
+            session_id: None,
         })
     }
 
@@ -1678,6 +1735,7 @@ impl DeviceGuardState {
             revision: self.revision,
             digest_hex: content_hash_lower,
             inline_envelope_included: false,
+            session_id: None,
         })
     }
 
@@ -1751,7 +1809,182 @@ impl DeviceGuardState {
             revision: self.revision,
             digest_hex: normalized_digest,
             inline_envelope_included: false,
+            session_id: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_approve_qr_session_with_persisted(
+        &mut self,
+        device_state_path: &Path,
+        variant: VaultVariant,
+        index: u32,
+        lock_args_hex: &str,
+        sighash_digest_hex: &str,
+        sighash_mode: SighashModeArg,
+        destination: String,
+        amount_shannons: String,
+        fee_shannons: String,
+        now_unix: u64,
+    ) -> Result<GuardQrSession, String> {
+        self.ensure_operational()?;
+        self.ensure_vault_not_locked_out(lock_args_hex, now_unix)?;
+        let mut session = self.build_approve_qr_session(
+            variant,
+            index,
+            lock_args_hex,
+            sighash_digest_hex,
+            sighash_mode,
+            destination.clone(),
+            amount_shannons.clone(),
+            fee_shannons.clone(),
+        )?;
+        let mut id_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut id_bytes);
+        let session_id = hex::encode(id_bytes);
+        let lock_args_lower = encode_0x(&decode_hex_32(lock_args_hex)?);
+        let digest_lower = encode_0x(&decode_hex_32(sighash_digest_hex)?);
+        let existing_attempts = self
+            .approve_failed_attempts
+            .get(&lock_args_lower)
+            .copied()
+            .unwrap_or(0);
+        self.pending_approval_session = Some(PendingApprovalSession {
+            session_id: session_id.clone(),
+            variant,
+            index,
+            lock_args_hex: lock_args_lower,
+            sighash_digest_hex: digest_lower,
+            sighash_mode,
+            destination,
+            amount_shannons,
+            fee_shannons,
+            created_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(APPROVAL_SESSION_TTL_SECS),
+            failed_attempts: existing_attempts,
+            max_attempts: APPROVAL_MAX_ATTEMPTS,
+        });
+        self.updated_at_unix = now_unix;
+        self.save(device_state_path)?;
+        session.session_id = Some(session_id);
+        Ok(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_approval_session_code(
+        &mut self,
+        device_state_path: &Path,
+        session_id: &str,
+        variant: VaultVariant,
+        index: u32,
+        lock_args_hex: &str,
+        sighash_digest_hex: &str,
+        sighash_mode: SighashModeArg,
+        destination: &str,
+        amount_shannons: &str,
+        fee_shannons: &str,
+        code: &str,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        self.ensure_operational()?;
+        self.ensure_vault_not_locked_out(lock_args_hex, now_unix)?;
+        let secret = self
+            .active_pairing_secret_hex
+            .clone()
+            .filter(|_| self.paired)
+            .ok_or_else(|| "Mobile Guard is not paired".to_string())?;
+        let lock_args_lower = encode_0x(&decode_hex_32(lock_args_hex)?);
+        let digest_lower = encode_0x(&decode_hex_32(sighash_digest_hex)?);
+
+        let session_snapshot = self
+            .pending_approval_session
+            .clone()
+            .ok_or_else(|| "no active Mobile Guard approval session; request a fresh APPROVE QR".to_string())?;
+        if session_snapshot.session_id != session_id.trim() {
+            return Err("Mobile Guard approval session mismatch; request a fresh APPROVE QR".into());
+        }
+        if now_unix > session_snapshot.expires_at_unix {
+            self.pending_approval_session = None;
+            self.updated_at_unix = now_unix;
+            let _ = self.save(device_state_path);
+            return Err("Mobile Guard approval session expired; request a fresh APPROVE QR".into());
+        }
+        if session_snapshot.variant != variant
+            || session_snapshot.index != index
+            || session_snapshot.lock_args_hex != lock_args_lower
+            || session_snapshot.sighash_digest_hex != digest_lower
+            || session_snapshot.sighash_mode != sighash_mode
+            || session_snapshot.destination != destination
+            || session_snapshot.amount_shannons != amount_shannons
+            || session_snapshot.fee_shannons != fee_shannons
+        {
+            return Err(
+                "Mobile Guard approval session parameters do not match the transaction being signed; request a fresh APPROVE QR."
+                    .into(),
+            );
+        }
+
+        let ok = verify_guard_code6(
+            &secret,
+            "APPROVE",
+            &self.device_id,
+            &lock_args_lower,
+            &digest_lower,
+            code,
+        )?;
+        if !ok {
+            let max_attempts = session_snapshot.max_attempts.max(1);
+            let attempts = self
+                .approve_failed_attempts
+                .get(&lock_args_lower)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            if attempts >= max_attempts {
+                self.pending_approval_session = None;
+                self.approve_failed_attempts.remove(&lock_args_lower);
+                self.approve_lockout_until_unix
+                    .insert(lock_args_lower, now_unix.saturating_add(APPROVAL_LOCKOUT_SECS));
+                self.updated_at_unix = now_unix;
+                self.save(device_state_path)?;
+                return Err(format!(
+                    "invalid 6-digit APPROVE confirmation code; maximum attempts reached — vault approval locked out for {APPROVAL_LOCKOUT_SECS}s."
+                ));
+            }
+            self.approve_failed_attempts
+                .insert(lock_args_lower, attempts);
+            if let Some(sess) = self.pending_approval_session.as_mut() {
+                sess.failed_attempts = attempts;
+            }
+            let remaining = max_attempts.saturating_sub(attempts);
+            self.updated_at_unix = now_unix;
+            self.save(device_state_path)?;
+            return Err(format!(
+                "invalid 6-digit APPROVE confirmation code ({remaining} attempt(s) remaining before lockout)."
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn consume_approval_session(
+        &mut self,
+        device_state_path: &Path,
+        session_id: &str,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        let matched_lock_args = self
+            .pending_approval_session
+            .as_ref()
+            .filter(|s| s.session_id == session_id.trim())
+            .map(|s| s.lock_args_hex.clone());
+        if let Some(lock_args_lower) = matched_lock_args {
+            self.approve_failed_attempts.remove(&lock_args_lower);
+            self.pending_approval_session = None;
+            self.updated_at_unix = now_unix;
+            self.save(device_state_path)?;
+        }
+        Ok(())
     }
 
     pub fn verify_approve_code(
@@ -1833,6 +2066,7 @@ impl DeviceGuardState {
             revision: self.revision,
             digest_hex: tx_hash_norm,
             inline_envelope_included: false,
+            session_id: None,
         })
     }
 
@@ -2723,5 +2957,278 @@ mod tests {
         raw_a[27] |= 0x40;
         let bad = format!("woov://guard/approve?p={}", URL_SAFE_NO_PAD.encode(&raw_a));
         assert!(decode_guard_uri::<GuardApprovePayload>(&bad, "approve").is_err());
+    }
+
+    #[test]
+    fn test_approval_session_lockout_mismatch_consume_and_replay() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_approval_lockout_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ks_path = dir.join("keystore.enc");
+        let dev_path = dir.join("device.json");
+        let now = 1_700_000_000u64;
+        let ks = UnlockedKeystore::create_new(&ks_path, "StrongVault!99", now).unwrap();
+        let mut st = DeviceGuardState::load_or_init(&dev_path, now).unwrap();
+        let env = ks
+            .read_or_seal_envelope(&ks_path, Some(st.build_envelope_meta(ks.total_vault_count(), now)))
+            .unwrap();
+        let pair_sess = st.begin_pairing(&dev_path, &env, now).unwrap();
+        let pp: GuardPairPayload = decode_guard_uri(&pair_sess.uri, "pair").unwrap();
+        let pair_code = compute_guard_code6(
+            &pp.pairing_secret_hex,
+            "PAIR",
+            &pp.device_id,
+            "pair",
+            &pp.keystore_digest_hex,
+        )
+        .unwrap();
+        st.confirm_pairing(&dev_path, &pair_code, ks.kdf_salt_b64(), now + 1)
+            .unwrap();
+
+        let lock_args = encode_0x(&[0x33; 32]);
+        let digest = encode_0x(&[0x44; 32]);
+        let sess = st
+            .build_approve_qr_session_with_persisted(
+                &dev_path,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest".into(),
+                "10000000000".into(),
+                "1500".into(),
+                now + 10,
+            )
+            .unwrap();
+        let sid = sess.session_id.expect("session_id must be present");
+        let valid_code = compute_guard_code6(
+            st.active_pairing_secret_hex.as_deref().unwrap(),
+            "APPROVE",
+            &st.device_id,
+            &lock_args,
+            &digest,
+            
+        )
+        .unwrap();
+        let wrong_code = if valid_code == "000000" { "111111" } else { "000000" };
+
+        // Mismatched parameters must fail without consuming session.
+        assert!(
+            st.verify_approval_session_code(
+                &dev_path,
+                &sid,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1evil",
+                "10000000000",
+                "1500",
+                &valid_code,
+                now + 11,
+            )
+            .is_err()
+        );
+        assert!(
+            st.verify_approval_session_code(
+                &dev_path,
+                &sid,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest",
+                "99999999999",
+                "1500",
+                &valid_code,
+                now + 11,
+            )
+            .is_err()
+        );
+        assert!(
+            st.verify_approval_session_code(
+                &dev_path,
+                &sid,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &encode_0x(&[0x55; 32]),
+                SighashModeArg::All,
+                "ckt1dest",
+                "10000000000",
+                "1500",
+                &valid_code,
+                now + 11,
+            )
+            .is_err()
+        );
+
+        // Correct code succeeds without consuming (transient RPC retry safety).
+        st.verify_approval_session_code(
+            &dev_path,
+            &sid,
+            VaultVariant::WotsC,
+            0,
+            &lock_args,
+            &digest,
+            SighashModeArg::All,
+            "ckt1dest",
+            "10000000000",
+            "1500",
+            &valid_code,
+            now + 12,
+        )
+        .unwrap();
+        assert!(st.pending_approval_session.is_some());
+
+        // Consume prevents replay.
+        st.consume_approval_session(&dev_path, &sid, now + 13).unwrap();
+        assert!(
+            st.verify_approval_session_code(
+                &dev_path,
+                &sid,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest",
+                "10000000000",
+                "1500",
+                &valid_code,
+                now + 14,
+            )
+            .is_err()
+        );
+
+        // Fresh session: 5 failed attempts trigger persistent lockout across disk reload.
+        let sess2 = st
+            .build_approve_qr_session_with_persisted(
+                &dev_path,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest".into(),
+                "10000000000".into(),
+                "1500".into(),
+                now + 20,
+            )
+            .unwrap();
+        let sid2 = sess2.session_id.unwrap();
+        // 3 wrong attempts on session 2...
+        for attempt in 1..=3u32 {
+            let err = st
+                .verify_approval_session_code(
+                    &dev_path,
+                    &sid2,
+                    VaultVariant::WotsC,
+                    0,
+                    &lock_args,
+                    &digest,
+                    SighashModeArg::All,
+                    "ckt1dest",
+                    "10000000000",
+                    "1500",
+                    wrong_code,
+                    now + 20 + u64::from(attempt),
+                )
+                .unwrap_err();
+            assert!(err.contains("remaining"), "expected remaining count, got: {err}");
+        }
+
+        // Re-issuing a fresh session must NOT reset the per-vault failed attempt counter!
+        let sess3 = st
+            .build_approve_qr_session_with_persisted(
+                &dev_path,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest".into(),
+                "10000000000".into(),
+                "1500".into(),
+                now + 24,
+            )
+            .unwrap();
+        assert_eq!(st.pending_approval_session.as_ref().unwrap().failed_attempts, 3);
+        let sid3 = sess3.session_id.unwrap();
+
+        // 2 more wrong attempts on session 3 MUST trigger the 5-minute lockout.
+        let err4 = st
+            .verify_approval_session_code(
+                &dev_path,
+                &sid3,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest",
+                "10000000000",
+                "1500",
+                wrong_code,
+                now + 25,
+            )
+            .unwrap_err();
+        assert!(err4.contains("1 attempt(s) remaining"), "got: {err4}");
+        let err5 = st
+            .verify_approval_session_code(
+                &dev_path,
+                &sid3,
+                VaultVariant::WotsC,
+                0,
+                &lock_args,
+                &digest,
+                SighashModeArg::All,
+                "ckt1dest",
+                "10000000000",
+                "1500",
+                wrong_code,
+                now + 26,
+            )
+            .unwrap_err();
+        assert!(err5.contains("locked out"), "expected lockout message, got: {err5}");
+        assert!(st.approve_failed_attempts.is_empty(), "counter cleared into lockout");
+
+        // Reload from disk: lockout persists and rejects even a brand-new QR or valid code.
+        let reloaded = DeviceGuardState::load_or_init(&dev_path, now + 30).unwrap();
+        assert!(reloaded.pending_approval_session.is_none());
+        assert!(reloaded.ensure_vault_not_locked_out(&lock_args, now + 30).is_err());
+        let mut reloaded_mut = reloaded;
+        assert!(
+            reloaded_mut
+                .build_approve_qr_session_with_persisted(
+                    &dev_path,
+                    VaultVariant::WotsC,
+                    0,
+                    &lock_args,
+                    &digest,
+                    SighashModeArg::All,
+                    "ckt1dest".into(),
+                    "10000000000".into(),
+                    "1500".into(),
+                    now + 30,
+                )
+                .is_err()
+        );
+        // After cooldown expires, new session works again.
+        assert!(
+            reloaded_mut
+                .ensure_vault_not_locked_out(&lock_args, now + 26 + APPROVAL_LOCKOUT_SECS)
+                .is_ok()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
