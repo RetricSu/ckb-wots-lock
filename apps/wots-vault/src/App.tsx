@@ -212,10 +212,12 @@ export function App() {
     index?: number;
   } | null>(null);
   const [guardCodeInput, setGuardCodeInput] = useState<string>("");
+  const [guardModalError, setGuardModalError] = useState<string | null>(null);
   const [sendApproveSession, setSendApproveSession] = useState<GuardQrSession | null>(null);
   const [sendApproveCode, setSendApproveCode] = useState<string>("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [lostPhoneModalOpen, setLostPhoneModalOpen] = useState<boolean>(false);
+  const [lostPhoneError, setLostPhoneError] = useState<string | null>(null);
   const [lostPhonePass, setLostPhonePass] = useState<string>("");
   const [lostPhoneConfirmed, setLostPhoneConfirmed] = useState<boolean>(false);
   const [lostPhoneChainSynced, setLostPhoneChainSynced] = useState<boolean>(false);
@@ -291,6 +293,27 @@ export function App() {
     }
   }, [locale]);
 
+  const closeGuardModal = () => {
+    const closing = guardModal;
+    setGuardModal(null);
+    setGuardModalError(null);
+    setGuardCodeInput("");
+    if (closing?.kind !== "pair") return;
+    // Closing a PAIR dialog (X, backdrop, Escape, Skip) must not leave a pending pairing
+    // secret or LAN-mounted base `.woov` alive indefinitely. Active pairing is untouched.
+    if (!previewMode) {
+      void invoke("cancel_guard_pairing").catch(() => {});
+    } else {
+      const next = {
+        ...previewGuard,
+        pendingPairingSecretHex: null,
+        pendingPairingDigestHex: null,
+      };
+      savePreviewGuardState(next);
+      setPreviewGuard(next);
+    }
+  };
+
   useEffect(() => {
     if (activeSheet === "none" && !importModalOpen && !guardModal && !lostPhoneModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -298,13 +321,28 @@ export function App() {
         setActiveSheet("none");
         setSendStep("form");
         setImportModalOpen(false);
+        if (guardModal?.kind === "pair") {
+          if (!previewMode) {
+            void invoke("cancel_guard_pairing").catch(() => {});
+          } else {
+            const next = {
+              ...previewGuard,
+              pendingPairingSecretHex: null,
+              pendingPairingDigestHex: null,
+            };
+            savePreviewGuardState(next);
+            setPreviewGuard(next);
+          }
+        }
         setGuardModal(null);
+        setGuardModalError(null);
         setLostPhoneModalOpen(false);
+        setLostPhoneError(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeSheet, importModalOpen, guardModal, lostPhoneModalOpen]);
+  }, [activeSheet, importModalOpen, guardModal, lostPhoneModalOpen, previewMode, previewGuard]);
 
   const activeDeployment = useMemo(() => {
     const exact = deployments.find(
@@ -901,49 +939,59 @@ export function App() {
     }
   };
 
+  const formatGuardActionError = (err: unknown): string => {
+    const raw = String(err instanceof Error ? err.message : err);
+    const lower = raw.toLowerCase();
+    if (lower.includes("6-digit pair confirmation code")) return t.guard.invalidPairCodeErr;
+    if (lower.includes("6-digit backup confirmation code")) return t.guard.invalidBackupCodeErr;
+    if (lower.includes("6-digit burn confirmation code")) return t.guard.invalidBurnCodeErr;
+    if (lower.includes("6-digit handover confirmation code")) return t.guard.invalidHandoverCodeErr;
+    return raw;
+  };
+
   const handleOpenBackupQr = async (variant: VaultVariant, index: number, explicitVault?: VaultInfo) => {
+    if (busyAction) return;
     setGuardCodeInput("");
-    if (previewMode) {
-      const target =
-        explicitVault ??
-        previewStore[variant]?.find((v) => v.info.index === index)?.info;
-      if (!target) return;
-      try {
+    setGuardModalError(null);
+    setBusyAction(t.guard.preparingGuardQr);
+    try {
+      if (previewMode) {
+        const target =
+          explicitVault ??
+          previewStore[variant]?.find((v) => v.info.index === index)?.info;
+        if (!target) return;
         const { nextState, session } = await previewGetBackupQr(previewGuard, target);
         setPreviewGuard(nextState);
         setGuardModal({ kind: "backup", session, variant, index });
-      } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
+        return;
       }
-      return;
-    }
-    try {
       const session = await invoke<GuardQrSession>("get_vault_backup_qr", {
         variant,
         index,
       });
       setGuardModal({ kind: "backup", session, variant, index });
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleOpenBurnSyncQr = async (variant: VaultVariant, index: number, explicitVault?: VaultInfo) => {
+    if (busyAction) return;
     setGuardCodeInput("");
-    if (previewMode) {
-      const target =
-        explicitVault ??
-        previewStore[variant]?.find((v) => v.info.index === index)?.info;
-      if (!target?.burnRecord || !canSyncBurnToGuard(target.burnRecord)) return;
-      try {
+    setGuardModalError(null);
+    setBusyAction(t.guard.preparingGuardQr);
+    try {
+      if (previewMode) {
+        const target =
+          explicitVault ??
+          previewStore[variant]?.find((v) => v.info.index === index)?.info;
+        if (!target?.burnRecord || !canSyncBurnToGuard(target.burnRecord)) return;
         const session = await previewBuildBurnQr(previewGuard, target);
         setGuardModal({ kind: "burn", session, variant, index });
-      } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
+        return;
       }
-      return;
-    }
-    try {
       const session = await invoke<GuardQrSession>("get_burn_receipt_qr", {
         variant,
         index,
@@ -951,47 +999,51 @@ export function App() {
       });
       setGuardModal({ kind: "burn", session, variant, index });
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleStartPairing = async () => {
+    if (busyAction) return;
     setGuardCodeInput("");
-    if (previewMode) {
-      try {
+    setGuardModalError(null);
+    setBusyAction(t.guard.preparingGuardQr);
+    try {
+      if (previewMode) {
         const { nextState, session } = await previewBeginPairing(previewGuard);
         setPreviewGuard(nextState);
         setGuardModal({ kind: "pair", session });
-      } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
+        return;
       }
-      return;
-    }
-    try {
       const session = await invoke<GuardQrSession>("begin_guard_pairing");
       setGuardModal({ kind: "pair", session });
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleStartHandover = async () => {
+    if (busyAction) return;
     setGuardCodeInput("");
-    if (previewMode) {
-      try {
+    setGuardModalError(null);
+    setBusyAction(t.guard.preparingGuardQr);
+    try {
+      if (previewMode) {
         const { nextState, session } = await previewBeginHandover(previewGuard);
         setPreviewGuard(nextState);
         setGuardModal({ kind: "handover", session });
-      } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
+        return;
       }
-      return;
-    }
-    try {
       const session = await invoke<GuardQrSession>("begin_guard_handover");
       setGuardModal({ kind: "handover", session });
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setNotice({ kind: "err", text: String(err instanceof Error ? err.message : err) });
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -1016,12 +1068,14 @@ export function App() {
   };
 
   const handleConfirmGuardModal = async () => {
-    if (!guardModal) return;
+    if (!guardModal || busyAction) return;
     const code = normalizeGuardCodeInput(guardCodeInput);
     if (code.length !== 6) return;
 
-    if (previewMode) {
-      try {
+    setGuardModalError(null);
+    setBusyAction(t.guard.verifyingCodeBusy);
+    try {
+      if (previewMode) {
         if (guardModal.kind === "pair") {
           const next = await previewConfirmPairing(previewGuard, code);
           setPreviewGuard(next);
@@ -1037,6 +1091,7 @@ export function App() {
           }));
           setGuardModal(null);
           setGuardCodeInput("");
+          setGuardModalError(null);
           setNotice({ kind: "ok", text: t.guard.pairConfirmedOk });
         } else if (guardModal.kind === "backup" && guardModal.variant && guardModal.index != null) {
           const target = previewStore[guardModal.variant]?.find(
@@ -1055,6 +1110,7 @@ export function App() {
           }));
           setGuardModal(null);
           setGuardCodeInput("");
+          setGuardModalError(null);
           setNotice({ kind: "ok", text: t.guard.backupConfirmedOk(guardModal.index) });
         } else if (guardModal.kind === "burn" && guardModal.variant && guardModal.index != null) {
           const target = previewStore[guardModal.variant]?.find(
@@ -1094,75 +1150,76 @@ export function App() {
           setPreviewGuard(nextGuard);
           setGuardModal(null);
           setGuardCodeInput("");
+          setGuardModalError(null);
           setNotice({ kind: "ok", text: t.guard.burnSyncedOk(guardModal.index) });
         } else if (guardModal.kind === "handover") {
           const next = await previewConfirmHandover(previewGuard, code);
           setPreviewGuard(next);
           setGuardModal(null);
           setGuardCodeInput("");
+          setGuardModalError(null);
           setNotice({ kind: "ok", text: t.guard.handoverConfirmedOk });
         }
-      } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
-      }
-      return;
-    }
+      } else {
+        // Phase 1: commit ONLY the confirmation command on PC. Once this succeeds, the modal
+        // MUST close on success — post-confirm RPC chain sync failures are non-fatal background
+        // refreshes and must never masquerade as "wrong code / pairing failed".
+        if (guardModal.kind === "pair") {
+          const st = await invoke<GuardStatus>("confirm_guard_pairing", { code });
+          setGuardStatus(st);
+        } else if (guardModal.kind === "backup" && guardModal.variant && guardModal.index != null) {
+          const snap = await invoke<WalletSnapshot>("confirm_vault_backup", {
+            variant: guardModal.variant,
+            index: guardModal.index,
+            code,
+          });
+          setWallet(snap);
+        } else if (guardModal.kind === "burn" && guardModal.variant && guardModal.index != null) {
+          await invoke<BurnRecord>("confirm_burn_receipt_sync", {
+            variant: guardModal.variant,
+            index: guardModal.index,
+            code,
+            rpcUrl: activeDeployment?.rpcUrl ?? null,
+          });
+        } else if (guardModal.kind === "handover") {
+          const st = await invoke<GuardStatus>("confirm_guard_handover", { code });
+          setGuardStatus(st);
+        }
 
-    try {
-      if (guardModal.kind === "pair") {
-        const st = await invoke<GuardStatus>("confirm_guard_pairing", { code });
-        setGuardStatus(st);
-        const snap = await invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant });
-        setWallet(snap);
-        if (activeDeployment && client) {
-          await syncChain(snap, activeDeployment, client, feePayerPrivKey);
+        const closedKind = guardModal.kind;
+        const closedIndex = guardModal.index ?? 0;
+        setGuardModal(null);
+        setGuardCodeInput("");
+        setGuardModalError(null);
+        if (closedKind === "pair") setNotice({ kind: "ok", text: t.guard.pairConfirmedOk });
+        else if (closedKind === "backup") setNotice({ kind: "ok", text: t.guard.backupConfirmedOk(closedIndex) });
+        else if (closedKind === "burn") setNotice({ kind: "ok", text: t.guard.burnSyncedOk(closedIndex) });
+        else if (closedKind === "handover") setNotice({ kind: "ok", text: t.guard.handoverConfirmedOk });
+
+        // Phase 2: best-effort local wallet / chain refresh after modal already closed.
+        if (closedKind !== "handover") {
+          try {
+            await refreshGuardStatus();
+            const snap = await invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant });
+            setWallet(snap);
+            if (activeDeployment && client) {
+              await syncChain(snap, activeDeployment, client, feePayerPrivKey).catch(() => {});
+            }
+          } catch {
+            // Already committed on PC; background refresh will retry on next manual refresh.
+          }
         }
-        setGuardModal(null);
-        setGuardCodeInput("");
-        setNotice({ kind: "ok", text: t.guard.pairConfirmedOk });
-      } else if (guardModal.kind === "backup" && guardModal.variant && guardModal.index != null) {
-        const snap = await invoke<WalletSnapshot>("confirm_vault_backup", {
-          variant: guardModal.variant,
-          index: guardModal.index,
-          code,
-        });
-        setWallet(snap);
-        if (activeDeployment && client) {
-          await syncChain(snap, activeDeployment, client, feePayerPrivKey);
-        }
-        await refreshGuardStatus();
-        setGuardModal(null);
-        setGuardCodeInput("");
-        setNotice({ kind: "ok", text: t.guard.backupConfirmedOk(guardModal.index) });
-      } else if (guardModal.kind === "burn" && guardModal.variant && guardModal.index != null) {
-        await invoke<BurnRecord>("confirm_burn_receipt_sync", {
-          variant: guardModal.variant,
-          index: guardModal.index,
-          code,
-          rpcUrl: activeDeployment?.rpcUrl ?? null,
-        });
-        const snap = await invoke<WalletSnapshot>("load_wallet", { variant: selectedVariant });
-        setWallet(snap);
-        if (activeDeployment && client) {
-          await syncChain(snap, activeDeployment, client, feePayerPrivKey);
-        }
-        await refreshGuardStatus();
-        setGuardModal(null);
-        setGuardCodeInput("");
-        setNotice({ kind: "ok", text: t.guard.burnSyncedOk(guardModal.index) });
-      } else if (guardModal.kind === "handover") {
-        const st = await invoke<GuardStatus>("confirm_guard_handover", { code });
-        setGuardStatus(st);
-        setGuardModal(null);
-        setGuardCodeInput("");
-        setNotice({ kind: "ok", text: t.guard.handoverConfirmedOk });
+        return;
       }
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setGuardModalError(formatGuardActionError(err));
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const verifyChainSyncForRecovery = async (): Promise<number | null> => {
+    setLostPhoneError(null);
     if (previewMode) {
       const tipNum = Number(PREVIEW_TIP_BLOCK);
       setLostPhoneChainSynced(true);
@@ -1173,7 +1230,7 @@ export function App() {
     if (!activeDeployment || !client) {
       setLostPhoneChainSynced(false);
       setLostPhoneSyncedTip(null);
-      setNotice({ kind: "err", text: t.guard.chainSyncRequiredErr });
+      setLostPhoneError(t.guard.chainSyncRequiredErr);
       return null;
     }
     try {
@@ -1194,7 +1251,7 @@ export function App() {
     } catch (err) {
       setLostPhoneChainSynced(false);
       setLostPhoneSyncedTip(null);
-      setNotice({ kind: "err", text: `${t.guard.chainSyncRequiredErr} (${String(err)})` });
+      setLostPhoneError(`${t.guard.chainSyncRequiredErr} (${String(err instanceof Error ? err.message : err)})`);
       return null;
     } finally {
       setBusyAction(null);
@@ -1202,9 +1259,10 @@ export function App() {
   };
 
   const handleResetLostPhone = async () => {
-    if (!lostPhoneConfirmed || !lostPhoneChainSynced || !lostPhoneSyncedTip || lostPhoneSyncedTip <= 0) {
+    if (!lostPhoneConfirmed || !lostPhoneChainSynced || !lostPhoneSyncedTip || lostPhoneSyncedTip <= 0 || busyAction) {
       return;
     }
+    setLostPhoneError(null);
     if (previewMode) {
       const resetBase: PreviewGuardInternalState = {
         ...previewGuard,
@@ -1223,6 +1281,7 @@ export function App() {
       setLostPhoneChainSynced(false);
       setLostPhoneSyncedTip(null);
       setGuardCodeInput("");
+      setGuardModalError(null);
       setGuardModal({ kind: "pair", session });
       return;
     }
@@ -1240,9 +1299,10 @@ export function App() {
       setLostPhoneChainSynced(false);
       setLostPhoneSyncedTip(null);
       setGuardCodeInput("");
+      setGuardModalError(null);
       setGuardModal({ kind: "pair", session });
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setLostPhoneError(String(err instanceof Error ? err.message : err));
     } finally {
       setBusyAction(null);
     }
@@ -3901,7 +3961,19 @@ export function App() {
                         <Smartphone size={13} />
                         <span>{t.guard.pairBtn}</span>
                       </button>
-                    ) : null}
+                    ) : (
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-secondary"
+                        onClick={() => void handleStartPairing()}
+                        disabled={!!busyAction}
+                        title={t.guard.repairHint}
+                        data-testid="guard-repair-btn"
+                      >
+                        <Smartphone size={13} />
+                        <span>{t.guard.repairBtn}</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -3977,6 +4049,15 @@ export function App() {
                   </div>
                 </div>
 
+                {guardStatus.paired &&
+                  !guardStatus.needsHandover &&
+                  !guardStatus.needsResync &&
+                  !guardStatus.recoveryPending && (
+                    <div className="ok-inline-info" style={{ marginBottom: 8 }}>
+                      <span>{t.guard.repairHint}</span>
+                    </div>
+                  )}
+
                 {/* Built-in LAN HTTPS server entry QR: phone scans once to open Guard page */}
                 <div id="woov-companion-guide">
                   <GuardLanConnectBox locale={locale} />
@@ -4034,7 +4115,7 @@ export function App() {
                 <details className="guard-advanced-details">
                   <summary>{t.guard.advancedSettingsToggle}</summary>
                   <div className="guard-advanced-body">
-                    {!guardStatus.needsHandover && (
+                    {!guardStatus.paired && !guardStatus.needsHandover && (
                       <div className="ok-setting-row guard-inline-setting-row">
                         <div className="ok-setting-label">
                           <strong>{t.guard.handoverBtn}</strong>
@@ -4066,6 +4147,7 @@ export function App() {
                             setLostPhoneConfirmed(false);
                             setLostPhoneChainSynced(false);
                             setLostPhoneSyncedTip(null);
+                            setLostPhoneError(null);
                             setLostPhoneModalOpen(true);
                           }}
                         >
@@ -4880,7 +4962,7 @@ export function App() {
       {guardModal && (
         <div
           className="ok-backdrop"
-          onClick={() => setGuardModal(null)}
+          onClick={closeGuardModal}
           role="dialog"
           aria-modal="true"
           aria-label="Mobile Guard QR"
@@ -4890,7 +4972,7 @@ export function App() {
               resetKey={guardModal.session.uri}
               title={t.guard.qrPanelErrorTitle}
               dismissLabel={t.common.close}
-              onDismiss={() => setGuardModal(null)}
+              onDismiss={closeGuardModal}
             >
             <div className="ok-sheet-head">
               <h2 className="ok-sheet-title">
@@ -4903,7 +4985,7 @@ export function App() {
               <button
                 type="button"
                 className="ok-icon-btn"
-                onClick={() => setGuardModal(null)}
+                onClick={closeGuardModal}
                 aria-label={t.common.close}
               >
                 <X size={16} />
@@ -4936,6 +5018,9 @@ export function App() {
               {guardModal.kind === "burn" && t.guard.modalBurnSub}
               {guardModal.kind === "handover" && t.guard.modalHandoverSub}
             </p>
+            {guardModal.kind === "pair" && (
+              <p className="muted guard-modal-sub" style={{ fontSize: 12 }}>{t.guard.modalPairLanHint}</p>
+            )}
 
             <div className="ok-qr-center">
               <QrCodeBox
@@ -4992,11 +5077,21 @@ export function App() {
                   inputMode="numeric"
                   maxLength={9}
                   placeholder={t.guard.codeInputPlaceholder}
+                  autoComplete="one-time-code"
                   value={guardCodeInput}
-                  onChange={(e) => setGuardCodeInput(e.target.value)}
+                  onChange={(e) => {
+                    setGuardCodeInput(e.target.value.replace(/[^\d\s-]/g, ""));
+                    if (guardModalError) setGuardModalError(null);
+                  }}
                   autoFocus
                 />
               </div>
+
+              {guardModalError && (
+                <div className="ok-warn-strip" role="alert" data-testid="guard-modal-error">
+                  {guardModalError}
+                </div>
+              )}
 
               <button
                 type="submit"
@@ -5004,14 +5099,14 @@ export function App() {
                 disabled={normalizeGuardCodeInput(guardCodeInput).length !== 6 || !!busyAction}
               >
                 <ShieldCheck size={15} />
-                <span>{t.guard.confirmCodeBtn}</span>
+                <span>{busyAction ? busyAction : t.guard.confirmCodeBtn}</span>
               </button>
 
               {guardModal.kind === "burn" && (
                 <button
                   type="button"
                   className="ok-btn ok-btn-rect ok-btn-ghost ok-btn-full"
-                  onClick={() => setGuardModal(null)}
+                  onClick={closeGuardModal}
                 >
                   {t.guard.skipForNowBtn}
                 </button>
@@ -5026,7 +5121,10 @@ export function App() {
       {lostPhoneModalOpen && guardStatus && (
         <div
           className="ok-backdrop"
-          onClick={() => setLostPhoneModalOpen(false)}
+          onClick={() => {
+            setLostPhoneModalOpen(false);
+            setLostPhoneError(null);
+          }}
           role="dialog"
           aria-modal="true"
           aria-label={t.guard.lostPhoneTitle}
@@ -5037,7 +5135,10 @@ export function App() {
               <button
                 type="button"
                 className="ok-icon-btn"
-                onClick={() => setLostPhoneModalOpen(false)}
+                onClick={() => {
+                  setLostPhoneModalOpen(false);
+                  setLostPhoneError(null);
+                }}
                 aria-label={t.common.close}
               >
                 <X size={16} />
@@ -5089,7 +5190,10 @@ export function App() {
               <input
                 type="checkbox"
                 checked={lostPhoneConfirmed}
-                onChange={(e) => setLostPhoneConfirmed(e.target.checked)}
+                onChange={(e) => {
+                  setLostPhoneConfirmed(e.target.checked);
+                  if (lostPhoneError) setLostPhoneError(null);
+                }}
               />
               <span>{t.guard.lostPhoneCheckbox}</span>
             </label>
@@ -5104,8 +5208,17 @@ export function App() {
                   type="password"
                   placeholder={t.auth.passphrasePlaceholder}
                   value={lostPhonePass}
-                  onChange={(e) => setLostPhonePass(e.target.value)}
+                  onChange={(e) => {
+                    setLostPhonePass(e.target.value);
+                    if (lostPhoneError) setLostPhoneError(null);
+                  }}
                 />
+              </div>
+            )}
+
+            {lostPhoneError && (
+              <div className="ok-warn-strip" role="alert" data-testid="lost-phone-error">
+                {lostPhoneError}
               </div>
             )}
 

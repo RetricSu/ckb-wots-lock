@@ -631,13 +631,25 @@ fn begin_guard_pairing(
     let now = now_unix();
     let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
     let env = ks.read_or_seal_envelope(&state.keystore_path, Some(meta))?;
+    let pair_base_json = lan_server::build_pair_base_json(&env)?;
     let session = guard_st.begin_pairing(&state.device_state_path, &env, now)?;
     // Expose the already-encrypted base `.woov` on LAN HTTPS only while this PAIR session is
     // pending; phone verifies its SHA-256 digest against the PAIR QR before accepting it.
-    if let Ok(json) = lan_server::build_pair_base_json(&env) {
-        lan.set_pair_base(json);
-    }
+    lan.set_pair_base(pair_base_json);
     Ok(session)
+}
+
+#[tauri::command]
+fn cancel_guard_pairing(
+    state: State<'_, AppState>,
+    lan: State<'_, lan_server::LanGuardServer>,
+) -> Result<(), String> {
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    guard_st.cancel_pending_pairing(&state.device_state_path, now_unix())?;
+    // Closing/cancelling the PAIR dialog must also unmount the LAN-served base envelope so
+    // encrypted keystores are not left downloadable on the LAN indefinitely.
+    lan.clear_pair_base();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1029,8 +1041,12 @@ fn reset_guard_for_lost_phone(
     meta.guard_enabled = true;
     ks.save_durable_with_meta(&state.keystore_path, Some(meta))?;
     let env = ks.read_or_seal_envelope(&state.keystore_path, None)?;
+    let pair_base_json = lan_server::build_pair_base_json(&env)?;
     let session = guard_st.reset_for_lost_phone(&state.device_state_path, &env, now)?;
-    lan.clear_pair_base();
+    // Lost-phone recovery also uses a lightweight PAIR QR: mount this exact base envelope on LAN
+    // so the replacement phone can fetch it directly (digest-verified against the PAIR QR)
+    // instead of forcing manual file export + transfer during disaster recovery.
+    lan.set_pair_base(pair_base_json);
     Ok(session)
 }
 
@@ -1159,6 +1175,7 @@ pub fn run() {
             get_guard_status,
             set_guard_device_name,
             begin_guard_pairing,
+            cancel_guard_pairing,
             confirm_guard_pairing,
             get_vault_backup_qr,
             confirm_vault_backup,
