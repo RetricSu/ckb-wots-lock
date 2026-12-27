@@ -1179,20 +1179,120 @@ export function createEmptyMobileGuardState(): MobileGuardState {
   };
 }
 
+export function isValidPairingSecretHex(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^0x[0-9a-fA-F]{64}$/.test(value.trim())
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Normalizes persisted/parsed guard state so nullable/missing dictionary fields can never
+ * overwrite `{}` defaults and cause `Object.keys(...)` crashes on render.
+ */
+export function normalizeMobileGuardState(
+  parsed: Partial<MobileGuardState> | null | undefined,
+): MobileGuardState {
+  const src = isPlainRecord(parsed) ? parsed : {};
+  const base = createEmptyMobileGuardState();
+  const dictOr = <T,>(v: unknown): Record<string, T> =>
+    isPlainRecord(v) ? (v as Record<string, T>) : {};
+  const numOr = (v: unknown, fallback: number) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback;
+  return {
+    ...base,
+    ...src,
+    version: 1,
+    paired: Boolean(src.paired),
+    activeDeviceId: typeof src.activeDeviceId === "string" && src.activeDeviceId ? src.activeDeviceId : null,
+    activeDeviceName: typeof src.activeDeviceName === "string" ? src.activeDeviceName : null,
+    pairingSecretHex: isValidPairingSecretHex(src.pairingSecretHex)
+      ? (src.pairingSecretHex as string).toLowerCase()
+      : null,
+    revision: numOr(src.revision, 0),
+    kdfSaltB64: typeof src.kdfSaltB64 === "string" && src.kdfSaltB64 ? src.kdfSaltB64 : null,
+    baseEnvelope: isPlainRecord(src.baseEnvelope)
+      ? (src.baseEnvelope as unknown as EncryptedEnvelope)
+      : null,
+    incrementalPatches: dictOr<EncryptedVaultPatch>(src.incrementalPatches),
+    everPatchedLockArgs: dictOr<true>(src.everPatchedLockArgs),
+    approvedVaults: dictOr<ApprovedVaultEntry>(src.approvedVaults),
+    publicBurnReceipts: dictOr<PublicBurnReceipt>(src.publicBurnReceipts),
+    previousBinding: isPlainRecord(src.previousBinding)
+      ? (src.previousBinding as unknown as PreviousPcBinding)
+      : null,
+    unsavedChanges: numOr(src.unsavedChanges, 0),
+    lastSavedAtUnix: typeof src.lastSavedAtUnix === "number" ? src.lastSavedAtUnix : null,
+    updatedAtUnix: numOr(src.updatedAtUnix, base.updatedAtUnix),
+  };
+}
+
+export type ValidateImportedGuardStateResult =
+  | { ok: true; state: MobileGuardState }
+  | { ok: false; error: string };
+
+/**
+ * Validates an imported Guard State JSON file before allowing it to replace local state.
+ * Rejects malformed shapes and `paired: true` states missing a valid device binding / secret.
+ */
+export function validateImportedMobileGuardState(
+  value: unknown,
+): ValidateImportedGuardStateResult {
+  if (!isPlainRecord(value)) {
+    return { ok: false, error: "Guard state file must be a JSON object." };
+  }
+  if (value.version !== 1) {
+    return { ok: false, error: "Unsupported Guard state version (expected version: 1)." };
+  }
+  if (
+    value.revision !== undefined &&
+    (typeof value.revision !== "number" ||
+      !Number.isSafeInteger(value.revision) ||
+      value.revision < 0)
+  ) {
+    return { ok: false, error: "Invalid revision field in Guard state file." };
+  }
+  for (const key of [
+    "incrementalPatches",
+    "everPatchedLockArgs",
+    "approvedVaults",
+    "publicBurnReceipts",
+  ] as const) {
+    const v = value[key];
+    if (v !== undefined && v !== null && !isPlainRecord(v)) {
+      return { ok: false, error: `Invalid ${key} map in Guard state file.` };
+    }
+  }
+  if (value.pairingSecretHex !== undefined && value.pairingSecretHex !== null) {
+    if (!isValidPairingSecretHex(value.pairingSecretHex)) {
+      return { ok: false, error: "Invalid pairing secret in Guard state file." };
+    }
+  }
+  if (value.paired) {
+    if (typeof value.activeDeviceId !== "string" || !value.activeDeviceId.trim()) {
+      return { ok: false, error: "Paired Guard state is missing activeDeviceId." };
+    }
+    if (!isValidPairingSecretHex(value.pairingSecretHex)) {
+      return { ok: false, error: "Paired Guard state is missing a valid pairingSecretHex." };
+    }
+  }
+  const state = normalizeMobileGuardState(value as Partial<MobileGuardState>);
+  // Fail closed if normalization had to drop a broken pairing secret on a paired record.
+  if (state.paired && (!state.activeDeviceId || !state.pairingSecretHex)) {
+    return { ok: false, error: "Guard state pairing binding is incomplete." };
+  }
+  return { ok: true, state };
+}
+
 export function loadMobileGuardState(): MobileGuardState {
   try {
     const raw = localStorage.getItem(MOBILE_GUARD_STORAGE_KEY);
     if (!raw) return createEmptyMobileGuardState();
-    const parsed = JSON.parse(raw) as Partial<MobileGuardState>;
-    return {
-      ...createEmptyMobileGuardState(),
-      ...parsed,
-      version: 1,
-      incrementalPatches: parsed.incrementalPatches ?? {},
-      everPatchedLockArgs: parsed.everPatchedLockArgs ?? {},
-      approvedVaults: parsed.approvedVaults ?? {},
-      publicBurnReceipts: parsed.publicBurnReceipts ?? {},
-    };
+    return normalizeMobileGuardState(JSON.parse(raw) as Partial<MobileGuardState>);
   } catch {
     return createEmptyMobileGuardState();
   }

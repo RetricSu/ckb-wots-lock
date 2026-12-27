@@ -1339,6 +1339,29 @@ impl DeviceGuardState {
         self.pending_handover_digest_hex = None;
     }
 
+    /// Cancels an unconfirmed PAIR session without touching the active pairing binding.
+    /// Used when the user closes the PAIR dialog on desktop so the pending secret is not
+    /// left live on disk while an existing pairing (Re-Pair / Resync) keeps working.
+    pub fn cancel_pending_pairing(
+        &mut self,
+        device_state_path: &Path,
+        now_unix: u64,
+    ) -> Result<bool, String> {
+        if self.pending_pairing_secret_hex.is_none()
+            && self.pending_pairing_digest_hex.is_none()
+        {
+            return Ok(false);
+        }
+        if let Some(ref mut s) = self.pending_pairing_secret_hex {
+            s.zeroize();
+        }
+        self.pending_pairing_secret_hex = None;
+        self.pending_pairing_digest_hex = None;
+        self.updated_at_unix = now_unix;
+        self.save(device_state_path)?;
+        Ok(true)
+    }
+
     pub fn clear_active_secret(&mut self) {
         if let Some(ref mut s) = self.active_pairing_secret_hex {
             s.zeroize();
@@ -1863,6 +1886,74 @@ impl DeviceGuardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cancel_pending_pairing_preserves_active_pairing_and_repair_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_cancel_pair_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ks_path = dir.join("keystore.enc");
+        let dev_path = dir.join("device.json");
+        let ks = UnlockedKeystore::create_new(&ks_path, "cancel-pair-pass", 1_700_000_000).unwrap();
+        let mut st = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).unwrap();
+        let env = ks
+            .read_or_seal_envelope(&ks_path, Some(st.build_envelope_meta(ks.total_vault_count(), 1_700_000_001)))
+            .unwrap();
+
+        // No pending session: cancel is a no-op.
+        assert!(!st.cancel_pending_pairing(&dev_path, 1_700_000_001).unwrap());
+
+        // Initial pair + confirm.
+        let s1 = st.begin_pairing(&dev_path, &env, 1_700_000_002).unwrap();
+        let p1: GuardPairPayload = decode_guard_uri(&s1.uri, "pair").unwrap();
+        let c1 = compute_guard_code6(
+            &p1.pairing_secret_hex,
+            "PAIR",
+            &p1.device_id,
+            "pair",
+            &p1.keystore_digest_hex,
+        )
+        .unwrap();
+        st.confirm_pairing(&dev_path, &c1, ks.kdf_salt_b64(), 1_700_000_003)
+            .unwrap();
+        assert!(st.paired);
+        let active_secret = st.active_pairing_secret_hex.clone().unwrap();
+
+        // Re-Pair starts a pending secret without replacing active secret until confirm;
+        // cancelling the Re-Pair modal must leave active pairing fully operational.
+        let s2 = st.begin_pairing(&dev_path, &env, 1_700_000_004).unwrap();
+        let p2: GuardPairPayload = decode_guard_uri(&s2.uri, "pair").unwrap();
+        assert_ne!(p2.pairing_secret_hex, p1.pairing_secret_hex);
+        assert!(st.cancel_pending_pairing(&dev_path, 1_700_000_005).unwrap());
+        assert!(st.pending_pairing_secret_hex.is_none());
+        assert!(st.pending_pairing_digest_hex.is_none());
+        assert_eq!(st.active_pairing_secret_hex.as_deref(), Some(active_secret.as_str()));
+        assert!(st.paired);
+
+        let reloaded = DeviceGuardState::load_or_init(&dev_path, 1_700_000_006).unwrap();
+        assert!(reloaded.paired);
+        assert!(reloaded.pending_pairing_secret_hex.is_none());
+        assert_eq!(reloaded.active_pairing_secret_hex.as_deref(), Some(active_secret.as_str()));
+        let lock_args_hex = encode_0x(&[0xab; 32]);
+        let valid_code = compute_guard_code6(
+            &active_secret,
+            "BACKUP",
+            &reloaded.device_id,
+            &lock_args_hex,
+            "0x1234",
+        )
+        .unwrap();
+        assert!(reloaded
+            .verify_backup_code(&lock_args_hex, "0x1234", &valid_code)
+            .is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_rfc4231_hmac_sha256_vectors() {

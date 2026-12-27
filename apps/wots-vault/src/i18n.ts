@@ -372,6 +372,14 @@ export interface Translations {
     modalPairTitle: string;
     modalPairSubInline: string;
     modalPairSubExternal: string;
+    modalPairLanHint: string;
+    repairHint: string;
+    preparingGuardQr: string;
+    verifyingCodeBusy: string;
+    invalidPairCodeErr: string;
+    invalidBackupCodeErr: string;
+    invalidBurnCodeErr: string;
+    invalidHandoverCodeErr: string;
     modalBackupTitle: (index: number) => string;
     modalBackupSub: string;
     modalBurnTitle: (index: number) => string;
@@ -480,10 +488,18 @@ export interface Translations {
     codeCardHint: string;
     dismissBtn: string;
     pairTitle: string;
+    pairRepairTitle: string;
+    pairRebindNote: string;
+    pairIdempotentNote: string;
+    handoverIdempotentNote: string;
+    pairStateChangedRetryErr: string;
+    handoverStateChangedRetryErr: string;
     pairInlineOk: string;
     pairNeedBase: string;
     fetchBaseFromPcBtn: string;
     fetchBaseFromPcFailed: string;
+    fetchBaseNoSessionErr: string;
+    fetchBaseTimeoutErr: string;
     pairBaseMatched: string;
     pairBaseMismatch: string;
     pairConfirmBtn: string;
@@ -496,6 +512,7 @@ export interface Translations {
     approveWarn: string;
     blockInactiveTitle: string;
     blockInactiveDesc: (incomingId: string, activeId: string) => string;
+    blockInactiveUnpairedHint: string;
     blockDoubleSignTitle: string;
     blockDoubleSignDesc: (prevDigest: string, newDigest: string) => string;
     blockStaleHandoverTitle: string;
@@ -519,6 +536,7 @@ export interface Translations {
     blockSaltMismatchTitle: string;
     blockSaltMismatchDesc: string;
     burnTitle: (index: number) => string;
+    burnIdempotentNote: string;
     burnConfirmBtn: string;
     handoverTitle: string;
     handoverWarn: (oldName: string, newName: string) => string;
@@ -548,6 +566,14 @@ export interface Translations {
     showTechDetails: string;
     handoverRevAlignNote: (incomingRev: number, nextRev: number) => string;
     undoHandoverBtn: string;
+    resetGuardConfirmTitle: string;
+    resetGuardConfirmDesc: string;
+    resetGuardConfirmBtn: string;
+    importGuardConfirmTitle: string;
+    importGuardConfirmDesc: string;
+    importGuardConfirmBtn: string;
+    importGuardInvalidErr: (detail: string) => string;
+    cancelBtn: string;
   };
 }
 
@@ -950,6 +976,20 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "Scan this QR with WOOV Mobile Guard (includes compact encrypted base .woov snapshot), then enter the 6-digit PAIR code shown on your phone.",
       modalPairSubExternal:
         "Scan this QR inside the Guard page on your phone, confirm the base backup on phone, then enter the 6-digit code shown there.",
+      modalPairLanHint:
+        "Tip: keep this dialog open — after scanning PAIR inside the phone's Guard page, the phone can tap 'Fetch from PC (LAN)' to pull and checksum-verify the encrypted base .woov automatically. Export base .woov below is only needed if phone cannot reach this PC's LAN page.",
+      repairHint:
+        "If your phone cleared browser data, was reset, or you want to bind a replacement phone while this PC stays active, click Re-Pair Phone. Cancelling midway keeps your current pairing working.",
+      preparingGuardQr: "Preparing Mobile Guard QR…",
+      verifyingCodeBusy: "Verifying 6-digit code…",
+      invalidPairCodeErr:
+        "Incorrect 6-digit PAIR code. Confirm your phone shows the code for the latest PAIR QR currently on this PC and try again.",
+      invalidBackupCodeErr:
+        "Incorrect 6-digit BACKUP code. Re-check the code shown on your phone and try again.",
+      invalidBurnCodeErr:
+        "Incorrect 6-digit BURN code. Re-check the code shown on your phone and try again.",
+      invalidHandoverCodeErr:
+        "Incorrect 6-digit HANDOVER code. Re-check the code shown on your phone and try again.",
       modalBackupTitle: (i) => `Shadow Backup · Vault #${i}`,
       modalBackupSub:
         "Scan with the Guard page on your phone to save the encrypted backup, then enter the 6-digit code to unlock receiving.",
@@ -1081,14 +1121,30 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       codeCardHint: "Type these 6 digits into WOOV Desktop to complete this step.",
       dismissBtn: "Done",
       pairTitle: "Pair New Desktop PC",
+      pairRepairTitle: "Re-Pair This Desktop PC",
+      pairRebindNote:
+        "This PC is already paired on your phone. Confirming updates the pairing key to match this latest QR from the same PC; existing shadow backups and approvals are kept.",
+      pairIdempotentNote:
+        "Already paired with this exact session — re-showing the same PAIR code (no need to fetch base .woov again).",
+      handoverIdempotentNote:
+        "Handover already saved on this phone — re-showing the same HANDOVER code. Enter it on the new PC to finish.",
+      pairStateChangedRetryErr:
+        "Pairing state on this phone just changed (possibly in another tab). Review the updated prompt and try again.",
+      handoverStateChangedRetryErr:
+        "Active PC or handover state on this phone changed — re-check the prompt before confirming again.",
       pairInlineOk: "Compact encrypted base .woov included inside QR.",
       pairNeedBase:
         "Base .woov file needed to finish pairing — fetch from PC or pick the exported .woov file.",
       fetchBaseFromPcBtn: "Fetch from PC (LAN)",
       fetchBaseFromPcFailed:
         "Could not fetch base .woov from this page's server. Confirm the phone opened the page via the PC's LAN entry QR and the PC pairing dialog is still open — or attach the .woov file manually.",
+      fetchBaseNoSessionErr:
+        "PC is reachable, but there is no active PAIR session mounted on it. On PC, reopen the Pair (or Lost Phone Recovery) QR dialog and keep it open, then tap Fetch again — or attach an exported .woov manually.",
+      fetchBaseTimeoutErr:
+        "Timed out fetching base .woov from PC. Check that phone and PC are on the same Wi-Fi (not 5G / VPN isolation) and the PC PAIR dialog is still open, or attach .woov manually.",
       pairBaseMatched: "Base .woov ready — checksum verified",
-      pairBaseMismatch: "Attached .woov file does NOT match the QR keystore digest!",
+      pairBaseMismatch:
+        "The fetched/attached .woov does NOT match this PAIR QR's checksum. It may come from an older pairing dialog — reopen Pair on PC, re-scan the newest PAIR QR, then fetch or attach again.",
       pairConfirmBtn: "Bind PC & Show PAIR Code",
       backupTitle: (i) => `Encrypted Shadow Backup · Vault #${i}`,
       backupIdempotentNote: "Already backed up — showing the matching code again.",
@@ -1101,6 +1157,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockInactiveTitle: "INACTIVE DEVICE BLOCKED",
       blockInactiveDesc: (inc, act) =>
         `Request came from ${inc}, but this Mobile Guard is locked to active PC ${act}. No approval code can be issued.`,
+      blockInactiveUnpairedHint:
+        "Tip: this phone is currently unpaired. On PC open Settings → Mobile Guard → 'Re-Pair Phone' (or 'Pair Mobile Guard') and scan that PAIR QR here.",
       blockDoubleSignTitle: "CRITICAL WOTS DOUBLE-SIGN BLOCKED",
       blockDoubleSignDesc: (prev, next) =>
         `This vault was already approved for digest ${prev}, but this request asks to sign a DIFFERENT digest ${next}. Signing twice leaks WOTS private hash chains!`,
@@ -1112,7 +1170,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `Incoming PC revision (v${inc}) exceeds the safe handover alignment window above phone revision (v${ph}, max jump +10,000). Export the latest .woov from this phone and re-import on PC, or re-pair/resync before handover.`,
       blockHandoverSamePcTitle: "HANDOVER REQUIRES A DIFFERENT PC",
       blockHandoverSamePcDesc:
-        "Incoming machine ID matches the already-active PC. Handover is only for migrating to a replacement PC.",
+        "Incoming machine ID matches the already-active PC. If you just confirmed handover but lost the code (e.g. page reloaded), re-scan the exact same original HANDOVER QR to re-show it — or use 'Undo Last Handover' below to restart cleanly. If pairing keys diverged instead, use Re-Pair on this PC.",
       blockHandoverUnpairedTitle: "NO ACTIVE PC TO HAND OVER FROM",
       blockHandoverUnpairedDesc:
         "This Mobile Guard is not paired yet. Use PAIR from your primary PC instead of HANDOVER.",
@@ -1135,6 +1193,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockSaltMismatchDesc:
         "Incoming patch uses a different keystore KDF salt (passphrase was rotated or wrong wallet). Re-pair first.",
       burnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
+      burnIdempotentNote:
+        "Burn receipt already archived on phone — tap below to re-show the same 6-digit BURN code.",
       burnConfirmBtn: "Wipe Shadow Patch & Archive Receipt",
       handoverTitle: "Switch Active Desktop PC (Handover)",
       handoverWarn: (oldName, newName) =>
@@ -1165,7 +1225,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       howToUseStep4:
         "Keep the same browser address so phone storage persists, and save shadow backups to Files regularly.",
       manageToolsTitle: "Backup files & state management",
-      unpairedHint: "Use the camera above to scan the Pair QR on your PC and bind this phone.",
+      unpairedHint:
+        "Scan a Pair QR from PC Settings → Mobile Guard. If PC still shows 'Paired' from an earlier setup whose phone data was cleared, click 'Re-Pair Phone' there.",
       vaultLabel: "Vault",
       backupAuthOk: "Encrypted backup verified — tap below to save",
       codeReadyHint: "Saved — enter the 6-digit code at the top on your PC.",
@@ -1174,6 +1235,16 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       handoverRevAlignNote: (inc, next) =>
         `Revision alignment: new PC is at v${inc} (ahead of phone). Confirming this handover automatically aligns phone to v${next}. Previous binding is kept so you can undo if needed.`,
       undoHandoverBtn: "Undo Last Handover (Restore Previous PC)",
+      resetGuardConfirmTitle: "Erase all Guard state on this phone?",
+      resetGuardConfirmDesc:
+        "This permanently deletes local shadow key patches, approved-digest double-sign history and pairing keys from this browser. Any shadow patch not exported to a file cannot be recovered! Export Guard State / .woov first if unsure.",
+      resetGuardConfirmBtn: "Yes, Erase Everything",
+      importGuardConfirmTitle: "Replace current Guard state with imported file?",
+      importGuardConfirmDesc:
+        "Importing replaces the active PC binding, double-sign approval records and shadow patches on this phone. Importing an OLDER export can roll back double-sign protection! Continue only when restoring a lost or wiped phone browser.",
+      importGuardConfirmBtn: "Confirm Import & Replace",
+      importGuardInvalidErr: (detail) => `Invalid Guard state file: ${detail}`,
+      cancelBtn: "Cancel",
     },
   },
   zh: {
@@ -1569,6 +1640,20 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         "用手机裁判端扫描下方二维码（已内嵌精简加密 .woov 底座），再输入手机显示的 6 位 PAIR 确认码。",
       modalPairSubExternal:
         "用手机 Guard 页面内的扫码功能扫此码，确认基础备份后，把手机上显示的 6 位码填到下方。",
+      modalPairLanHint:
+        "提示：请保持本弹窗打开——手机在 Guard 页面内扫配对码后，可直接点「从电脑获取基础 .woov」自动拉取并校验基座密文；只有手机无法打开本机局域网页面时才需用下方「导出基座 .woov」手动传输。",
+      repairHint:
+        "若手机清理了浏览器数据、重置了状态，或想在这台电脑保持活跃的情况下换绑新手机，点击「重新配对手机」。中途取消不会影响当前已配对状态。",
+      preparingGuardQr: "正在生成 Mobile Guard 二维码…",
+      verifyingCodeBusy: "正在校验 6 位确认码…",
+      invalidPairCodeErr:
+        "6 位 PAIR 确认码不正确。请确认手机显示的是本机当前最新配对二维码对应的确认码后重试。",
+      invalidBackupCodeErr:
+        "6 位 BACKUP 确认码不正确，请核对手机上的确认码后重试。",
+      invalidBurnCodeErr:
+        "6 位 BURN 确认码不正确，请核对手机上的确认码后重试。",
+      invalidHandoverCodeErr:
+        "6 位 HANDOVER 确认码不正确，请核对手机上的确认码后重试。",
       modalBackupTitle: (i) => `影子备份 · 保险库 #${i}`,
       modalBackupSub:
         "用手机 Guard 页面扫此码保存加密备份，再把手机上的 6 位确认码填到下方即可解锁收款。",
@@ -1696,14 +1781,30 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       codeCardHint: "请将以下 6 位数字输入到 WOOV 桌面端完成确认。",
       dismissBtn: "完成",
       pairTitle: "配对新主力电脑",
+      pairRepairTitle: "重新配对此电脑",
+      pairRebindNote:
+        "手机当前已绑定这台电脑。确认后将配对密钥更新为本次最新二维码的密钥，已保存的影子备份与审批记录均会保留。",
+      pairIdempotentNote:
+        "手机已完成本次配对——正在重新显示同一组 PAIR 码（无需再次拉取基座 .woov）。",
+      handoverIdempotentNote:
+        "交接已保存在本手机——正在重新显示同一组 HANDOVER 码，请在新电脑上输入以完成交接。",
+      pairStateChangedRetryErr:
+        "本手机的配对状态刚刚发生变化（可能在另一个标签页操作过），请核对更新后的页面提示后重试。",
+      handoverStateChangedRetryErr:
+        "本手机的活跃主机或交接状态已变化，请重新核对页面提示后再确认。",
       pairInlineOk: "二维码已内嵌精简加密基础 .woov 快照。",
       pairNeedBase:
         "配对还需要基座 .woov 文件：可从电脑直接获取，或选择已导出的 .woov 文件。",
       fetchBaseFromPcBtn: "从电脑获取基础 .woov",
       fetchBaseFromPcFailed:
         "未能从当前网页所在服务器获取基础 .woov。请确认手机是通过电脑上的局域网入口二维码打开本页，且电脑端配对窗口仍在进行（也可手动选择 .woov 文件附加）。",
+      fetchBaseNoSessionErr:
+        "能连上电脑服务，但电脑端当前没有正在进行的配对会话。请在电脑上重新打开「配对 Mobile Guard」（或丢失手机恢复）二维码弹窗并保持打开，再点一次获取；也可手动附加 .woov 文件。",
+      fetchBaseTimeoutErr:
+        "从电脑获取基座 .woov 超时。请确认手机与电脑在同一 Wi-Fi（未开 5G / VPN 隔离）且电脑配对弹窗保持打开，或改用手动附加 .woov。",
       pairBaseMatched: "基础备份已就位，校验通过",
-      pairBaseMismatch: "附加的 .woov 文件摘要与二维码不匹配！",
+      pairBaseMismatch:
+        "获取或附加的 .woov 与当前配对二维码校验摘要不一致（可能来自之前未关闭的旧配对会话）。请在电脑上重新打开配对弹窗、重新扫最新配对码后再获取。",
       pairConfirmBtn: "绑定主机并显示 PAIR 码",
       backupTitle: (i) => `加密影子备份 · 保险库 #${i}`,
       backupIdempotentNote: "该备份已保存过，下面重新显示相同确认码。",
@@ -1716,6 +1817,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockInactiveTitle: "非活跃旧电脑已被拦截",
       blockInactiveDesc: (inc, act) =>
         `请求来自 ${inc}，但当前唯一活跃主机为 ${act}。拒绝签发审批码！`,
+      blockInactiveUnpairedHint:
+        "提示：本手机当前处于未配对状态。请在电脑「设置 → Mobile Guard」点击「重新配对手机」（或「配对 Mobile Guard」）并在此处扫描新的配对码。",
       blockDoubleSignTitle: "严重警告：已拦截 WOTS 双签风险",
       blockDoubleSignDesc: (prev, next) =>
         `该保险库此前已批准摘要 ${prev}，而本次请求要求签署不同的摘要 ${next}。重复签名将暴露 WOTS 私钥链！`,
@@ -1726,7 +1829,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockHandoverRevWindowDesc: (inc, ph) =>
         `新电脑版本 (v${inc}) 超出手机端版本 (v${ph}) 的安全对齐窗口（最大允许领先 +10,000）。请先从手机导出最新 .woov 到新电脑导入，或先重新同步后再交接，拒绝异常版本号投毒。`,
       blockHandoverSamePcTitle: "交接仅限新电脑执行",
-      blockHandoverSamePcDesc: "新电脑 ID 与当前已活跃主机相同，无需执行换机交接。",
+      blockHandoverSamePcDesc:
+        "新电脑 ID 与当前已活跃主机相同。若你刚完成交接但误丢了确认码（如页面刷新），请重新扫同一张原交接二维码即可找回确认码，或在下方「撤回上次交接」后重新发起；若配对密钥已不一致，请改用电脑端「重新配对手机」。",
       blockHandoverUnpairedTitle: "当前尚未配对任何主机",
       blockHandoverUnpairedDesc: "手机裁判端尚未配对主力电脑，请先使用 PAIR 流程配对。",
       blockPairOtherPcTitle: "已绑定其他主机 — 请使用换机交接",
@@ -1748,6 +1852,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       blockSaltMismatchDesc:
         "该增量备份使用的 KDF 盐值与手机端不符（可能已修改密码或来自其他密钥库），请先重新配对。",
       burnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
+      burnIdempotentNote:
+        "该烧毁回执此前已归档——点击下方按钮可重新显示同一组 6 位确认码。",
       burnConfirmBtn: "抹除影子密文并归档回执",
       handoverTitle: "交接活跃主机权限（Handover）",
       handoverWarn: (oldName, newName) =>
@@ -1778,7 +1884,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       howToUseStep4:
         "尽量固定用同一个网址打开本页（手机存储按网址分开），并定期导出影子备份文件留存。",
       manageToolsTitle: "备份文件与状态管理",
-      unpairedHint: "用上方摄像头扫电脑上的「配对二维码」即可开始绑定。",
+      unpairedHint:
+        "扫描电脑「设置 → Mobile Guard」里的配对二维码即可绑定。若电脑仍显示旧配对状态（手机数据已丢失/清理），请点击电脑上的「重新配对手机」。",
       vaultLabel: "保险库",
       backupAuthOk: "备份签名验证通过，点击下方保存到本机",
       codeReadyHint: "已处理完成，请把上方 6 位确认码输入电脑。",
@@ -1787,6 +1894,16 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       handoverRevAlignNote: (inc, next) =>
         `版本号自动对齐：新电脑当前版本 v${inc} 领先于手机，确认交接后手机版本将自动对齐至 v${next}（已保留原绑定快照，如需撤回可点击恢复）。`,
       undoHandoverBtn: "撤回上次交接（恢复原主力电脑）",
+      resetGuardConfirmTitle: "确定清空本手机上的全部裁判数据？",
+      resetGuardConfirmDesc:
+        "这会永久删除浏览器内的加密影子私钥补丁、已批摘要防双签记录和配对密钥。尚未导出成文件的影子补丁将永久不可恢复！不确定时请先导出裁判状态 JSON 或 .woov。",
+      resetGuardConfirmBtn: "确认全部清空",
+      importGuardConfirmTitle: "用导入文件覆盖当前裁判状态？",
+      importGuardConfirmDesc:
+        "导入会覆盖本手机当前绑定的主机、防双签审批记录和影子备份。导入较旧的导出文件可能导致防双签记录回滚！仅在手机浏览器数据丢失/重置后恢复时才建议继续。",
+      importGuardConfirmBtn: "确认导入并覆盖",
+      importGuardInvalidErr: (detail) => `裁判状态文件无效：${detail}`,
+      cancelBtn: "取消",
     },
   },
 };

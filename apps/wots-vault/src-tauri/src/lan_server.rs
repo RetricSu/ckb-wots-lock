@@ -717,6 +717,67 @@ mod tests {
     }
 
     #[test]
+    fn test_lost_phone_recovery_base_served_over_lan_matches_pair_digest_and_revision() {
+        use crate::guard::{
+            DeviceGuardState, GuardPairPayload, compute_keystore_digest_hex, decode_guard_uri,
+        };
+        use crate::keystore::{EncryptedEnvelope, UnlockedKeystore};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "woov-lan-lostphone-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let ks_path = tmp.join("keystore.enc");
+        let dev_path = tmp.join("device.json");
+        let mut ks = UnlockedKeystore::create_new(&ks_path, "lost-phone-lan-pass", 1_700_000_000).unwrap();
+        let mut guard = DeviceGuardState::load_or_init(&dev_path, 1_700_000_000).unwrap();
+
+        // Initial pairing confirmed (PC is paired at revision >= 1).
+        let env0 = ks
+            .read_or_seal_envelope(&ks_path, Some(guard.build_envelope_meta(ks.total_vault_count(), 1_700_000_001)))
+            .unwrap();
+        let s0 = guard.begin_pairing(&dev_path, &env0, 1_700_000_001).unwrap();
+        let p0: GuardPairPayload = decode_guard_uri(&s0.uri, "pair").unwrap();
+        let c0 = crate::guard::compute_guard_code6(
+            &p0.pairing_secret_hex, "PAIR", &p0.device_id, "pair", &p0.keystore_digest_hex,
+        ).unwrap();
+        guard.confirm_pairing(&dev_path, &c0, ks.kdf_salt_b64(), 1_700_000_002).unwrap();
+
+        // Mirror `reset_guard_for_lost_phone` Tauri command wiring in lib.rs.
+        let now = 1_700_000_100;
+        let next_rev = guard.revision.saturating_add(1);
+        ks.set_guard_binding(true, next_rev, Some(guard.device_id.clone()));
+        let mut meta = guard.build_envelope_meta(ks.total_vault_count(), now);
+        meta.revision = next_rev;
+        meta.guard_enabled = true;
+        ks.save_durable_with_meta(&ks_path, Some(meta)).unwrap();
+        let env = ks.read_or_seal_envelope(&ks_path, None).unwrap();
+        let pair_base_json = build_pair_base_json(&env).unwrap();
+        let session = guard.reset_for_lost_phone(&dev_path, &env, now).unwrap();
+
+        // Revision saved into encrypted keystore plaintext/meta must equal PAIR session & device.json revision.
+        assert_eq!(guard.revision, next_rev);
+        assert_eq!(session.revision, next_rev);
+        assert_eq!(ks.guard_revision(), next_rev);
+
+        let (port, pair_base) = spawn_test_server(&tmp);
+        // Mount AFTER reset (the fixed lib.rs behavior), not clear_pair_base.
+        *pair_base.lock().unwrap() = Some(pair_base_json);
+        let resp = https_request(port, "GET", PAIR_BASE_PATH, "");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        let body = resp.split("\r\n\r\n").nth(1).expect("HTTP body");
+        let fetched: EncryptedEnvelope = serde_json::from_str(body).expect("valid base envelope JSON");
+        assert_eq!(compute_keystore_digest_hex(&fetched), session.digest_hex);
+        assert_eq!(compute_keystore_digest_hex(&fetched), compute_keystore_digest_hex(&env));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_unix_to_ymd_and_static_resolution() {
         assert_eq!(unix_to_ymd(0), (1970, 1, 1));
         assert_eq!(unix_to_ymd(1_700_000_000), (2023, 11, 14));

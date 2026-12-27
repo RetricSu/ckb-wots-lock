@@ -41,6 +41,7 @@ import {
   parseGuardUri,
   tryCommitMobileGuardState,
   tryPersistMobileGuardState,
+  validateImportedMobileGuardState,
   withMobileGuardStateLock,
   verifyQrAuthTagHex,
   type EncryptedEnvelope,
@@ -54,6 +55,7 @@ interface IssuedCodeState {
   domain: string;
   code6: string;
   subtitle: string;
+  note?: string;
 }
 
 function truncateMiddle(value: string, head = 10, tail = 8): string {
@@ -97,6 +99,8 @@ export function MobileGuardApp() {
   const [storageError, setStorageError] = useState<string | null>(null);
   const [howToOpen, setHowToOpen] = useState<boolean>(false);
   const [codeForScanSeq, setCodeForScanSeq] = useState<number | null>(null);
+  const [confirmResetOpen, setConfirmResetOpen] = useState<boolean>(false);
+  const [pendingImport, setPendingImport] = useState<MobileGuardState | null>(null);
   const codeCardRef = useRef<HTMLElement | null>(null);
   const scannerCardRef = useRef<HTMLElement | null>(null);
 
@@ -317,6 +321,7 @@ export function MobileGuardApp() {
         setScanAuthFailed(false);
         setPairAttachedEnv(null);
         setPairVerifiedDigest(null);
+        setPairBaseFetching(false);
 
         if (parsed.action === "pair" && parsed.payload.inlineEnvelope) {
           const calc = await computeKeystoreDigestHex(parsed.payload.inlineEnvelope);
@@ -387,9 +392,76 @@ export function MobileGuardApp() {
         // fails closed: no code is displayed and a clear storage error is shown instead.
         await runLocked(async () => {
             if (scanIdRef.current !== myScanId) return;
-            if (parsed.action !== "approve" && parsed.action !== "backup") return;
+            if (
+              parsed.action !== "pair" &&
+              parsed.action !== "handover" &&
+              parsed.action !== "approve" &&
+              parsed.action !== "backup"
+            ) {
+              return;
+            }
             const fresh = loadMobileGuardState();
-            if (!fresh.paired || !fresh.pairingSecretHex || fresh.activeDeviceId !== parsed.payload.deviceId) {
+            if (!fresh.paired || !fresh.pairingSecretHex) {
+              return;
+            }
+
+            // PAIR page-refresh / modal-close recovery: if this phone already completed THIS
+            // exact PAIR session (same active deviceId AND same pairing secret), re-show the
+            // same 6-digit PAIR code immediately inside the Web Lock without forcing the user
+            // to fetch/attach the base .woov again.
+            if (parsed.action === "pair") {
+              const p = parsed.payload;
+              if (
+                fresh.activeDeviceId === p.deviceId &&
+                fresh.pairingSecretHex.toLowerCase() === p.pairingSecretHex.toLowerCase()
+              ) {
+                const code6 = await computeGuardCode6(
+                  fresh.pairingSecretHex,
+                  "PAIR",
+                  p.deviceId,
+                  "pair",
+                  p.keystoreDigestHex.toLowerCase(),
+                );
+                if (scanIdRef.current !== myScanId) return;
+                setIssuedCode({
+                  domain: "PAIR",
+                  code6,
+                  subtitle: `${p.deviceName} · Rev v${fresh.revision}`,
+                  note: t.mobile.pairIdempotentNote,
+                });
+              }
+              return;
+            }
+
+            // HANDOVER two-phase recovery: phone commits new active binding BEFORE user types
+            // the 6-digit code on new PC. If phone tab reloads or user re-scans the same HANDOVER
+            // QR before entering it on PC, do NOT block with `samePcBlock` / `staleBlock` —
+            // re-show the exact same HANDOVER code from the already-persisted secret.
+            if (parsed.action === "handover") {
+              const p = parsed.payload;
+              if (
+                fresh.activeDeviceId === p.newDeviceId &&
+                fresh.pairingSecretHex.toLowerCase() === p.newPairingSecretHex.toLowerCase()
+              ) {
+                const code6 = await computeGuardCode6(
+                  p.newPairingSecretHex,
+                  "HANDOVER",
+                  p.newDeviceId,
+                  "handover",
+                  p.keystoreDigestHex.toLowerCase(),
+                );
+                if (scanIdRef.current !== myScanId) return;
+                setIssuedCode({
+                  domain: "HANDOVER",
+                  code6,
+                  subtitle: `${p.newDeviceName} · Rev v${fresh.revision}`,
+                  note: t.mobile.handoverIdempotentNote,
+                });
+              }
+              return;
+            }
+
+            if (fresh.activeDeviceId !== parsed.payload.deviceId) {
               return;
             }
             // Verify HMAC INSIDE the lock with the same `fresh.pairingSecretHex` used for code6.
@@ -468,7 +540,7 @@ export function MobileGuardApp() {
         setNotice({ kind: "err", text: String(err) });
       }
     },
-    [runLocked, stopCamera, t.mobile.pairBaseMismatch],
+    [runLocked, stopCamera, t.mobile.pairBaseMismatch, t.mobile.pairIdempotentNote, t.mobile.handoverIdempotentNote],
   );
 
   const startCamera = async () => {
@@ -606,8 +678,20 @@ export function MobileGuardApp() {
     const myScanId = scanIdRef.current;
     setPairBaseFetching(true);
     setNotice(null);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 12_000);
     try {
-      const res = await fetch("/guard-pair-base.json", { cache: "no-store" });
+      const res = await fetch("/guard-pair-base.json", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (res.status === 404) {
+        throw new Error("NO_ACTIVE_PAIR_SESSION");
+      }
       const contentType = res.headers.get("content-type") ?? "";
       if (!res.ok || !contentType.includes("application/json")) {
         throw new Error(`fetch failed: ${res.status}`);
@@ -617,13 +701,18 @@ export function MobileGuardApp() {
     } catch (err) {
       if (scanIdRef.current !== myScanId) return;
       const msg = String(err instanceof Error ? err.message : err);
-      if (!msg.includes("Invalid .woov")) {
+      if (timedOut || (err instanceof Error && err.name === "AbortError")) {
+        setNotice({ kind: "err", text: t.mobile.fetchBaseTimeoutErr });
+      } else if (msg.includes("NO_ACTIVE_PAIR_SESSION")) {
+        setNotice({ kind: "err", text: t.mobile.fetchBaseNoSessionErr });
+      } else if (!msg.includes("Invalid .woov")) {
         setNotice({ kind: "err", text: t.mobile.fetchBaseFromPcFailed });
       } else {
         setNotice({ kind: "err", text: msg });
       }
     } finally {
-      setPairBaseFetching(false);
+      clearTimeout(timer);
+      if (scanIdRef.current === myScanId) setPairBaseFetching(false);
     }
   };
 
@@ -659,6 +748,39 @@ export function MobileGuardApp() {
     }
   };
 
+  const handleReissuePairCode = async () => {
+    if (pendingScan?.action !== "pair") return;
+    const p = pendingScan.payload;
+    const myScanId = scanIdRef.current;
+    await runLocked(async () => {
+      if (scanIdRef.current !== myScanId) return;
+      const cur = loadMobileGuardState();
+      if (
+        !cur.paired ||
+        cur.activeDeviceId !== p.deviceId ||
+        cur.pairingSecretHex?.toLowerCase() !== p.pairingSecretHex.toLowerCase()
+      ) {
+        setGuardState(cur);
+        setNotice({ kind: "err", text: t.mobile.pairStateChangedRetryErr });
+        return;
+      }
+      const code6 = await computeGuardCode6(
+        p.pairingSecretHex,
+        "PAIR",
+        p.deviceId,
+        "pair",
+        p.keystoreDigestHex.toLowerCase(),
+      );
+      if (scanIdRef.current !== myScanId) return;
+      setIssuedCode({
+        domain: "PAIR",
+        code6,
+        subtitle: `${p.deviceName} · Rev v${cur.revision}`,
+        note: t.mobile.pairIdempotentNote,
+      });
+    });
+  };
+
   const handleConfirmPair = async () => {
     if (pendingScan?.action !== "pair") return;
     const p = pendingScan.payload;
@@ -680,12 +802,36 @@ export function MobileGuardApp() {
         setNotice({ kind: "err", text: t.mobile.pairBaseMismatch });
         return;
       }
+      if (
+        cur.paired &&
+        cur.activeDeviceId === p.deviceId &&
+        cur.pairingSecretHex?.toLowerCase() === p.pairingSecretHex.toLowerCase()
+      ) {
+        // Exact-same PAIR session already persisted: idempotently re-show its code.
+        const code6 = await computeGuardCode6(
+          p.pairingSecretHex,
+          "PAIR",
+          p.deviceId,
+          "pair",
+          p.keystoreDigestHex.toLowerCase(),
+        );
+        if (scanIdRef.current !== myScanId) return;
+        setIssuedCode({
+          domain: "PAIR",
+          code6,
+          subtitle: `${p.deviceName} · Rev v${cur.revision}`,
+          note: t.mobile.pairIdempotentNote,
+        });
+        return;
+      }
       if (cur.paired && cur.activeDeviceId && p.deviceId !== cur.activeDeviceId) {
         setGuardState(cur);
+        setNotice({ kind: "err", text: t.mobile.pairStateChangedRetryErr });
         return;
       }
       if (cur.paired && p.rev < cur.revision) {
         setGuardState(cur);
+        setNotice({ kind: "err", text: t.mobile.pairStateChangedRetryErr });
         return;
       }
       const sameSalt = cur.kdfSaltB64 === p.kdfSaltB64;
@@ -986,6 +1132,39 @@ export function MobileGuardApp() {
 
   const MAX_HANDOVER_REV_JUMP = 10_000;
 
+  const handleReissueHandoverCode = async () => {
+    if (pendingScan?.action !== "handover") return;
+    const p = pendingScan.payload;
+    const myScanId = scanIdRef.current;
+    await runLocked(async () => {
+      if (scanIdRef.current !== myScanId) return;
+      const cur = loadMobileGuardState();
+      if (
+        !cur.paired ||
+        cur.activeDeviceId !== p.newDeviceId ||
+        cur.pairingSecretHex?.toLowerCase() !== p.newPairingSecretHex.toLowerCase()
+      ) {
+        setGuardState(cur);
+        setNotice({ kind: "err", text: t.mobile.handoverStateChangedRetryErr });
+        return;
+      }
+      const code6 = await computeGuardCode6(
+        p.newPairingSecretHex,
+        "HANDOVER",
+        p.newDeviceId,
+        "handover",
+        p.keystoreDigestHex.toLowerCase(),
+      );
+      if (scanIdRef.current !== myScanId) return;
+      setIssuedCode({
+        domain: "HANDOVER",
+        code6,
+        subtitle: `${p.newDeviceName} · Rev v${cur.revision}`,
+        note: t.mobile.handoverIdempotentNote,
+      });
+    });
+  };
+
   const handleConfirmHandover = async () => {
     if (pendingScan?.action !== "handover") return;
     const p = pendingScan.payload;
@@ -1004,7 +1183,7 @@ export function MobileGuardApp() {
           p.rev - cur.revision > MAX_HANDOVER_REV_JUMP ||
           p.rev + 1 >= Number.MAX_SAFE_INTEGER
         ) {
-          return { abortReason: "ABORT:" };
+          return { abortReason: "ABORT:" + t.mobile.handoverStateChangedRetryErr };
         }
         return {
           next: {
@@ -1120,25 +1299,42 @@ export function MobileGuardApp() {
     setNotice({ kind: "ok", text: t.mobile.stateExportedOk });
   };
 
+  const applyImportedState = async (state: MobileGuardState) => {
+    const ok = await commitAtomic(() => ({ next: state }));
+    if (!ok) return;
+    setPendingImport(null);
+    dismissScan();
+    setIssuedCode(null);
+    setNotice({ kind: "ok", text: t.mobile.stateImportedOk });
+  };
+
   const handleImportGuardState = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text()) as MobileGuardState;
-      if (parsed.version !== 1) throw new Error("Invalid guard state file");
-      const ok = await commitAtomic(() => ({
-        next: {
-          ...createEmptyMobileGuardState(),
-          ...parsed,
-        },
-      }));
-      if (!ok) return;
-      dismissScan();
-      setIssuedCode(null);
-      setNotice({ kind: "ok", text: t.mobile.stateImportedOk });
+      const rawJson: unknown = JSON.parse(await file.text());
+      const v = validateImportedMobileGuardState(rawJson);
+      if (!v.ok) {
+        setNotice({ kind: "err", text: t.mobile.importGuardInvalidErr(v.error) });
+        return;
+      }
+      const currentNonEmpty =
+        guardState.paired ||
+        Object.keys(guardState.incrementalPatches).length > 0 ||
+        Object.keys(guardState.approvedVaults).length > 0 ||
+        Object.keys(guardState.publicBurnReceipts).length > 0;
+      if (currentNonEmpty) {
+        setConfirmResetOpen(false);
+        setPendingImport(v.state);
+        return;
+      }
+      await applyImportedState(v.state);
     } catch (err) {
-      setNotice({ kind: "err", text: String(err) });
+      setNotice({
+        kind: "err",
+        text: t.mobile.importGuardInvalidErr(String(err instanceof Error ? err.message : err)),
+      });
     }
   };
 
@@ -1147,6 +1343,8 @@ export function MobileGuardApp() {
       next: createEmptyMobileGuardState(),
     }));
     if (!ok) return;
+    setConfirmResetOpen(false);
+    setPendingImport(null);
     dismissScan();
     setIssuedCode(null);
     setUriInput("");
@@ -1257,7 +1455,7 @@ export function MobileGuardApp() {
               {formatGuardCode6(issuedCode.code6)}
             </div>
             <p className="muted" style={{ margin: 0, textAlign: "center" }}>
-              {t.mobile.codeCardHint}
+              {issuedCode.note ?? t.mobile.codeCardHint}
             </p>
             <div className="mg-code-actions">
               <CopyButton
@@ -1365,6 +1563,13 @@ export function MobileGuardApp() {
                 guardState.activeDeviceId !== null &&
                 p.deviceId !== guardState.activeDeviceId;
               const stalePairBlock = !otherPcBlock && guardState.paired && p.rev < guardState.revision;
+              const samePcRepair = !otherPcBlock && guardState.paired && guardState.activeDeviceId === p.deviceId;
+              const sameSecretAlreadyBound = Boolean(
+                samePcRepair &&
+                  guardState.baseEnvelope &&
+                  guardState.pairingSecretHex &&
+                  guardState.pairingSecretHex.toLowerCase() === p.pairingSecretHex.toLowerCase(),
+              );
 
               if (otherPcBlock) {
                 return (
@@ -1397,7 +1602,9 @@ export function MobileGuardApp() {
               return (
                 <>
                   <div className="ok-sheet-head">
-                    <h2 className="ok-sheet-title">{t.mobile.pairTitle}</h2>
+                    <h2 className="ok-sheet-title">
+                      {samePcRepair ? t.mobile.pairRepairTitle : t.mobile.pairTitle}
+                    </h2>
                     <button
                       type="button"
                       className="ok-icon-btn"
@@ -1425,6 +1632,11 @@ export function MobileGuardApp() {
                     <div className="mg-ok-strip">
                       <CheckCircle2 size={16} />
                       <span>{p.inlineEnvelope ? t.mobile.pairInlineOk : t.mobile.pairBaseMatched}</span>
+                    </div>
+                  ) : sameSecretAlreadyBound ? (
+                    <div className="mg-ok-strip">
+                      <CheckCircle2 size={16} />
+                      <span>{t.mobile.pairIdempotentNote}</span>
                     </div>
                   ) : (
                     <div className="mg-base-needed-box">
@@ -1454,6 +1666,12 @@ export function MobileGuardApp() {
                     </div>
                   )}
 
+                  {samePcRepair && !sameSecretAlreadyBound && (
+                    <div className="ok-inline-info">
+                      <span>{t.mobile.pairRebindNote}</span>
+                    </div>
+                  )}
+
                   <details className="mg-tech-details">
                     <summary>{t.mobile.showTechDetails}</summary>
                     <div className="ok-receipt" style={{ marginTop: 6 }}>
@@ -1470,15 +1688,26 @@ export function MobileGuardApp() {
                     </div>
                   </details>
 
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                    disabled={!pairDigestOk || !pairAttachedEnv}
-                    onClick={() => void handleConfirmPair()}
-                  >
-                    <ShieldCheck size={15} />
-                    <span>{t.mobile.pairConfirmBtn}</span>
-                  </button>
+                  {sameSecretAlreadyBound ? (
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                      onClick={() => void handleReissuePairCode()}
+                    >
+                      <ShieldCheck size={15} />
+                      <span>{t.mobile.pairConfirmBtn}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                      disabled={!pairDigestOk || !pairAttachedEnv}
+                      onClick={() => void handleConfirmPair()}
+                    >
+                      <ShieldCheck size={15} />
+                      <span>{t.mobile.pairConfirmBtn}</span>
+                    </button>
+                  )}
                 </>
               );
             })()}
@@ -1523,6 +1752,11 @@ export function MobileGuardApp() {
                           : "none",
                       )}
                     </p>
+                    {!guardState.paired && (
+                      <p className="ok-row-sub" style={{ margin: 0 }}>
+                        {t.mobile.blockInactiveUnpairedHint}
+                      </p>
+                    )}
                   </div>
                 );
               }
@@ -1664,6 +1898,11 @@ export function MobileGuardApp() {
                           : "none",
                       )}
                     </p>
+                    {!guardState.paired && (
+                      <p className="ok-row-sub" style={{ margin: 0 }}>
+                        {t.mobile.blockInactiveUnpairedHint}
+                      </p>
+                    )}
                   </div>
                 );
               }
@@ -1776,6 +2015,12 @@ export function MobileGuardApp() {
               const p = pendingScan.payload;
               const inactiveBlock = !guardState.paired || p.deviceId !== guardState.activeDeviceId;
               const unbroadcastBlock = !inactiveBlock && !scanAuthFailed && !isBurnReceiptConfirmedOnChain(p);
+              const isIdempotentBurn = Boolean(
+                !inactiveBlock &&
+                  !scanAuthFailed &&
+                  guardState.publicBurnReceipts[p.lockArgsHex.toLowerCase()]?.burnRecord?.txHash
+                    ?.toLowerCase() === p.burnRecord.txHash.toLowerCase(),
+              );
 
               if (inactiveBlock) {
                 return (
@@ -1792,6 +2037,11 @@ export function MobileGuardApp() {
                           : "none",
                       )}
                     </p>
+                    {!guardState.paired && (
+                      <p className="ok-row-sub" style={{ margin: 0 }}>
+                        {t.mobile.blockInactiveUnpairedHint}
+                      </p>
+                    )}
                   </div>
                 );
               }
@@ -1838,6 +2088,9 @@ export function MobileGuardApp() {
                         #{p.index} ({p.variant})
                       </span>
                     </div>
+                    {isIdempotentBurn && (
+                      <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.burnIdempotentNote}</p>
+                    )}
                     <div className="ok-receipt-row">
                       <span className="ok-receipt-k">Tx Hash</span>
                       <span className="ok-receipt-v mono">
@@ -1870,7 +2123,13 @@ export function MobileGuardApp() {
             {pendingScan.action === "handover" && (() => {
               const p = pendingScan.payload;
               const unpairedBlock = !guardState.paired || !guardState.activeDeviceId || !guardState.kdfSaltB64;
-              const samePcBlock = !unpairedBlock && p.newDeviceId === guardState.activeDeviceId;
+              const samePcIdempotent = Boolean(
+                !unpairedBlock &&
+                  p.newDeviceId === guardState.activeDeviceId &&
+                  guardState.pairingSecretHex &&
+                  guardState.pairingSecretHex.toLowerCase() === p.newPairingSecretHex.toLowerCase(),
+              );
+              const samePcBlock = !unpairedBlock && p.newDeviceId === guardState.activeDeviceId && !samePcIdempotent;
               const saltBlock = !unpairedBlock && !samePcBlock && p.kdfSaltB64 !== guardState.kdfSaltB64;
               const staleBlock = !unpairedBlock && !samePcBlock && !saltBlock && p.rev < guardState.revision;
               const revWindowBlock =
@@ -1934,6 +2193,30 @@ export function MobileGuardApp() {
                     </div>
                     <p>{t.mobile.blockStaleHandoverDesc(p.rev, guardState.revision)}</p>
                   </div>
+                );
+              }
+              if (samePcIdempotent) {
+                return (
+                  <>
+                    <div className="ok-sheet-head">
+                      <h2 className="ok-sheet-title">{t.mobile.handoverTitle}</h2>
+                      <button type="button" className="ok-icon-btn" onClick={dismissScan} aria-label={t.common.close}>
+                        <X size={16} />
+                      </button>
+                    </div>
+                    <div className="mg-ok-strip">
+                      <CheckCircle2 size={16} />
+                      <span>{t.mobile.handoverIdempotentNote}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+                      onClick={() => void handleReissueHandoverCode()}
+                    >
+                      <ShieldCheck size={15} />
+                      <span>{t.mobile.handoverConfirmBtn}</span>
+                    </button>
+                  </>
                 );
               }
               return (
@@ -2100,11 +2383,65 @@ export function MobileGuardApp() {
                   {t.mobile.undoHandoverBtn}
                 </button>
               )}
-              <button type="button" className="ok-chip" onClick={() => void handleResetGuard()}>
+              <button type="button" className="ok-chip" onClick={() => { setPendingImport(null); setConfirmResetOpen(true); }} data-testid="mobile-reset-guard-open-btn">
                 <RotateCcw size={11} style={{ marginRight: 4 }} />
                 {t.mobile.resetGuardBtn}
               </button>
             </div>
+
+            {confirmResetOpen && (
+              <div className="mg-block-card" role="alert" data-testid="mobile-reset-guard-confirm-box" style={{ marginTop: 10 }}>
+                <div className="mg-block-head">
+                  <ShieldAlert size={18} />
+                  <strong>{t.mobile.resetGuardConfirmTitle}</strong>
+                </div>
+                <p>{t.mobile.resetGuardConfirmDesc}</p>
+                <div className="mg-inline-actions">
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn-sm ok-btn-danger"
+                    onClick={() => void handleResetGuard()}
+                    data-testid="mobile-reset-guard-confirm-btn"
+                  >
+                    {t.mobile.resetGuardConfirmBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn-sm ok-btn-secondary"
+                    onClick={() => setConfirmResetOpen(false)}
+                  >
+                    {t.mobile.cancelBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {pendingImport && (
+              <div className="mg-block-card" role="alert" data-testid="mobile-import-guard-confirm-box" style={{ marginTop: 10 }}>
+                <div className="mg-block-head">
+                  <AlertTriangle size={18} />
+                  <strong>{t.mobile.importGuardConfirmTitle}</strong>
+                </div>
+                <p>{t.mobile.importGuardConfirmDesc}</p>
+                <div className="mg-inline-actions">
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn-sm ok-btn-amber"
+                    onClick={() => void applyImportedState(pendingImport)}
+                    data-testid="mobile-import-guard-confirm-btn"
+                  >
+                    {t.mobile.importGuardConfirmBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn-sm ok-btn-secondary"
+                    onClick={() => setPendingImport(null)}
+                  >
+                    {t.mobile.cancelBtn}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </details>
 
