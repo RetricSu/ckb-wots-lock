@@ -1916,7 +1916,8 @@ impl DeviceGuardState {
             || session_snapshot.sighash_mode != sighash_mode
             || session_snapshot.destination != destination
             || session_snapshot.amount_shannons != amount_shannons
-            || session_snapshot.fee_shannons != fee_shannons
+            || (sighash_mode == SighashModeArg::All
+                && session_snapshot.fee_shannons != fee_shannons)
         {
             return Err(
                 "Mobile Guard approval session parameters do not match the transaction being signed; request a fresh APPROVE QR."

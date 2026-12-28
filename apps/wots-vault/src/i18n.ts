@@ -215,6 +215,7 @@ export interface Translations {
     sweepAllBurnCta: string;
     partialTitle: string;
     partialSub: string;
+    partialRecommendedBadge: string;
     partialFeeMissingNotice: string;
     goToSettings: string;
     initFeeLabel: string;
@@ -445,6 +446,15 @@ export interface Translations {
     sendApproveConfirmBtn: string;
     sendApproveInvalidCodeErr: string;
     sendApproveRetryQrBtn: string;
+    lockIntentHint: string;
+    lockIntentHoldIdle: string;
+    lockIntentHoldHolding: string;
+    heroLockedIntentTitle: string;
+    heroLockedIntentSub: (destShort: string, modeLabel: string, digestShort: string) => string;
+    resumeLockedSweepBtn: string;
+    intentLockedStripTitle: string;
+    intentLockedStripSub: string;
+    closeAndResumeLaterBtn: string;
     lostPhoneTitle: string;
     lostPhoneWarn: string;
     lostPhoneVerifyChainBtn: string;
@@ -833,7 +843,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `CRITICAL: Burned one-time WOTS address received ${amountCkb} CKB! Do NOT sign again — signing twice leaks private hash chains. Keep Send disabled.`,
       sweepAllBurnCta: "Sweep All & Burn Key (No Change)",
       partialTitle: "External Fee Payer (RBF)",
-      partialSub: "Partial 0x01 · Bump fee without re-signing",
+      partialSub: "Partial 0x01 · Fee decoupled from D1 digest — bump fee or resume anytime with the same 6-digit code",
+      partialRecommendedBadge: "Recommended",
       partialFeeMissingNotice:
         "Partial Sighash needs your own Secp256k1 fee-payer key to cover miner fees. Add one in Settings (kept in memory only).",
       goToSettings: "Open Settings",
@@ -1113,6 +1124,18 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       sendApproveInvalidCodeErr:
         "Invalid 6-digit APPROVE code. Check the code shown on your phone and try again — your vault key was NOT used.",
       sendApproveRetryQrBtn: "Regenerate Approval QR",
+      lockIntentHint:
+        "Review carefully before locking. No APPROVE QR has been shown to your phone yet — going back or closing leaves both devices READY.",
+      lockIntentHoldIdle: "Hold 1.2s to Lock Intent & Show Guard QR",
+      lockIntentHoldHolding: "Keep holding to lock intent...",
+      heroLockedIntentTitle: "Sweep Intent Locked (Awaiting 6-Digit Guard Code)",
+      heroLockedIntentSub: (destShort, modeLabel, digestShort) =>
+        `${destShort} · ${modeLabel} · Digest ${digestShort}. Resume anytime without losing progress or drifting digest.`,
+      resumeLockedSweepBtn: "Resume Locked Sweep",
+      intentLockedStripTitle: "Transaction Intent Locked (Forward-Only)",
+      intentLockedStripSub:
+        "Inputs & D1 digest are durably frozen on this PC. Closing the app is safe — reopen anytime to resume and enter your phone's 6-digit code.",
+      closeAndResumeLaterBtn: "Close (Resume Anytime)",
       lostPhoneTitle: "Disaster Recovery — Lost or Broken Phone",
       lostPhoneWarn:
         "Only perform this ritual on your LATEST primary PC. Resetting on an outdated PC could cause you to forget newer vaults or reuse stale state.",
@@ -1553,7 +1576,8 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `高危警报：已销毁的一次性 WOTS 地址新收到 ${amountCkb} CKB！严禁二次签名（会泄露私钥哈希链），发送已强制禁用。`,
       sweepAllBurnCta: "全额扫空并永久销毁此金库私钥（无找零）",
       partialTitle: "外部代付（支持加速）",
-      partialSub: "Partial 0x01 · 支持免重签 RBF",
+      partialSub: "Partial 0x01 · 手续费与 D1 摘要解耦，重启后改费仍可用同一个 6 位码发出或加速",
+      partialRecommendedBadge: "推荐",
       partialFeeMissingNotice:
         "Partial Sighash 模式需要您自己在「设置」中填写外部 Secp256k1 手续费代付私钥（仅存内存）。",
       goToSettings: "前往设置填写",
@@ -1827,6 +1851,18 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
       sendApproveInvalidCodeErr:
         "6 位 APPROVE 确认码不正确，请核对手机端显示的验证码后重试（保险库私钥未被消耗，可继续签名）。",
       sendApproveRetryQrBtn: "重新生成审批二维码",
+      lockIntentHint:
+        "请先仔细核对收款地址与金额。此时尚未向手机展示确认码——返回或关闭窗口，电脑与手机都保持「待用 READY」。",
+      lockIntentHoldIdle: "按住 1.2 秒锁定交易草案并生成手机确认码",
+      lockIntentHoldHolding: "继续按住，即将锁定草案...",
+      heroLockedIntentTitle: "已锁定交易草案（等待输入 6 位确认码）",
+      heroLockedIntentSub: (destShort, modeLabel, digestShort) =>
+        `${destShort} · ${modeLabel} · 摘要 ${digestShort}。随时重开继续发送，摘要不会漂移。`,
+      resumeLockedSweepBtn: "继续已锁定交易",
+      intentLockedStripTitle: "交易草案已单向锁定（D1 已固化）",
+      intentLockedStripSub:
+        "输入与 D1 摘要已落盘冻结在本机。现在关掉 App 也完全安全——下次打开直接继续输入手机的 6 位确认码即可发出。",
+      closeAndResumeLaterBtn: "暂不发送（下次打开可随时继续）",
       lostPhoneTitle: "灾难恢复 — 手机丢失或损毁",
       lostPhoneWarn:
         "仅可在您最后使用的主力电脑上执行此操作！在停留在旧状态的电脑上重置可能导致遗忘后续新建保险库。",

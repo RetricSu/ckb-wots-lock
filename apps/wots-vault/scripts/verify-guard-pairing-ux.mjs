@@ -577,6 +577,158 @@ try {
 
   console.log("PASS B8: already-paired PC offers Re-Pair Phone (with clear guidance) and no self-handover");
 
+  // --- B9. Monotonic 4-state intent lock: lock before QR -> phone approve -> restart desktop -> resume & burn ---
+  await desktop.send("Page.bringToFront");
+  await desktop.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); true`);
+  await sleep(300);
+  // Go back to Assets view and open Send on Vault #0 (already paired in preview mode).
+  await desktop.evaluate(`(() => {
+    const b = [...document.querySelectorAll('button')].find(x => x.textContent.trim() === 'Assets' || x.textContent.trim() === '资产');
+    if (b) b.click();
+    return true;
+  })()`);
+  await waitFor(() => desktop.evaluate(`Boolean(document.querySelector('[data-testid="hero-send-btn"]'))`), 8000, "hero send ready");
+  await desktop.evaluate(`document.querySelector('[data-testid="hero-send-btn"]').click(); true`);
+  await waitFor(() => desktop.evaluate(`Boolean(document.querySelector('[role="dialog"]'))`), 8000, "send form opened");
+  await desktop.evaluate(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const btn = [...dlg.querySelectorAll('button')].find(b => b.textContent.includes('Review Transaction') || b.textContent.includes('下一步'));
+    btn.click();
+    return true;
+  })()`);
+  // Pre-lock screen MUST NOT render APPROVE QR or code input yet!
+  await waitFor(() => desktop.evaluate(`Boolean(document.querySelector('[data-testid="lock-intent-hold-btn"]'))`), 8000, "pre-lock hold btn");
+  assert.equal(
+    await desktop.evaluate(`Boolean(document.querySelector('#send-approve-code-input'))`),
+    false,
+    "APPROVE code input MUST NOT render before intent is locked",
+  );
+  // Trigger 1.2s hold on lock-intent-hold-btn (use Space keydown + fallback pointerdown).
+  await desktop.evaluate(`(() => {
+    const btn = document.querySelector('[data-testid="lock-intent-hold-btn"]');
+    btn.focus();
+    btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1 }));
+    return true;
+  })()`);
+  try {
+    await waitFor(
+      () => desktop.evaluate(`Boolean(document.querySelector('#send-approve-code-input')) && Boolean(document.querySelector('[data-testid="intent-locked-strip"]'))`),
+      6000,
+      "intent locked & APPROVE QR rendered",
+    );
+  } catch (err) {
+    const diag = await desktop.evaluate(`({
+      intents: localStorage.getItem('woov-desktop-preview-locked-intents-v1'),
+      holdText: document.querySelector('[data-testid="lock-intent-hold-btn"]')?.textContent,
+      dialogText: document.querySelector('[role="dialog"]')?.innerText?.slice(0, 600),
+      notice: document.querySelector('.ok-toast')?.textContent,
+    })`);
+    console.error("B9 diag:", JSON.stringify(diag, null, 2));
+    throw err;
+  }
+  // Extract the exact APPROVE URI emitted by Desktop and check monotonic lock controls.
+  const b9Info = await desktop.evaluate(`(() => {
+    const g = JSON.parse(localStorage.getItem('woov-desktop-preview-guard-v1'));
+    const intents = JSON.parse(localStorage.getItem('woov-desktop-preview-locked-intents-v1'));
+    const intent = intents['wots-c:0'];
+    const approveUri = document.querySelector('.guard-send-box')?.getAttribute('data-approve-uri') || '';
+    return {
+      secret: g.activePairingSecretHex,
+      deviceId: g.deviceId,
+      deviceName: g.deviceName,
+      kdfSaltB64: g.kdfSaltB64,
+      rev: g.revision,
+      digest: intent.messageDigestHex,
+      lockArgs: "0x9e348a10c4f82e71b30562d917440bc1f02a63d8e71a99c3810644a9c2817f04",
+      approveUri,
+      hasBackBtn: [...document.querySelector('[role="dialog"]').querySelectorAll('button')].some(b => b.textContent.includes('Back & Edit') || b.textContent.includes('返回修改')),
+      hasCloseResumeBtn: Boolean(document.querySelector('[data-testid="close-locked-intent-btn"]')),
+    };
+  })()`);
+  assert.ok(b9Info.approveUri.startsWith("woov://guard/approve?"), "Desktop must expose APPROVE QR URI");
+  assert.equal(b9Info.hasBackBtn, false, "locked intent must hide Back & Edit (forward-only)");
+  assert.equal(b9Info.hasCloseResumeBtn, true, "locked intent must show Close (Resume Anytime)");
+
+  // Scan the exact Desktop APPROVE URI on the live Phone MobileGuardApp tab!
+  const codeC1 = await proto.computeGuardCode6(
+    b9Info.secret,
+    "APPROVE",
+    b9Info.deviceId,
+    b9Info.lockArgs,
+    b9Info.digest,
+  );
+  await phone.send("Page.bringToFront");
+  await seedPhone({
+    ...proto.createEmptyMobileGuardState(),
+    paired: true,
+    activeDeviceId: b9Info.deviceId,
+    activeDeviceName: b9Info.deviceName || "Preview PC",
+    pairingSecretHex: b9Info.secret,
+    revision: b9Info.rev || 1,
+    kdfSaltB64: b9Info.kdfSaltB64 || "AAAA",
+  });
+  await scanUri(phone, b9Info.approveUri);
+  await waitFor(
+    () => phone.evaluate(`Boolean(document.querySelector('.ok-btn-primary.ok-btn-full'))`),
+    8000,
+    "phone approve confirm button",
+  );
+  await phone.evaluate(`document.querySelector('.ok-btn-primary.ok-btn-full').click(); true`);
+  const phoneIssuedCode = await waitFor(() => readShownCode(phone), 8000, "phone APPROVE code");
+  assert.equal(phoneIssuedCode, codeC1, "phone APPROVE code must match Desktop HMAC code");
+
+  // Type C1 into Desktop input, DO NOT submit, and reload the page (simulate closing Desktop App)!
+  await desktop.send("Page.bringToFront");
+  await desktop.evaluate(`(() => {
+    const inp = document.querySelector('#send-approve-code-input');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, ${JSON.stringify(phoneIssuedCode)});
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(200);
+  await desktop.evaluate(`location.reload(); 'ok'`);
+  await waitFor(
+    () => desktop.evaluate(`Boolean(document.querySelector('[data-testid="hero-locked-intent-banner"]'))`),
+    10000,
+    "hero locked intent banner after reload",
+  );
+  // Resume locked sweep -> opens directly in locked confirm view with same D1 digest!
+  await desktop.evaluate(`document.querySelector('[data-testid="hero-send-btn"]').click(); true`);
+  await waitFor(
+    () => desktop.evaluate(`Boolean(document.querySelector('[data-testid="intent-locked-strip"]')) && Boolean(document.querySelector('#send-approve-code-input')) && Boolean(document.querySelector('.guard-send-box')?.getAttribute('data-approve-uri'))`),
+    8000,
+    "resumed locked confirm view",
+  );
+  const resumedApproveUri = await desktop.evaluate(
+    `document.querySelector('.guard-send-box')?.getAttribute('data-approve-uri') || ''`,
+  );
+  // Scan resumed APPROVE URI on Phone -> must idempotently re-show the EXACT same C1 without clicking approve again!
+  await phone.send("Page.bringToFront");
+  await phone.evaluate(`location.reload(); 'ok'`);
+  await sleep(1400);
+  await scanUri(phone, resumedApproveUri);
+  const phoneResumedCode = await waitFor(() => readShownCode(phone), 8000, "idempotent phone APPROVE code");
+  assert.equal(phoneResumedCode, codeC1, "resumed APPROVE QR must idempotently re-show exact same 6-digit code");
+
+  // Enter original C1 and submit -> Vault #0 transitions to burned!
+  await desktop.send("Page.bringToFront");
+  await desktop.evaluate(`(() => {
+    const inp = document.querySelector('#send-approve-code-input');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, ${JSON.stringify(phoneResumedCode)});
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(200);
+  await desktop.evaluate(`document.querySelector('.send-approve-submit-btn').click(); true`);
+  await waitFor(
+    () => desktop.evaluate(`!document.querySelector('[role="dialog"]') && !localStorage.getItem('woov-desktop-preview-locked-intents-v1')?.includes('wots-c:0')`),
+    8000,
+    "vault burned and locked intent cleared",
+  );
+  console.log("PASS B9: monotonic 4-state intent lock survives reload and completes with original 6-digit code");
+
   phone.ws.close();
   desktop.ws.close();
   console.log("ALL GUARD PAIRING UX CHECKS PASSED.");

@@ -79,6 +79,7 @@ import {
   PREVIEW_TIP_BLOCK,
   buildPreviewDigest,
   buildPreviewDualInspection,
+  clearPreviewLockedIntent,
   createInitialPreviewGuardState,
   createInitialPreviewState,
   isBrowserPreview,
@@ -93,6 +94,7 @@ import {
   previewToSnapshot,
   previewVerifyBackupCode,
   savePreviewGuardState,
+  savePreviewLockedIntent,
   type PreviewGuardInternalState,
   type PreviewVaultState,
 } from "./previewMock";
@@ -102,6 +104,8 @@ import type {
   DualChainInspection,
   ImportBackupResult,
   KeystoreStatus,
+  LockSweepIntentResult,
+  LockedSweepIntent,
   NodeFeePolicy,
   PreparedSweepQuote,
   SighashMode,
@@ -262,7 +266,7 @@ export function App() {
   } | null>(null);
 
   const [destAddress, setDestAddress] = useState<string>("");
-  const [sighashMode, setSighashMode] = useState<SighashMode>("all");
+  const [sighashMode, setSighashMode] = useState<SighashMode>("partial");
   const [allFeeTier, setAllFeeTier] = useState<"low" | "normal" | "high" | "custom">("normal");
   const [allCustomFeeRate, setAllCustomFeeRate] = useState<string>("2000");
   const [preparedQuote, setPreparedQuote] = useState<PreparedSweepQuote | null>(null);
@@ -741,10 +745,17 @@ export function App() {
     [vaultViews, selectedIndex],
   );
 
-  // Sync burned status & inspector digest on vault switch
+  // Reset prepared send draft ONLY when switching network, variant, or vault index.
   useEffect(() => {
     setPrepared(null);
+    setPreparedQuote(null);
+    setSendApproveSession(null);
+    setSendApproveCode("");
     setSendStep("form");
+  }, [selectedNetwork, selectedVariant, selectedIndex]);
+
+  // Sync burned status & inspector digest without clobbering an open Send sheet.
+  useEffect(() => {
     const burn = selectedVault?.burnRecord;
 
     if (!burn) {
@@ -2024,20 +2035,8 @@ export function App() {
       });
       setDualInspection(dual);
       setSendApproveCode("");
-      if (previewGuard.paired) {
-        const approveSession = await previewBuildApproveQr(
-          previewGuard,
-          selectedVault,
-          digest,
-          sighashMode,
-          destAddress.trim(),
-          out.toString(),
-          initFee.toString(),
-        );
-        setSendApproveSession(approveSession);
-      } else {
-        setSendApproveSession(null);
-      }
+      // Monotonic 4-state gate: NEVER generate or show APPROVE QR before intent is durably locked.
+      setSendApproveSession(null);
       setSendStep("confirm");
       return;
     }
@@ -2062,7 +2061,6 @@ export function App() {
       setFeePolicyHint(quote.feePolicy);
       setPreparedQuote(quote);
 
-      let quoteFeeShannons = BigInt(quote.feeShannons);
       if (sighashMode === "partial") {
         const sponsorQuote = await planSponsoredPartialTx(client, {
           deployment: activeDeployment,
@@ -2073,7 +2071,6 @@ export function App() {
           sponsorPrivKeyHex: feePayerPrivKey.trim(),
           fee: { feeRateShannonsPerKb: parsedFeeRate ?? 1_000n },
         });
-        quoteFeeShannons = sponsorQuote.feeShannons;
         setPartialFeeQuote({
           feeShannons: sponsorQuote.feeShannons,
           feeRateShannonsPerKb: sponsorQuote.effectiveFeeRateShannonsPerKb,
@@ -2083,22 +2080,8 @@ export function App() {
         setPartialFeeQuote(null);
       }
       setSendApproveCode("");
-      if (guardStatus?.paired) {
-        const approveSession = await invoke<GuardQrSession>("get_sign_approval_qr", {
-          variant: selectedVariant,
-          index: selectedVault.index,
-          destination: destAddress.trim(),
-          sighashMode: quote.sighashMode,
-          rpcUrl: activeDeployment.rpcUrl,
-          network: activeDeployment.network,
-          feeRateShPerKb: requestedFeeRate,
-          expectedFeeShannons: quoteFeeShannons.toString(),
-          scriptId: scriptIdOfDeployment(activeDeployment),
-        });
-        setSendApproveSession(approveSession);
-      } else {
-        setSendApproveSession(null);
-      }
+      // Monotonic 4-state gate: wait until user explicitly locks intent before issuing APPROVE QR.
+      setSendApproveSession(null);
       setPrepared({
         tx: {} as ccc.Transaction,
         txHash: quote.txHash,
@@ -2115,6 +2098,257 @@ export function App() {
       reportSendError(String(err));
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const openLockedIntentSendSheet = async (vault: VaultView) => {
+    const intent = vault.lockedIntent;
+    if (!intent || !activeDeployment) return;
+    setSendError(null);
+    setDestAddress(intent.destination);
+    setSighashMode(intent.sighashMode);
+    setSendApproveCode("");
+    const dual = buildPreviewDualInspection(
+      intent.messageDigestHex,
+      intent.sighashMode === "partial",
+      1389,
+    );
+    const estSize =
+      intent.sighashMode === "partial"
+        ? estimatePartialSponsoredTxSizeBytes({
+            partialInputCount: Math.max(1, intent.lockedInputs.length),
+            variant: vault.variant,
+          })
+        : intent.sizeInBlockBytes;
+    const rateBig = parseWholeBigInt(partialFeeRate) ?? BigInt(intent.feeRateShPerKb || 1000);
+    setPreparedQuote({
+      variant: vault.variant,
+      index: vault.index,
+      lockArgsHex: vault.lockArgsHex,
+      sighashMode: intent.sighashMode,
+      destination: intent.destination,
+      destinationIsPqVault: intent.destinationIsPqVault,
+      totalInputShannons: intent.totalInputShannons,
+      outputShannons: intent.outputShannons,
+      feeShannons: intent.feeShannons,
+      feeRateShPerKb: intent.feeRateShPerKb,
+      sizeInBlockBytes: intent.sizeInBlockBytes,
+      txHash: intent.txHash,
+      messageDigestHex: intent.messageDigestHex,
+      unsignedTxBytesHex: intent.unsignedTxBytesHex,
+      partialInputs: intent.lockedInputs,
+      feePolicy: feePolicyHint ?? {
+        minFeeRateShPerKb: 1000,
+        minRbfRateShPerKb: 1000,
+        lowShPerKb: 1000,
+        normalShPerKb: Math.max(1000, intent.feeRateShPerKb),
+        highShPerKb: Math.max(2000, intent.feeRateShPerKb),
+        source: "locked-intent",
+      },
+      dualInspection: dual,
+    });
+    setPrepared({
+      tx: {} as ccc.Transaction,
+      txHash: intent.txHash,
+      messageDigestHex: intent.messageDigestHex,
+      sighashMode: intent.sighashMode,
+      feeShannons: BigInt(intent.feeShannons),
+      outputShannons: BigInt(intent.outputShannons),
+      groupIndices: intent.lockedInputs.map((_, i) => i),
+      partialInputs: intent.lockedInputs,
+    });
+    setDualInspection(dual);
+    if (intent.sighashMode === "partial") {
+      const savedSponsorFee = intent.quotedSponsorFeeShannons
+        ? BigInt(intent.quotedSponsorFeeShannons)
+        : (BigInt(estSize) * rateBig + 999n) / 1_000n;
+      setPartialFeeQuote({
+        feeShannons: savedSponsorFee,
+        feeRateShannonsPerKb: rateBig,
+        sizeBytes: estSize,
+      });
+    } else {
+      setPartialFeeQuote(null);
+    }
+    setSendStep("confirm");
+    setActiveSheet("send");
+
+    if (previewMode) {
+      if (previewGuard.paired) {
+        const displayFee =
+          intent.sighashMode === "partial"
+            ? (intent.quotedSponsorFeeShannons ?? ((BigInt(estSize) * rateBig + 999n) / 1_000n).toString())
+            : String(intent.feeShannons);
+        const approveSession = await previewBuildApproveQr(
+          previewGuard,
+          vault,
+          intent.messageDigestHex,
+          intent.sighashMode,
+          intent.destination,
+          intent.outputShannons,
+          displayFee,
+        );
+        setSendApproveSession(approveSession);
+      } else {
+        setSendApproveSession(null);
+      }
+      return;
+    }
+
+    if (guardStatus?.paired) {
+      try {
+        setBusyAction(t.messages.preparingTx);
+        const approveSession = await invoke<GuardQrSession>("get_sign_approval_qr", {
+          variant: vault.variant,
+          index: vault.index,
+          destination: intent.destination,
+          sighashMode: intent.sighashMode,
+          rpcUrl: activeDeployment.rpcUrl,
+          network: activeDeployment.network,
+          feeRateShPerKb: intent.feeRateShPerKb,
+          expectedFeeShannons:
+            intent.sighashMode === "partial"
+              ? (intent.quotedSponsorFeeShannons ?? "0")
+              : String(intent.feeShannons),
+          scriptId: scriptIdOfDeployment(activeDeployment),
+        });
+        setSendApproveSession(approveSession);
+      } catch (err) {
+        reportSendError(String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    } else {
+      setSendApproveSession(null);
+    }
+  };
+
+  const handleLockSweepIntent = async () => {
+    if (!selectedVault || !prepared || !preparedQuote || !activeDeployment) return;
+    setSendError(null);
+    const quoteFeeStr =
+      prepared.sighashMode === "partial"
+        ? (partialFeeQuote?.feeShannons ?? 0n).toString()
+        : String(preparedQuote.feeShannons);
+
+    if (previewMode) {
+      const intent: LockedSweepIntent = {
+        network: activeDeployment.network,
+        scriptId: scriptIdOfDeployment(activeDeployment),
+        destination: preparedQuote.destination,
+        destinationIsPqVault: preparedQuote.destinationIsPqVault,
+        sighashMode: preparedQuote.sighashMode,
+        lockedInputs: preparedQuote.partialInputs,
+        totalInputShannons: preparedQuote.totalInputShannons,
+        outputShannons: preparedQuote.outputShannons,
+        feeShannons: preparedQuote.feeShannons,
+        feeRateShPerKb: preparedQuote.feeRateShPerKb,
+        quotedSponsorFeeShannons:
+          preparedQuote.sighashMode === "partial" ? quoteFeeStr : null,
+        sizeInBlockBytes: preparedQuote.sizeInBlockBytes,
+        unsignedTxBytesHex: preparedQuote.unsignedTxBytesHex,
+        txHash: preparedQuote.txHash,
+        messageDigestHex: preparedQuote.messageDigestHex,
+        lockedAtUnix: Math.floor(Date.now() / 1000),
+      };
+      savePreviewLockedIntent(selectedVariant, selectedVault.index, intent);
+      setPreviewStore((prev) => ({
+        ...prev,
+        [selectedVariant]: prev[selectedVariant].map((item) =>
+          item.info.index === selectedVault.index
+            ? { ...item, info: { ...item.info, lockedIntent: intent } }
+            : item,
+        ),
+      }));
+      setSendApproveCode("");
+      if (previewGuard.paired) {
+        const approveSession = await previewBuildApproveQr(
+          previewGuard,
+          selectedVault,
+          intent.messageDigestHex,
+          intent.sighashMode,
+          intent.destination,
+          intent.outputShannons,
+          quoteFeeStr,
+        );
+        setSendApproveSession(approveSession);
+      }
+      return;
+    }
+
+    if (!client) return;
+    try {
+      setBusyAction(t.messages.preparingTx);
+      const res = await invoke<LockSweepIntentResult>("lock_vault_sweep_intent", {
+        variant: selectedVariant,
+        index: selectedVault.index,
+        destination: preparedQuote.destination,
+        sighashMode: preparedQuote.sighashMode,
+        feeRateShPerKb: preparedQuote.feeRateShPerKb,
+        expectedMessageDigestHex: preparedQuote.messageDigestHex,
+        expectedOutputShannons: preparedQuote.outputShannons,
+        expectedFeeShannons: preparedQuote.feeShannons,
+        quotedSponsorFeeShannons:
+          preparedQuote.sighashMode === "partial" ? quoteFeeStr : null,
+        lockedInputs: preparedQuote.partialInputs,
+        network: activeDeployment.network,
+        rpcUrl: activeDeployment.rpcUrl,
+        scriptId: scriptIdOfDeployment(activeDeployment),
+      });
+      setWallet(res.wallet);
+      setVaultViews((prev) =>
+        prev.map((v) =>
+          v.variant === selectedVariant && v.index === selectedVault.index
+            ? { ...v, lockedIntent: res.lockedIntent }
+            : v,
+        ),
+      );
+      setSendApproveCode("");
+      setSendApproveSession(res.approveSession);
+      await refreshGuardStatus();
+    } catch (err) {
+      reportSendError(String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRequoteLockedPartialFee = async (rateStr: string) => {
+    setPartialFeeRate(rateStr);
+    const parsedRate = parseWholeBigInt(rateStr);
+    if (!selectedVault?.lockedIntent || !parsedRate || parsedRate < 1_000n) return;
+    const intent = selectedVault.lockedIntent;
+    if (intent.sighashMode !== "partial") return;
+    if (previewMode) {
+      const estSize = estimatePartialSponsoredTxSizeBytes({
+        partialInputCount: Math.max(1, intent.lockedInputs.length),
+        variant: selectedVariant,
+      });
+      setPartialFeeQuote({
+        feeShannons: (BigInt(estSize) * parsedRate + 999n) / 1_000n,
+        feeRateShannonsPerKb: parsedRate,
+        sizeBytes: estSize,
+      });
+      return;
+    }
+    if (!client || !activeDeployment || !hasValidFeePayer) return;
+    try {
+      const sponsorQuote = await planSponsoredPartialTx(client, {
+        deployment: activeDeployment,
+        partialInputs: intent.lockedInputs,
+        destinationAddress: intent.destination,
+        outputShannons: BigInt(intent.outputShannons),
+        frozenWitnessLockHex: `0x01${"00".repeat(selectedVariant === "wots-c" ? 292 : 2176)}`,
+        sponsorPrivKeyHex: feePayerPrivKey.trim(),
+        fee: { feeRateShannonsPerKb: parsedRate },
+      });
+      setPartialFeeQuote({
+        feeShannons: sponsorQuote.feeShannons,
+        feeRateShannonsPerKb: sponsorQuote.effectiveFeeRateShannonsPerKb,
+        sizeBytes: sponsorQuote.sizeBytes,
+      });
+    } catch (err) {
+      reportSendError(String(err));
     }
   };
 
@@ -2176,9 +2410,11 @@ export function App() {
         confirmations: isPartial ? null : 6,
         broadcastCompleted: !isPartial,
       };
+      clearPreviewLockedIntent(selectedVariant, selectedVault.index);
       const updatedVaultInfo: VaultInfo = {
         ...selectedVault,
         hasSecretKey: false,
+        lockedIntent: null,
         burnRecord,
       };
       setPreviewStore((prev) => ({
@@ -2187,7 +2423,7 @@ export function App() {
           item.info.index === selectedVault.index
             ? {
                 ...item,
-                info: { ...item.info, hasSecretKey: false, burnRecord },
+                info: { ...item.info, hasSecretKey: false, lockedIntent: null, burnRecord },
                 chainStatus: {
                   lifecycle: "BURNED",
                   balanceShannons: 0n,
@@ -3562,6 +3798,30 @@ export function App() {
                     </div>
                   )}
 
+                  {selectedVault.lockedIntent &&
+                    !selectedVault.burnRecord &&
+                    selectedVault.hasSecretKey && (
+                      <div
+                        className="ok-inline-info"
+                        role="status"
+                        data-testid="hero-locked-intent-banner"
+                        style={{ borderColor: "rgba(245, 165, 36, 0.55)" }}
+                      >
+                        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          <strong style={{ fontSize: 12.5 }}>{t.guard.heroLockedIntentTitle}</strong>
+                          <span className="ok-row-sub">
+                            {t.guard.heroLockedIntentSub(
+                              truncateMiddle(selectedVault.lockedIntent.destination, 12, 8),
+                              selectedVault.lockedIntent.sighashMode === "partial"
+                                ? "Partial 0x01"
+                                : "All 0x00",
+                              truncateMiddle(selectedVault.lockedIntent.messageDigestHex, 10, 6),
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                   <div className="ok-balance-block">
                     <div className="ok-balance-hero num-tabular">
                       {formatCkb(selectedVault.chainStatus.balanceShannons)}
@@ -3585,7 +3845,8 @@ export function App() {
                       className="ok-btn ok-btn-primary"
                       data-testid="hero-send-btn"
                       disabled={
-                        selectedVault.chainStatus.lifecycle !== "FUNDED" ||
+                        (!selectedVault.lockedIntent &&
+                          selectedVault.chainStatus.lifecycle !== "FUNDED") ||
                         !selectedVault.hasSecretKey ||
                         !!selectedVault.burnRecord ||
                         !isVaultAddressUnlocked(selectedVault) ||
@@ -3595,6 +3856,10 @@ export function App() {
                         !!busyAction
                       }
                       onClick={() => {
+                        if (selectedVault.lockedIntent) {
+                          void openLockedIntentSendSheet(selectedVault);
+                          return;
+                        }
                         setPrepared(null);
                         setPreparedQuote(null);
                         setSendApproveSession(null);
@@ -3605,7 +3870,11 @@ export function App() {
                       }}
                     >
                       <ArrowUpRight size={15} strokeWidth={2.2} />
-                      <span>{t.hero.send}</span>
+                      <span>
+                        {selectedVault.lockedIntent && !selectedVault.burnRecord
+                          ? t.guard.resumeLockedSweepBtn
+                          : t.hero.send}
+                      </span>
                     </button>
 
                     <button
@@ -4899,19 +5168,24 @@ export function App() {
                   <div className="ok-fee-grid">
                     <button
                       type="button"
+                      className={`ok-fee-card ${sighashMode === "partial" ? "ok-fee-card-active" : ""}`}
+                      onClick={() => setSighashMode("partial")}
+                    >
+                      <strong style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>{t.send.partialTitle}</span>
+                        <span className="ok-badge ok-badge-funded" style={{ fontSize: 10, padding: "1px 6px" }}>
+                          {t.send.partialRecommendedBadge}
+                        </span>
+                      </strong>
+                      <span>{t.send.partialSub}</span>
+                    </button>
+                    <button
+                      type="button"
                       className={`ok-fee-card ${sighashMode === "all" ? "ok-fee-card-active" : ""}`}
                       onClick={() => setSighashMode("all")}
                     >
                       <strong>{t.send.selfPaidTitle}</strong>
                       <span>{t.send.selfPaidSub}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`ok-fee-card ${sighashMode === "partial" ? "ok-fee-card-active" : ""}`}
-                      onClick={() => setSighashMode("partial")}
-                    >
-                      <strong>{t.send.partialTitle}</strong>
-                      <span>{t.send.partialSub}</span>
                     </button>
                   </div>
                 </div>
@@ -5121,124 +5395,219 @@ export function App() {
                   )}
 
                   {guardStatus?.paired ? (
-                    <form
-                      style={{ display: "flex", flexDirection: "column", gap: 16 }}
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (
-                          sendApproveSession &&
-                          /^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) &&
-                          !busyAction
-                        ) {
-                          void handleConfirmSignAndSend();
-                        }
-                      }}
-                    >
-                      {sendApproveSession ? (
-                        <ErrorBoundary
-                          title={t.guard.qrPanelErrorTitle}
-                          dismissLabel={t.common.close}
-                          onDismiss={() => setSendApproveSession(null)}
+                    !selectedVault.lockedIntent ? (
+                      <>
+                        <div className="ok-inline-info" role="status" data-testid="prelock-hesitation-note">
+                          <ShieldCheck size={14} style={{ flexShrink: 0 }} />
+                          <span>{t.guard.lockIntentHint}</span>
+                        </div>
+                        {sendError && (
+                          <div ref={sendErrorRef} className="ok-warn-strip" role="alert">
+                            {sendError}
+                          </div>
+                        )}
+                        {busyAction && (
+                          <div className="ok-inline-info" role="status">
+                            {busyAction}
+                          </div>
+                        )}
+                        <HoldToSignButton
+                          testId="lock-intent-hold-btn"
+                          onConfirm={() => void handleLockSweepIntent()}
+                          disabled={!!busyAction}
+                          idleLabel={t.guard.lockIntentHoldIdle}
+                          holdingLabel={t.guard.lockIntentHoldHolding}
+                        />
+                      </>
+                    ) : (
+                      <form
+                        style={{ display: "flex", flexDirection: "column", gap: 16 }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const partialReady =
+                            selectedVault.lockedIntent?.sighashMode !== "partial" ||
+                            previewMode ||
+                            hasValidFeePayer;
+                          if (
+                            sendApproveSession &&
+                            partialReady &&
+                            /^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) &&
+                            !busyAction
+                          ) {
+                            void handleConfirmSignAndSend();
+                          }
+                        }}
+                      >
+                        <div
+                          className="ok-inline-info"
+                          role="status"
+                          data-testid="intent-locked-strip"
+                          style={{ borderColor: "rgba(245, 165, 36, 0.55)" }}
                         >
-                          <div className="guard-send-box">
-                            <div className="guard-send-head">
-                              <span className="ok-badge ok-badge-funded">
-                                <Smartphone size={11} />
-                                {t.guard.sendApproveTitle}
-                              </span>
-                              <CopyButton
-                                value={sendApproveSession.uri}
-                                label={t.guard.copyUriBtn}
-                                copiedLabel={t.common.copied}
-                                compact
+                          <Lock size={14} style={{ flexShrink: 0 }} />
+                          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                            <strong style={{ fontSize: 12.5 }}>
+                              {t.guard.intentLockedStripTitle}
+                            </strong>
+                            <span className="ok-row-sub">{t.guard.intentLockedStripSub}</span>
+                          </div>
+                        </div>
+
+                        {selectedVault.lockedIntent.sighashMode === "partial" &&
+                          (!previewMode && !hasValidFeePayer ? (
+                            <div className="ok-inline-info">
+                              <span>{t.send.partialFeeMissingNotice}</span>
+                              <button
+                                type="button"
+                                className="ok-btn ok-btn-sm ok-btn-secondary"
+                                onClick={navigateToSettingsFromSheet}
+                              >
+                                {t.send.goToSettings}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="ok-field" data-testid="locked-partial-fee-adjust">
+                              <div className="ok-label-row">
+                                <span>{t.send.initFeeLabel}</span>
+                              </div>
+                              <div className="ok-chip-row">
+                                {[
+                                  { v: "1000", label: t.send.feeLowLabel },
+                                  { v: "2000", label: t.send.feeStdLabel },
+                                  { v: "5000", label: t.send.feeFastLabel },
+                                ].map((p) => (
+                                  <button
+                                    key={p.v}
+                                    type="button"
+                                    className={`ok-chip num-tabular ${partialFeeRate === p.v ? "ok-chip-active" : ""}`}
+                                    disabled={!!busyAction}
+                                    onClick={() => void handleRequoteLockedPartialFee(p.v)}
+                                  >
+                                    {p.label}
+                                  </button>
+                                ))}
+                              </div>
+                              <input
+                                className="ok-input num-tabular"
+                                type="number"
+                                min={1000}
+                                step={100}
+                                disabled={!!busyAction}
+                                value={partialFeeRate}
+                                onChange={(e) => void handleRequoteLockedPartialFee(e.target.value)}
                               />
                             </div>
-                            <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
-                            <div className="ok-route-a-note" data-testid="send-route-a-note">
-                              <ShieldAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                              <span>{t.guard.routeABoundaryNote}</span>
-                            </div>
-                            <div className="guard-send-body">
-                              <QrCodeBox
-                                value={sendApproveSession.uri}
-                                size={336}
-                                label="Mobile Guard Approve QR"
-                                copyLabel={t.guard.copyUriBtn}
-                                copiedLabel={t.common.copied}
-                                errorTitle={t.guard.qrTooBigTitle}
-                                errorHint={t.guard.qrTooBigHint}
-                              />
-                              <div className="guard-send-input-col">
-                                <label className="ok-label-row" htmlFor="send-approve-code-input">
-                                  <span>{t.guard.codeInputLabel}</span>
-                                </label>
-                                <input
-                                  id="send-approve-code-input"
-                                  className="ok-input mono guard-code-input"
-                                  type="text"
-                                  inputMode="numeric"
-                                  maxLength={9}
-                                  autoComplete="one-time-code"
-                                  autoFocus
-                                  disabled={!!busyAction}
-                                  placeholder={t.guard.sendApproveInputPlaceholder}
-                                  value={sendApproveCode}
-                                  onChange={(e) => {
-                                    setSendApproveCode(e.target.value.replace(/[^\d\s-]/g, ""));
-                                    setSendError(null);
-                                  }}
+                          ))}
+
+                        {sendApproveSession ? (
+                          <ErrorBoundary
+                            title={t.guard.qrPanelErrorTitle}
+                            dismissLabel={t.common.close}
+                            onDismiss={() => setSendApproveSession(null)}
+                          >
+                            <div className="guard-send-box" data-approve-uri={sendApproveSession.uri}>
+                              <div className="guard-send-head">
+                                <span className="ok-badge ok-badge-funded">
+                                  <Smartphone size={11} />
+                                  {t.guard.sendApproveTitle}
+                                </span>
+                                <CopyButton
+                                  value={sendApproveSession.uri}
+                                  label={t.guard.copyUriBtn}
+                                  copiedLabel={t.common.copied}
+                                  compact
                                 />
-                                {/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) ? (
-                                  <span className="ok-row-sub" style={{ color: "var(--brand)" }}>
-                                    {t.guard.sendApproveReadyHint}
-                                  </span>
-                                ) : (
-                                  <span className="ok-row-sub">{t.guard.sendApproveRequiredHint}</span>
-                                )}
+                              </div>
+                              <span className="ok-row-sub">{t.guard.sendApproveSub}</span>
+                              <div className="ok-route-a-note" data-testid="send-route-a-note">
+                                <ShieldAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                                <span>{t.guard.routeABoundaryNote}</span>
+                              </div>
+                              <div className="guard-send-body">
+                                <QrCodeBox
+                                  value={sendApproveSession.uri}
+                                  size={336}
+                                  label="Mobile Guard Approve QR"
+                                  copyLabel={t.guard.copyUriBtn}
+                                  copiedLabel={t.common.copied}
+                                  errorTitle={t.guard.qrTooBigTitle}
+                                  errorHint={t.guard.qrTooBigHint}
+                                />
+                                <div className="guard-send-input-col">
+                                  <label className="ok-label-row" htmlFor="send-approve-code-input">
+                                    <span>{t.guard.codeInputLabel}</span>
+                                  </label>
+                                  <input
+                                    id="send-approve-code-input"
+                                    className="ok-input mono guard-code-input"
+                                    type="text"
+                                    inputMode="numeric"
+                                    maxLength={9}
+                                    autoComplete="one-time-code"
+                                    autoFocus
+                                    disabled={!!busyAction}
+                                    placeholder={t.guard.sendApproveInputPlaceholder}
+                                    value={sendApproveCode}
+                                    onChange={(e) => {
+                                      setSendApproveCode(e.target.value.replace(/[^\d\s-]/g, ""));
+                                      setSendError(null);
+                                    }}
+                                  />
+                                  {/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) ? (
+                                    <span className="ok-row-sub" style={{ color: "var(--brand)" }}>
+                                      {t.guard.sendApproveReadyHint}
+                                    </span>
+                                  ) : (
+                                    <span className="ok-row-sub">{t.guard.sendApproveRequiredHint}</span>
+                                  )}
+                                </div>
                               </div>
                             </div>
+                          </ErrorBoundary>
+                        ) : (
+                          <div className="ok-inline-info" role="status">
+                            <span>{t.guard.sendApproveTitle}</span>
+                            <button
+                              type="button"
+                              className="ok-btn ok-btn-sm ok-btn-secondary"
+                              disabled={!!busyAction}
+                              onClick={() => void openLockedIntentSendSheet(selectedVault)}
+                            >
+                              {t.guard.sendApproveRetryQrBtn}
+                            </button>
                           </div>
-                        </ErrorBoundary>
-                      ) : (
-                        <div className="ok-inline-info" role="status">
-                          <span>{t.guard.sendApproveTitle}</span>
-                          <button
-                            type="button"
-                            className="ok-btn ok-btn-sm ok-btn-secondary"
-                            disabled={!!busyAction}
-                            onClick={() => void handlePrepareSendStep()}
-                          >
-                            {t.guard.sendApproveRetryQrBtn}
-                          </button>
-                        </div>
-                      )}
+                        )}
 
-                      {sendError && (
-                        <div ref={sendErrorRef} className="ok-warn-strip" role="alert">
-                          {sendError}
-                        </div>
-                      )}
-                      {busyAction && (
-                        <div className="ok-inline-info" role="status">
-                          {busyAction}
-                        </div>
-                      )}
+                        {sendError && (
+                          <div ref={sendErrorRef} className="ok-warn-strip" role="alert">
+                            {sendError}
+                          </div>
+                        )}
+                        {busyAction && (
+                          <div className="ok-inline-info" role="status">
+                            {busyAction}
+                          </div>
+                        )}
 
-                      <button
-                        type="submit"
-                        className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full send-approve-submit-btn"
-                        disabled={
-                          !sendApproveSession ||
-                          !/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) ||
-                          !!busyAction
-                        }
-                      >
-                        <ShieldCheck size={15} />
-                        <span>
-                          {busyAction ? busyAction : t.guard.sendApproveConfirmBtn}
-                        </span>
-                      </button>
-                    </form>
+                        <button
+                          type="submit"
+                          className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full send-approve-submit-btn"
+                          disabled={
+                            !sendApproveSession ||
+                            (selectedVault.lockedIntent.sighashMode === "partial" &&
+                              !previewMode &&
+                              !hasValidFeePayer) ||
+                            !/^\d{6}$/.test(normalizeGuardCodeInput(sendApproveCode)) ||
+                            !!busyAction
+                          }
+                        >
+                          <ShieldCheck size={15} />
+                          <span>
+                            {busyAction ? busyAction : t.guard.sendApproveConfirmBtn}
+                          </span>
+                        </button>
+                      </form>
+                    )
                   ) : (
                     <>
                       {sendError && (
@@ -5260,17 +5629,32 @@ export function App() {
                     </>
                   )}
 
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-rect ok-btn-ghost ok-btn-full"
-                    disabled={!!busyAction}
-                    onClick={() => {
-                      setSendError(null);
-                      setSendStep("form");
-                    }}
-                  >
-                    {t.send.backBtn}
-                  </button>
+                  {selectedVault.lockedIntent ? (
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-rect ok-btn-ghost ok-btn-full"
+                      data-testid="close-locked-intent-btn"
+                      disabled={!!busyAction}
+                      onClick={() => {
+                        setActiveSheet("none");
+                        setSendError(null);
+                      }}
+                    >
+                      {t.guard.closeAndResumeLaterBtn}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn-rect ok-btn-ghost ok-btn-full"
+                      disabled={!!busyAction}
+                      onClick={() => {
+                        setSendError(null);
+                        setSendStep("form");
+                      }}
+                    >
+                      {t.send.backBtn}
+                    </button>
+                  )}
                 </>
               )
             )}

@@ -223,6 +223,29 @@ impl<'de> Deserialize<'de> for BurnRecord {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedSweepIntent {
+    pub network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
+    pub destination: String,
+    pub destination_is_pq_vault: bool,
+    pub sighash_mode: SighashModeArg,
+    pub locked_inputs: Vec<FrozenInputRef>,
+    pub total_input_shannons: String,
+    pub output_shannons: String,
+    pub fee_shannons: u64,
+    pub fee_rate_sh_per_kb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted_sponsor_fee_shannons: Option<String>,
+    pub size_in_block_bytes: usize,
+    pub unsigned_tx_bytes_hex: String,
+    pub tx_hash: String,
+    pub message_digest_hex: String,
+    pub locked_at_unix: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultInfo {
@@ -243,6 +266,8 @@ pub struct VaultInfo {
     #[serde(default = "default_true")]
     pub address_unlocked: bool,
     pub burn_record: Option<BurnRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_intent: Option<LockedSweepIntent>,
     #[serde(default)]
     pub chain_unverified: bool,
     #[serde(default)]

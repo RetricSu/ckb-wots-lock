@@ -172,13 +172,14 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
 4. 用户在电脑敲入 6 位确认码并校验通过 → 电脑把该 Vault 标记为 `BACKED_UP` 并开放收款地址。
    - **效果（`addressUnlocked` 分离门禁）**：已配对模式下须由手机确认 `BACKUP` 才置 `guard_backup_verified = true`；未配对模式下新建库同样默认 `addressUnlocked = false`，需在三选一向导中完成配对、导出并校验 `.woov`（`local_backup_exported_at`）或手动输入 `DISK ONLY`（`unbacked_risk_acknowledged`）。网页端仍受 iOS ITP / 清站点数据风险影响，建议优先使用 Tauri v2 Mobile 原生沙盒并定期导出影子 `.woov` 文件。
 
-#### 流程 C：签发审批与本机私钥擦除（`APPROVE` + 烧毁同步）
-1. 用户在电脑填好转账交易并发起 Sweep，电脑生成预签摘要 `sighash_digest`，展示审批二维码：`woov://guard/approve?...`（含 `deviceId`、`lock_args`、`variant`、`sighash_digest`、`sighash_mode`、`amount_shannons`、`fee_shannons`、`destination` 及 `auth_tag`）。
-2. 手机扫码核对 `deviceId == activeDeviceId` 与 `approvedVaults` 幂等/冲突规则（见下文「漏洞 1」的幂等规则与 §2.2.2 表），并检查 QR `auth_tag`。**注意**：界面展示的收款人与金额来自 QR 文本字段，手机不会从交易重算摘要核对它们（P0-3）。
-3. 手机界面展示清晰的交易要素供用户核对，用户点击「批准签发」，手机立刻持久化记录 `approvedVaults[lock_args] = sighash_digest`，并展示 `domain = "APPROVE"` 的 6 位确认码。
-4. 用户在电脑输入 6 位确认码校验通过后，电脑按当前代码执行（`sign_once_and_burn_with_meta`）：内存签名并自验 → 构造 `burn_record`（含 `witness_lock_hex`、`prepared_tx_json`）与 `entry.wipe_secret()`（`sk_seed` zeroize 并置 `None`）→ **一次性原子写盘 + `fsync`（文件与目录）** 提交擦除后密钥库与冻结重推材料 → 返回前端组装并广播 witness。
+#### 流程 C：单调四态签发审批与本机私钥擦除（`READY → INTENT_LOCKED → SIGNED_FROZEN → ARCHIVED`）
+1. 用户在电脑填好转账交易（**默认 `Partial` 外部代付模式**，将手续费与 WOTS 摘要 `D1` 解耦，重启或改费均不失效）并点击「下一步 / 核对交易」：确认页**暂不生成或展示 `APPROVE` 二维码**，此时返回修改或关闭 App，电脑与手机均停留在 `READY` 无任何锁死。
+2. 核对无误后，用户**长按 1.2 秒锁定交易草案**：电脑调用 `lock_vault_sweep_intent` 先将精确输入 `OutPoint` 列表、目标地址、金额、费率/精确手续费、`unsignedTxBytesHex` 与摘要 `D1` 原子 `fsync` 写入 `keystore.enc`（`VaultEntry.locked_intent`），**之后才生成并展示 `APPROVE` 二维码**（`woov://guard/approve?...`）。若此刻关闭或重启桌面 App，重开后选中该金库会直接恢复已锁定草案并离线重新渲染同一张 `APPROVE(D1)` 二维码（不重扫新入账 UTXO、不漂移 `All` 手续费；`Partial` 模式下可按最新费率重估外部代付手续费而沿用同一个 `D1` 与 6 位码）。
+3. 手机扫码核对 `deviceId == activeDeviceId` 与 `approvedVaults` 幂等/冲突规则（见下文「漏洞 1」的幂等规则与 §2.2.2 表），并检查 QR `auth_tag`。**注意**：界面展示的收款人与金额来自 QR 文本字段，手机不会从交易重算摘要核对它们（P0-3）。
+4. 手机界面展示清晰的交易要素供用户核对，用户点击「批准签发」，手机立刻持久化记录 `approvedVaults[lock_args] = sighash_digest`，并展示 `domain = "APPROVE"` 的 6 位确认码。
+5. 用户在电脑输入 6 位确认码校验通过后，电脑按当前代码执行（`sign_and_precheck_vault_tx`）：按锁定 `OutPoint` 列表做无缓存复核 → 内存签名并自验 → `estimate_cycles` + `test_tx_pool_accept` 预检 → 构造 `burn_record`（含 `witness_lock_hex`、`signed_tx_bytes_hex`、`prepared_tx_json`）与 `entry.wipe_secret()`（`sk_seed` zeroize 并置 `None`）并清除 `locked_intent` → **一次性原子写盘 + `fsync`（文件与目录）** 提交 → 返回前端广播。
    - **当前状态（PR #11 + P0-2 Phase 2 已修复）**：`sign_and_precheck_vault_tx` 已将交易构造、摘要计算、`estimate_cycles` 与 `test_tx_pool_accept` 预检全部下沉到 Rust，**预检通过后**才擦除 `sk_seed` 并原子提交 `signed_tx_bytes_hex` 与 `burn_record`。`BurnLifecycle` 明确区分 `signed_frozen` / `rpc_accepted_pending` / `confirmed_on_chain`（需无缓存直连 RPC `>= 6` 块确认）/ `guard_burn_archived`，旧布尔标志 `broadcast_completed` 仅作兼容镜像。未达到 6 块确认前，PC 与手机均拒绝执行 BURN 清理。
-5. （链上确认后推荐收尾）电脑弹出轻量的**烧毁回执二维码**（v2 紧凑 URI 实测约 244 B），手机扫完确认后会从 `incrementalPatches` 中删除该库 patch 并写入加密 burn tombstone 回执（`approvedVaults` 与 tombstone 仍防止手机侧复活私钥）。这只能清理当前手机存储中的活跃 patch，**不会抹除用户先前手动导出的 `.woov` 文件、系统快照或其他未同步设备上的旧副本**。
+6. （链上确认后推荐收尾）电脑弹出轻量的**烧毁回执二维码**（v2 紧凑 URI 实测约 244 B），手机扫完确认后会从 `incrementalPatches` 中删除该库 patch 并写入加密 burn tombstone 回执（`approvedVaults` 与 tombstone 仍防止手机侧复活私钥）。这只能清理当前手机存储中的活跃 patch，**不会抹除用户先前手动导出的 `.woov` 文件、系统快照或其他未同步设备上的旧副本**。
 
 #### 流程 D：换电脑 / 电脑损毁全量恢复（`HANDOVER`）
 当历史 Vault 积累较多（例如 50 个 Vault ≈ 15 KB），全量 `.woov` 超过单张静态二维码舒适容量时：
@@ -202,8 +203,11 @@ URI 统一为 `woov://guard/{action}?p=<base64url(binary)>`，`binary` 第 0 字
       -> (3) 返回 witness_lock_hex 给前端，拼入交易并广播（Retry 时用 unsignedTxBytesHex + witness_lock_hex 重组原交易）
      ```
      这样正常落盘成功后，本地既不会留下可重签的活跃私钥，也保留了原样重推材料（`signedTxBytesHex` 与冻结 `witnessLockHex`）。链上 `estimate_cycles` 与 `test_tx_pool_accept` 预检已移至擦除私钥之前，并引入 4 状态 `BurnLifecycle` + 无缓存直连 RPC `>= 6` 块确认门，彻底消除 `pending` 状态误触发 BURN 清理的风险。
-  2. **手机按 `(lock_args -> approved_digest)` 幂等**：
-     若电脑在步骤 1 前意外重启导致没拿到签名、用户重新发起**收款人/输入/手续费完全一致**的同一笔请求（`sighash_digest` 逐字节相等），手机检测到 `approvedVaults[lock_args] == incoming_digest` 时允许重新展示同一组 `APPROVE` 确认码；只要 `sighash_digest` 有一比特不同，立即红牌封死。
+  2. **先锁定再出码 + 手机按 `(lock_args -> approved_digest)` 幂等（无回滚协议）**：
+     为避免“扫码批准后用户临时关掉桌面 App 导致两端不一致”，采用严格单向四态机 `READY → INTENT_LOCKED(D1) → SIGNED_FROZEN(D1) → ARCHIVED`，**不引入任何撤销审批 QR**：
+     - 核对页在用户长按锁定前**绝不展示 `APPROVE` 二维码**，犹豫退出零副作用；
+     - 锁定后电脑将 `LockedSweepIntent`（精确 `OutPoint` 列表、精确 `All` 手续费、未签交易字节、`D1`）持久化进 `keystore.enc`，重开 App 直接原样恢复（不重扫新入账 UTXO、不漂移费率；默认 `Partial` 模式更将手续费完全解耦出 `D1`）；
+     - 手机检测到 `approvedVaults[lock_args] == incoming_digest` 时幂等重显同一组 `APPROVE` 确认码，只要 `sighash_digest` 有一比特不同立即红牌封死。
 
 ### 漏洞 2：纯通道切换对现实网络环境的兼容性
 

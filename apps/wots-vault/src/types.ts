@@ -69,6 +69,31 @@ export interface ImportBackupResult {
   preImportBackupPath: string | null;
 }
 
+export interface LockedSweepIntent {
+  network: string;
+  scriptId?: string | null;
+  destination: string;
+  destinationIsPqVault: boolean;
+  sighashMode: SighashMode;
+  lockedInputs: FrozenInputRef[];
+  totalInputShannons: string;
+  outputShannons: string;
+  feeShannons: number;
+  feeRateShPerKb: number;
+  quotedSponsorFeeShannons?: string | null;
+  sizeInBlockBytes: number;
+  unsignedTxBytesHex: string;
+  txHash: string;
+  messageDigestHex: string;
+  lockedAtUnix: number;
+}
+
+export interface LockSweepIntentResult {
+  lockedIntent: LockedSweepIntent;
+  approveSession: import("./mobileGuardProtocol").GuardQrSession | null;
+  wallet: WalletSnapshot;
+}
+
 export interface VaultInfo {
   index: number;
   variant: VaultVariant;
@@ -82,6 +107,7 @@ export interface VaultInfo {
   unbackedRiskAcknowledged?: boolean;
   addressUnlocked?: boolean;
   burnRecord: BurnRecord | null;
+  lockedIntent?: LockedSweepIntent | null;
   chainUnverified?: boolean;
   restoredFromBackup?: boolean;
   chainVerifiedScriptIds?: string[];

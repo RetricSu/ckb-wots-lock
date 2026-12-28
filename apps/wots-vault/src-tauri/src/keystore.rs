@@ -3,9 +3,10 @@ use crate::guard::{
     DeviceGuardState, compute_patch_content_hash_hex, sighash_mode_wire_str, variant_wire_str,
 };
 use crate::vault::{
-    BurnLifecycle, BurnReceiptUpdate, BurnRecord, ChainSafetyReport, DualChainInspection, SighashModeArg, SignRequest,
-    SignVaultResult, VaultChainObservation, VaultInfo, VaultVariant, WalletSnapshot, decode_hex_32,
-    default_true, encode_0x, inspect_message_with_mode, inspect_wots_c_message,
+    BurnLifecycle, BurnReceiptUpdate, BurnRecord, ChainSafetyReport, DualChainInspection,
+    LockedSweepIntent, SighashModeArg, SignRequest, SignVaultResult, VaultChainObservation,
+    VaultInfo, VaultVariant, WalletSnapshot, decode_hex_32, default_true, encode_0x,
+    inspect_message_with_mode, inspect_wots_c_message,
 };
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -706,6 +707,7 @@ fn open_binary_vault_patch(
         randomizer_hex,
         sk_seed_hex: Some(sk_seed_hex),
         burn_record: None,
+        locked_intent: None,
         created_at_unix: patch.created_at_unix,
         backup_confirmed: true,
         guard_backup_verified: true,
@@ -1049,6 +1051,7 @@ impl EncryptedEnvelope {
                     randomizer_hex: t0.randomizer_hex.clone(),
                     sk_seed_hex: None,
                     burn_record: Some(ext_rec),
+                    locked_intent: None,
                     created_at_unix: t0.created_at_unix,
                     backup_confirmed: true,
                     guard_backup_verified: true,
@@ -1082,6 +1085,8 @@ pub struct VaultEntry {
     pub sk_seed_hex: Option<String>,
     #[serde(default)]
     pub burn_record: Option<BurnRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_intent: Option<LockedSweepIntent>,
     #[serde(default)]
     pub created_at_unix: u64,
     #[serde(default = "default_true")]
@@ -1139,6 +1144,7 @@ impl VaultEntry {
                 || self.local_backup_exported_at.is_some()
                 || self.unbacked_risk_acknowledged,
             burn_record: self.burn_record.clone(),
+            locked_intent: self.locked_intent.clone(),
             chain_unverified: self.chain_unverified,
             restored_from_backup: self.restored_from_backup,
             chain_verified_script_ids: self.chain_verified_script_ids.clone(),
@@ -1274,6 +1280,7 @@ fn create_vault_entry(
                 randomizer_hex: Some(encode_0x(&r)),
                 sk_seed_hex: Some(encode_0x(&*sk)),
                 burn_record: None,
+                locked_intent: None,
                 created_at_unix: now_unix,
                 backup_confirmed,
                 guard_backup_verified: false,
@@ -1303,6 +1310,7 @@ fn create_vault_entry(
                 randomizer_hex: None,
                 sk_seed_hex: Some(encode_0x(&*sk)),
                 burn_record: None,
+                locked_intent: None,
                 created_at_unix: now_unix,
                 backup_confirmed,
                 guard_backup_verified: false,
@@ -2129,6 +2137,68 @@ impl UnlockedKeystore {
         self.sign_once_and_burn_with_meta(path, req, now_unix, None)
     }
 
+    pub fn lock_vault_sweep_intent_with_meta(
+        &mut self,
+        path: &Path,
+        variant: VaultVariant,
+        index: u32,
+        intent: LockedSweepIntent,
+        meta: Option<EnvelopeMetadata>,
+    ) -> Result<LockedSweepIntent, String> {
+        let pre_lock_plaintext = self.plaintext.clone();
+        let pre_unlocked = {
+            let entry = self
+                .entry_by_index(variant, index)
+                .ok_or_else(|| format!("vault #{index} does not exist"))?;
+            self.entry_is_address_unlocked(entry)
+        };
+
+        let result_intent = {
+            let entry = self
+                .entry_by_index_mut(variant, index)
+                .ok_or_else(|| format!("vault #{index} does not exist"))?;
+
+            if !pre_unlocked {
+                return Err(format!(
+                    "Vault #{index} shadow backup is not yet confirmed — verify backup or acknowledge disk-only risk before locking a sweep intent."
+                ));
+            }
+            if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+                return Err(format!(
+                    "Vault #{index} ({variant:?}) has no usable signing key in this active keystore (key already wiped or absent)."
+                ));
+            }
+            if entry.chain_unverified {
+                return Err(format!(
+                    "Vault #{index} secret key is quarantined pending online chain-spend verification after restore."
+                ));
+            }
+
+            if let Some(ref existing) = entry.locked_intent {
+                if normalize_hex_0x(&existing.message_digest_hex)
+                    == normalize_hex_0x(&intent.message_digest_hex)
+                    && existing.sighash_mode == intent.sighash_mode
+                    && existing.destination.trim() == intent.destination.trim()
+                {
+                    return Ok(existing.clone());
+                }
+                return Err(format!(
+                    "Vault #{index} already has a locked sweep intent (digest {}); monotonic state machine forbids overwriting it with a different transaction.",
+                    existing.message_digest_hex
+                ));
+            }
+
+            entry.locked_intent = Some(intent.clone());
+            intent
+        };
+
+        if let Err(e) = self.save_durable_with_meta(path, meta) {
+            self.plaintext = pre_lock_plaintext;
+            return Err(e);
+        }
+        Ok(result_intent)
+    }
+
     pub fn sign_once_and_burn_with_meta(
         &mut self,
         path: &Path,
@@ -2174,6 +2244,17 @@ impl UnlockedKeystore {
                 return Err(format!(
                     "Vault #{} secret key is quarantined pending online chain-spend verification after restore — connect to a CKB RPC node and complete chain sync before signing (prevents WOTS double-sign from a resurrected key).",
                     req.index
+                ));
+            }
+
+            if let Some(ref existing) = entry.locked_intent
+                && normalize_hex_0x(&existing.message_digest_hex) != encode_0x(&msg)
+            {
+                return Err(format!(
+                    "Vault #{} has a locked sweep intent (digest {}); refusing to sign different digest {}.",
+                    req.index,
+                    existing.message_digest_hex,
+                    encode_0x(&msg)
                 ));
             }
 
@@ -2276,6 +2357,7 @@ impl UnlockedKeystore {
             // Local active-key burn: zeroize secret seed in RAM and atomically commit wiped entry + frozen tx/burn record before returning.
             entry.wipe_secret();
             entry.pending_backup_patch = None;
+            entry.locked_intent = None;
             entry.burn_record = Some(record.clone());
             (witness_bytes, ctr_val, record)
         };
@@ -2647,6 +2729,21 @@ impl UnlockedKeystore {
                     return Err(format!(
                         "conflicting secret keys for existing vault lock_args {key}"
                     ));
+                }
+                match (&local_entry.locked_intent, &imp_entry.locked_intent) {
+                    (Some(a), Some(b))
+                        if normalize_hex_0x(&a.message_digest_hex)
+                            != normalize_hex_0x(&b.message_digest_hex) =>
+                    {
+                        return Err(format!(
+                            "conflicting locked sweep intents for vault lock_args {key}"
+                        ));
+                    }
+                    (None, Some(b)) => {
+                        local_entry.locked_intent = Some(b.clone());
+                        changed = true;
+                    }
+                    _ => {}
                 }
                 // Local unburned secret wins; index/quarantine/confirmation/backup_confirmed untouched.
             } else {
@@ -3119,6 +3216,7 @@ fn apply_burn_to_entry(entry: &mut VaultEntry, mut rec: BurnRecord) {
     let idx = entry.index;
     entry.wipe_secret();
     entry.pending_backup_patch = None;
+    entry.locked_intent = None;
     rec.index = idx;
     // Never inherit another machine's "synced to Mobile Guard" acknowledgement: THIS device's
     // paired phone has not archived this burn proof yet.
@@ -3219,6 +3317,23 @@ fn fold_imported_group(key: &str, group: &[VaultEntry]) -> Result<VaultEntry, St
         .first()
         .map(|e| (*e).clone())
         .unwrap_or_else(|| group[0].clone());
+    let mut chosen_intent: Option<LockedSweepIntent> = None;
+    for e in group {
+        if let Some(ref intent) = e.locked_intent {
+            if let Some(ref prev) = chosen_intent {
+                if normalize_hex_0x(&prev.message_digest_hex)
+                    != normalize_hex_0x(&intent.message_digest_hex)
+                {
+                    return Err(format!(
+                        "conflicting locked sweep intents for vault lock_args {key}"
+                    ));
+                }
+            } else {
+                chosen_intent = Some(intent.clone());
+            }
+        }
+    }
+    base.locked_intent = chosen_intent;
     base.lock_args_hex = key.to_string();
     base.backup_confirmed = group.iter().all(|e| e.backup_confirmed);
     Ok(base)

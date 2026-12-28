@@ -7,6 +7,7 @@ interface HoldToSignButtonProps {
   holdMs?: number;
   idleLabel?: string;
   holdingLabel?: string;
+  testId?: string;
 }
 
 export function HoldToSignButton({
@@ -15,6 +16,7 @@ export function HoldToSignButton({
   holdMs = 1200,
   idleLabel = "Hold 1.2s to Sign Once",
   holdingLabel = "Keep holding to sign...",
+  testId,
 }: HoldToSignButtonProps) {
   const [holding, setHolding] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -67,6 +69,7 @@ export function HoldToSignButton({
     <button
       type="button"
       className="hold-btn"
+      data-testid={testId}
       disabled={disabled}
       onPointerDown={startHold}
       onPointerUp={cancelHold}

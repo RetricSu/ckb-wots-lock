@@ -22,12 +22,13 @@ use tauri::{Manager, State};
 use tx_builder::{
     SweepBuildParams, assemble_and_verify_sponsored_partial_tx, build_unsigned_sweep_tx,
     collect_verified_vault_inputs, hash_type_to_byte, inject_wots_witness, parse_ckb_address,
+    verify_locked_vault_inputs,
 };
 use vault::{
     BurnLifecycle, BurnReceiptUpdate, BurnRecord, ChainInspection, ChainSafetyReport,
-    DualChainInspection, FrozenInputRef, PreparedSweepQuote, SighashModeArg, SignRequest,
-    SignVaultResult, VaultChainObservation, VaultVariant, WalletSnapshot, decode_hex_32, encode_0x,
-    inspect_message,
+    DualChainInspection, FrozenInputRef, LockedSweepIntent, PreparedSweepQuote, SighashModeArg,
+    SignRequest, SignVaultResult, VaultChainObservation, VaultVariant, WalletSnapshot,
+    decode_hex_32, encode_0x, inspect_message,
 };
 use wots_plus::{encode_witness_lock, sign, verify, wots_c};
 use zeroize::{Zeroize, Zeroizing};
@@ -670,6 +671,7 @@ fn build_sweep_quote_from_rpc(
         dep_index: dep.dep_index,
         dep_type: &dep.dep_type,
         requested_fee_rate_sh_per_kb: fee_rate_sh_per_kb,
+        exact_fee_shannons: None,
         fee_policy: &fee_policy,
         pq_code_hash: &pq_code_hash,
         pq_hash_type_byte,
@@ -748,7 +750,7 @@ fn prepare_vault_sweep_tx(
     };
     let dep = find_deployment(&network, parsed_variant)?;
 
-    let snap = {
+    let (snap, existing_intent) = {
         let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
         let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
         let entry = ks.get_entry_summary(parsed_variant, index)?;
@@ -761,14 +763,55 @@ fn prepare_vault_sweep_tx(
             ));
         }
         ensure_entry_chain_cleared(entry, script_id.as_deref())?;
-        VaultPublicSnapshot {
-            variant: entry.variant,
-            lock_args_hex: entry.lock_args_hex.clone(),
-            pk_root_hex: entry.pk_root_hex.clone(),
-            pub_seed_hex: entry.pub_seed_hex.clone(),
-            randomizer_hex: entry.randomizer_hex.clone(),
-        }
+        (
+            VaultPublicSnapshot {
+                variant: entry.variant,
+                lock_args_hex: entry.lock_args_hex.clone(),
+                pk_root_hex: entry.pk_root_hex.clone(),
+                pub_seed_hex: entry.pub_seed_hex.clone(),
+                randomizer_hex: entry.randomizer_hex.clone(),
+            },
+            entry.locked_intent.clone(),
+        )
     };
+
+    if let Some(intent) = existing_intent {
+        let msg_bytes = decode_hex_32(&intent.message_digest_hex)?;
+        let dual_inspection = inspect_dual_from_public_snapshot(
+            &snap,
+            &msg_bytes,
+            intent.sighash_mode.is_partial(),
+        )?;
+        let fee_policy = CkbRpcClient::new(&rpc_url)
+            .and_then(|r| r.get_fee_policy())
+            .unwrap_or_else(|_| chain::NodeFeePolicy {
+                min_fee_rate_sh_per_kb: 1000,
+                min_rbf_rate_sh_per_kb: 1000,
+                low_sh_per_kb: intent.fee_rate_sh_per_kb.max(1000),
+                normal_sh_per_kb: intent.fee_rate_sh_per_kb.max(1000),
+                high_sh_per_kb: intent.fee_rate_sh_per_kb.max(2000),
+                source: "locked-intent-offline".into(),
+            });
+        return Ok(PreparedSweepQuote {
+            variant: parsed_variant,
+            index,
+            lock_args_hex: snap.lock_args_hex,
+            sighash_mode: intent.sighash_mode,
+            destination: intent.destination,
+            destination_is_pq_vault: intent.destination_is_pq_vault,
+            total_input_shannons: intent.total_input_shannons,
+            output_shannons: intent.output_shannons,
+            fee_shannons: intent.fee_shannons,
+            fee_rate_sh_per_kb: intent.fee_rate_sh_per_kb,
+            size_in_block_bytes: intent.size_in_block_bytes,
+            tx_hash: intent.tx_hash,
+            message_digest_hex: intent.message_digest_hex,
+            unsigned_tx_bytes_hex: intent.unsigned_tx_bytes_hex,
+            partial_inputs: intent.locked_inputs,
+            fee_policy,
+            dual_inspection,
+        });
+    }
 
     // Perform network RPC I/O outside mutexes.
     let rpc = CkbRpcClient::new(&rpc_url)?;
@@ -804,6 +847,281 @@ fn prepare_vault_sweep_tx(
         fee_policy,
         dual_inspection,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockSweepIntentResult {
+    pub locked_intent: LockedSweepIntent,
+    pub approve_session: Option<GuardQrSession>,
+    pub wallet: WalletSnapshot,
+}
+
+#[allow(clippy::too_many_arguments)]
+struct LockSweepIntentArgs<'a> {
+    variant: VaultVariant,
+    index: u32,
+    destination: &'a str,
+    sighash_mode: SighashModeArg,
+    fee_rate_sh_per_kb: Option<u64>,
+    expected_message_digest_hex: &'a str,
+    expected_output_shannons: &'a str,
+    expected_fee_shannons: u64,
+    quoted_sponsor_fee_shannons: Option<&'a str>,
+    locked_inputs: Option<&'a [FrozenInputRef]>,
+    network: &'a str,
+    script_id: Option<&'a str>,
+}
+
+fn lock_vault_sweep_intent_inner<R: SweepRpcClient>(
+    state: &AppState,
+    rpc: &R,
+    dep: &DeploymentConfig,
+    args: LockSweepIntentArgs<'_>,
+) -> Result<LockSweepIntentResult, String> {
+    let expected_digest = decode_hex_32(args.expected_message_digest_hex)?;
+    let expected_digest_hex = encode_0x(&expected_digest);
+    let now = now_unix();
+
+    let (lock_args_hex, existing_intent_opt, paired_mode) = {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+        guard_st.ensure_operational()?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        let entry = ks.get_entry_summary(args.variant, args.index)?;
+
+        if !ks.entry_is_address_unlocked(entry) {
+            return Err(format!(
+                "Vault #{} backup is not yet verified — verify Guard backup, local .woov backup, or acknowledge disk-only risk before locking a sweep intent.",
+                args.index
+            ));
+        }
+        if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+            return Err(format!(
+                "Vault #{} ({:?}) is already burned.",
+                args.index, args.variant
+            ));
+        }
+        ensure_entry_chain_cleared(entry, args.script_id)?;
+        guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now)?;
+        (
+            entry.lock_args_hex.clone(),
+            entry.locked_intent.clone(),
+            guard_st.paired,
+        )
+    };
+
+    if let Some(existing) = existing_intent_opt {
+        if !existing
+            .message_digest_hex
+            .eq_ignore_ascii_case(&expected_digest_hex)
+            || existing.sighash_mode != args.sighash_mode
+            || existing.destination.trim() != args.destination.trim()
+        {
+            return Err(format!(
+                "Vault #{} already has a locked sweep intent (digest {}); monotonic state machine forbids overwriting it with a different transaction.",
+                args.index, existing.message_digest_hex
+            ));
+        }
+        let approve_session = if paired_mode {
+            let display_fee = if existing.sighash_mode.is_partial() {
+                args.quoted_sponsor_fee_shannons
+                    .map(str::to_string)
+                    .or_else(|| existing.quoted_sponsor_fee_shannons.clone())
+                    .unwrap_or_else(|| "0".to_string())
+            } else {
+                existing.fee_shannons.to_string()
+            };
+            let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+            Some(guard_st.build_approve_qr_session_with_persisted(
+                &state.device_state_path,
+                args.variant,
+                args.index,
+                &lock_args_hex,
+                &existing.message_digest_hex,
+                existing.sighash_mode,
+                existing.destination.clone(),
+                existing.output_shannons.clone(),
+                display_fee,
+                now,
+            )?)
+        } else {
+            None
+        };
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let wallet = ks_guard
+            .as_ref()
+            .ok_or("keystore is locked")?
+            .snapshot(args.variant);
+        return Ok(LockSweepIntentResult {
+            locked_intent: existing,
+            approve_session,
+            wallet,
+        });
+    }
+
+    // Fresh lock: verify inputs & rebuild unsigned sweep outside mutexes.
+    let lock = RpcScript {
+        code_hash: dep.code_hash.clone(),
+        hash_type: dep.hash_type.clone(),
+        args: lock_args_hex.clone(),
+    };
+    let pq_code_hash = decode_hex_32(&dep.code_hash)?;
+    let pq_hash_type_byte = hash_type_to_byte(&dep.hash_type)?;
+    let dest_script = parse_ckb_address(args.destination, args.network)?;
+    let verified_inputs = match args.locked_inputs {
+        Some(list) if !list.is_empty() => {
+            verify_locked_vault_inputs(rpc, &lock, list, &dep.dep_tx_hash, dep.dep_index)?
+        }
+        _ => collect_verified_vault_inputs(rpc, &lock, &dep.dep_tx_hash, dep.dep_index)?,
+    };
+    let fee_policy = rpc.get_fee_policy()?;
+    let built = build_unsigned_sweep_tx(SweepBuildParams {
+        variant: args.variant,
+        sighash_mode: args.sighash_mode,
+        vault_inputs: &verified_inputs,
+        dest_script: &dest_script,
+        dep_tx_hash: &dep.dep_tx_hash,
+        dep_index: dep.dep_index,
+        dep_type: &dep.dep_type,
+        requested_fee_rate_sh_per_kb: args.fee_rate_sh_per_kb,
+        exact_fee_shannons: if args.sighash_mode == SighashModeArg::All {
+            Some(args.expected_fee_shannons)
+        } else {
+            None
+        },
+        fee_policy: &fee_policy,
+        pq_code_hash: &pq_code_hash,
+        pq_hash_type_byte,
+    })?;
+    if !built
+        .message_digest_hex
+        .eq_ignore_ascii_case(&expected_digest_hex)
+    {
+        return Err(format!(
+            "recomputed digest ({}) does not match quoted digest ({expected_digest_hex}) — live UTXOs changed; re-review before locking",
+            built.message_digest_hex
+        ));
+    }
+    if built.output_shannons.to_string() != args.expected_output_shannons {
+        return Err(format!(
+            "recomputed output ({}) does not match quoted output ({})",
+            built.output_shannons, args.expected_output_shannons
+        ));
+    }
+
+    let intent = LockedSweepIntent {
+        network: args.network.to_string(),
+        script_id: args.script_id.map(str::to_string),
+        destination: args.destination.trim().to_string(),
+        destination_is_pq_vault: built.destination_is_pq_vault,
+        sighash_mode: args.sighash_mode,
+        locked_inputs: built.partial_inputs,
+        total_input_shannons: built.total_input_shannons.to_string(),
+        output_shannons: built.output_shannons.to_string(),
+        fee_shannons: built.fee_shannons,
+        fee_rate_sh_per_kb: built.fee_rate_sh_per_kb,
+        quoted_sponsor_fee_shannons: args.quoted_sponsor_fee_shannons.map(str::to_string),
+        size_in_block_bytes: built.size_in_block_bytes,
+        unsigned_tx_bytes_hex: built.unsigned_tx_bytes_hex,
+        tx_hash: built.tx_hash_hex,
+        message_digest_hex: built.message_digest_hex,
+        locked_at_unix: now,
+    };
+
+    // Persist LockedSweepIntent durably BEFORE generating any Mobile Guard APPROVE QR.
+    let (locked_intent, approve_session, wallet) = {
+        let mut ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+        guard_st.ensure_operational()?;
+        let ks = ks_guard.as_mut().ok_or("keystore is locked")?;
+        let meta = guard_st.build_envelope_meta(ks.total_vault_count(), now);
+        let saved_intent = ks.lock_vault_sweep_intent_with_meta(
+            &state.keystore_path,
+            args.variant,
+            args.index,
+            intent,
+            Some(meta),
+        )?;
+        let session = if guard_st.paired {
+            let display_fee = if saved_intent.sighash_mode.is_partial() {
+                saved_intent
+                    .quoted_sponsor_fee_shannons
+                    .clone()
+                    .unwrap_or_else(|| "0".to_string())
+            } else {
+                saved_intent.fee_shannons.to_string()
+            };
+            Some(guard_st.build_approve_qr_session_with_persisted(
+                &state.device_state_path,
+                args.variant,
+                args.index,
+                &lock_args_hex,
+                &saved_intent.message_digest_hex,
+                saved_intent.sighash_mode,
+                saved_intent.destination.clone(),
+                saved_intent.output_shannons.clone(),
+                display_fee,
+                now,
+            )?)
+        } else {
+            None
+        };
+        let snap = ks.snapshot(args.variant);
+        (saved_intent, session, snap)
+    };
+
+    Ok(LockSweepIntentResult {
+        locked_intent,
+        approve_session,
+        wallet,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn lock_vault_sweep_intent(
+    state: State<'_, AppState>,
+    variant: Option<String>,
+    index: u32,
+    destination: String,
+    sighash_mode: Option<String>,
+    fee_rate_sh_per_kb: Option<u64>,
+    expected_message_digest_hex: String,
+    expected_output_shannons: String,
+    expected_fee_shannons: u64,
+    quoted_sponsor_fee_shannons: Option<String>,
+    locked_inputs: Option<Vec<FrozenInputRef>>,
+    network: String,
+    rpc_url: String,
+    script_id: Option<String>,
+) -> Result<LockSweepIntentResult, String> {
+    let parsed_variant = parse_variant_opt(variant)?;
+    let parsed_mode = match sighash_mode {
+        Some(raw) => SighashModeArg::parse(&raw)?,
+        None => SighashModeArg::All,
+    };
+    let dep = find_deployment(&network, parsed_variant)?;
+    let rpc = CkbRpcClient::new(&rpc_url)?;
+    lock_vault_sweep_intent_inner(
+        state.inner(),
+        &rpc,
+        &dep,
+        LockSweepIntentArgs {
+            variant: parsed_variant,
+            index,
+            destination: &destination,
+            sighash_mode: parsed_mode,
+            fee_rate_sh_per_kb,
+            expected_message_digest_hex: &expected_message_digest_hex,
+            expected_output_shannons: &expected_output_shannons,
+            expected_fee_shannons,
+            quoted_sponsor_fee_shannons: quoted_sponsor_fee_shannons.as_deref(),
+            locked_inputs: locked_inputs.as_deref(),
+            network: &network,
+            script_id: script_id.as_deref(),
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,7 +1162,7 @@ fn sign_and_precheck_inner<R: SweepRpcClient>(
     let now_a = now_unix();
 
     // --- Phase A: Pre-IO Auth, Lockout Gate & Secret Snapshot ---
-    let (key_snap, paired_mode, session_id_owned) = {
+    let (key_snap, paired_mode, session_id_owned, locked_intent_opt) = {
         let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
         let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
         guard_st.ensure_operational()?;
@@ -865,6 +1183,21 @@ fn sign_and_precheck_inner<R: SweepRpcClient>(
         }
         ensure_entry_chain_cleared(entry, args.script_id)?;
         guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now_a)?;
+
+        let locked_intent = entry.locked_intent.clone();
+        if let Some(ref intent) = locked_intent
+            && (args.sighash_mode != intent.sighash_mode
+                || args.destination.trim() != intent.destination.trim()
+                || !expected_digest_hex.eq_ignore_ascii_case(&intent.message_digest_hex)
+                || args.expected_output_shannons != intent.output_shannons
+                || (intent.sighash_mode == SighashModeArg::All
+                    && args.expected_fee_shannons != intent.fee_shannons))
+        {
+            return Err(format!(
+                "Vault #{} has a locked sweep intent (digest {}); refusing to sign mismatched parameters.",
+                args.index, intent.message_digest_hex
+            ));
+        }
 
         let paired = guard_st.paired;
         let sid_owned = if paired {
@@ -915,6 +1248,7 @@ fn sign_and_precheck_inner<R: SweepRpcClient>(
             },
             paired,
             sid_owned,
+            locked_intent,
         )
     };
 
@@ -927,8 +1261,17 @@ fn sign_and_precheck_inner<R: SweepRpcClient>(
     let pq_code_hash = decode_hex_32(&dep.code_hash)?;
     let pq_hash_type_byte = hash_type_to_byte(&dep.hash_type)?;
     let dest_script = parse_ckb_address(args.destination, args.network)?;
-    let verified_inputs =
-        collect_verified_vault_inputs(rpc, &lock, &dep.dep_tx_hash, dep.dep_index)?;
+    let verified_inputs = if let Some(ref intent) = locked_intent_opt {
+        verify_locked_vault_inputs(
+            rpc,
+            &lock,
+            &intent.locked_inputs,
+            &dep.dep_tx_hash,
+            dep.dep_index,
+        )?
+    } else {
+        collect_verified_vault_inputs(rpc, &lock, &dep.dep_tx_hash, dep.dep_index)?
+    };
     let fee_policy = rpc.get_fee_policy()?;
 
     let (
@@ -949,11 +1292,24 @@ fn sign_and_precheck_inner<R: SweepRpcClient>(
                 dep_tx_hash: &dep.dep_tx_hash,
                 dep_index: dep.dep_index,
                 dep_type: &dep.dep_type,
-                requested_fee_rate_sh_per_kb: args.fee_rate_sh_per_kb,
+                requested_fee_rate_sh_per_kb: locked_intent_opt
+                    .as_ref()
+                    .map(|i| i.fee_rate_sh_per_kb)
+                    .or(args.fee_rate_sh_per_kb),
+                exact_fee_shannons: locked_intent_opt.as_ref().map(|i| i.fee_shannons),
                 fee_policy: &fee_policy,
                 pq_code_hash: &pq_code_hash,
                 pq_hash_type_byte,
             })?;
+            if let Some(ref intent) = locked_intent_opt
+                && !built
+                    .unsigned_tx_bytes_hex
+                    .eq_ignore_ascii_case(&intent.unsigned_tx_bytes_hex)
+            {
+                return Err(
+                    "rebuilt All-mode transaction bytes do not match locked sweep intent".into(),
+                );
+            }
             if !built.message_digest_hex.eq_ignore_ascii_case(&expected_digest_hex) {
                 return Err(format!(
                     "recomputed digest ({}) does not match quoted digest ({expected_digest_hex}) — live UTXOs changed; re-prepare before signing",
@@ -1411,6 +1767,58 @@ fn confirm_vault_backup(
     ks.confirm_vault_backup_entry(&state.keystore_path, parsed_variant, index, Some(meta))
 }
 
+fn build_approve_session_from_locked_intent(
+    state: &AppState,
+    variant: VaultVariant,
+    index: u32,
+    expected_fee_shannons: Option<String>,
+    script_id: Option<&str>,
+) -> Result<GuardQrSession, String> {
+    let (lock_args_hex, intent) = {
+        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
+        let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+        guard_st.ensure_operational()?;
+        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
+        let entry = ks.get_entry_summary(variant, index)?;
+        if !ks.entry_is_address_unlocked(entry) {
+            return Err(format!(
+                "Vault #{index} shadow backup must be confirmed before requesting sign approval."
+            ));
+        }
+        if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
+            return Err(format!("Vault #{index} is already burned."));
+        }
+        ensure_entry_chain_cleared(entry, script_id)?;
+        guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now_unix())?;
+        let locked = entry.locked_intent.clone().ok_or_else(|| {
+            "Lock sweep intent first before generating Mobile Guard APPROVE QR.".to_string()
+        })?;
+        (entry.lock_args_hex.clone(), locked)
+    };
+
+    let display_fee = if intent.sighash_mode.is_partial() {
+        expected_fee_shannons
+            .or(intent.quoted_sponsor_fee_shannons.clone())
+            .unwrap_or_else(|| "0".to_string())
+    } else {
+        intent.fee_shannons.to_string()
+    };
+
+    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
+    guard_st.build_approve_qr_session_with_persisted(
+        &state.device_state_path,
+        variant,
+        index,
+        &lock_args_hex,
+        &intent.message_digest_hex,
+        intent.sighash_mode,
+        intent.destination,
+        intent.output_shannons,
+        display_fee,
+        now_unix(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn get_sign_approval_qr(
@@ -1429,69 +1837,22 @@ fn get_sign_approval_qr(
     amount_shannons: Option<String>,
     fee_shannons: Option<String>,
 ) -> Result<GuardQrSession, String> {
-    let _ = (sighash_digest_hex, amount_shannons);
-    let parsed_variant = parse_variant_opt(variant)?;
-    let parsed_mode = match sighash_mode {
-        Some(raw) => SighashModeArg::parse(&raw)?,
-        None => SighashModeArg::All,
-    };
-    let dep = find_deployment(&network, parsed_variant)?;
-
-    let snap = {
-        let ks_guard = state.keystore.lock().map_err(|_| "lock poisoned")?;
-        let guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
-        let ks = ks_guard.as_ref().ok_or("keystore is locked")?;
-        let entry = ks.get_entry_summary(parsed_variant, index)?;
-        if !ks.entry_is_address_unlocked(entry) {
-            return Err(format!(
-                "Vault #{index} shadow backup must be confirmed before requesting sign approval."
-            ));
-        }
-        if entry.burn_record.is_some() || entry.sk_seed_hex.is_none() {
-            return Err(format!("Vault #{index} is already burned."));
-        }
-        ensure_entry_chain_cleared(entry, script_id.as_deref())?;
-        guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now_unix())?;
-        VaultPublicSnapshot {
-            variant: entry.variant,
-            lock_args_hex: entry.lock_args_hex.clone(),
-            pk_root_hex: entry.pk_root_hex.clone(),
-            pub_seed_hex: entry.pub_seed_hex.clone(),
-            randomizer_hex: entry.randomizer_hex.clone(),
-        }
-    };
-
-    // Always recompute authoritative digest, output amount, and fee in Rust from live RPC cells.
-    let rpc = CkbRpcClient::new(&rpc_url)?;
-    let (built, _fee_policy) = build_sweep_quote_from_rpc(
-        &rpc,
-        &dep,
-        &snap,
-        &destination,
-        parsed_mode,
+    let _ = (
+        sighash_digest_hex,
+        amount_shannons,
+        rpc_url,
+        network,
         fee_rate_sh_per_kb,
-        &network,
-    )?;
-    let display_fee = if parsed_mode.is_partial() {
-        expected_fee_shannons
-            .or(fee_shannons)
-            .unwrap_or_else(|| "0".to_string())
-    } else {
-        built.fee_shannons.to_string()
-    };
-
-    let mut guard_st = state.guard.lock().map_err(|_| "lock poisoned")?;
-    guard_st.build_approve_qr_session_with_persisted(
-        &state.device_state_path,
+        destination,
+        sighash_mode,
+    );
+    let parsed_variant = parse_variant_opt(variant)?;
+    build_approve_session_from_locked_intent(
+        state.inner(),
         parsed_variant,
         index,
-        &snap.lock_args_hex,
-        &built.message_digest_hex,
-        parsed_mode,
-        destination,
-        built.output_shannons.to_string(),
-        display_fee,
-        now_unix(),
+        expected_fee_shannons.or(fee_shannons),
+        script_id.as_deref(),
     )
 }
 
@@ -2021,6 +2382,7 @@ pub fn run() {
             preview_message_chains,
             inspect_dual_chains,
             prepare_vault_sweep_tx,
+            lock_vault_sweep_intent,
             sign_and_precheck_vault_tx,
             sign_vault_tx,
             update_burn_receipt,
@@ -2092,6 +2454,7 @@ mod tests {
             randomizer_hex: None,
             sk_seed_hex: Some(encode_0x(&[4u8; 16])),
             burn_record: None,
+            locked_intent: None,
             created_at_unix: 1,
             backup_confirmed: true,
             guard_backup_verified: true,
@@ -2411,6 +2774,535 @@ mod tests {
             burned.burn_record.as_ref().unwrap().signed_tx_bytes_hex,
             ok_res.signed_tx_bytes_hex
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct DynamicSweepRpc {
+        cells: Mutex<Vec<chain::LiveInputCell>>,
+        fee_policy: Mutex<chain::NodeFeePolicy>,
+        precheck_res: Mutex<Result<u64, String>>,
+    }
+
+    impl SweepRpcClient for DynamicSweepRpc {
+        fn get_cells_by_lock(&self, _lock: &RpcScript) -> Result<Vec<chain::LiveInputCell>, String> {
+            Ok(self.cells.lock().unwrap().clone())
+        }
+        fn get_live_cell_uncached(
+            &self,
+            tx_hash: &str,
+            index: u32,
+        ) -> Result<chain::LiveInputCell, String> {
+            self.cells
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.tx_hash.eq_ignore_ascii_case(tx_hash) && c.index == index)
+                .cloned()
+                .ok_or_else(|| format!("cell {tx_hash}:{index} not live"))
+        }
+        fn verify_cell_dep_live(&self, _tx_hash: &str, _index: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_fee_policy(&self) -> Result<chain::NodeFeePolicy, String> {
+            Ok(self.fee_policy.lock().unwrap().clone())
+        }
+        fn precheck_signed_transaction(
+            &self,
+            _tx: &ckb_types::packed::Transaction,
+        ) -> Result<u64, String> {
+            self.precheck_res.lock().unwrap().clone()
+        }
+    }
+
+    fn setup_paired_app_state(tag: &str) -> (std::path::PathBuf, AppState, String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "woov_locked_intent_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks_path = dir.join("keystore.enc");
+        let dev_path = dir.join("device.json");
+        let pass = "StrongLocked!99".to_string();
+        let now = now_unix();
+        let mut ks = UnlockedKeystore::create_new_production(&ks_path, &pass, now).unwrap();
+        let mut guard_st = DeviceGuardState::load_or_init(&dev_path, now).unwrap();
+        let env = ks
+            .read_or_seal_envelope(
+                &ks_path,
+                Some(guard_st.build_envelope_meta(ks.total_vault_count(), now)),
+            )
+            .unwrap();
+        let pair_sess = guard_st.begin_pairing(&dev_path, &env, now).unwrap();
+        let pp: guard::GuardPairPayload = guard::decode_guard_uri(&pair_sess.uri, "pair").unwrap();
+        let pair_code = guard::compute_guard_code6(
+            &pp.pairing_secret_hex,
+            "PAIR",
+            &pp.device_id,
+            "pair",
+            &pp.keystore_digest_hex,
+        )
+        .unwrap();
+        guard_st
+            .confirm_pairing(&dev_path, &pair_code, ks.kdf_salt_b64(), now)
+            .unwrap();
+        ks.set_guard_binding(true, guard_st.revision, Some(guard_st.device_id.clone()));
+        ks.mark_all_backups_confirmed(
+            &ks_path,
+            Some(guard_st.build_envelope_meta(ks.total_vault_count(), now)),
+        )
+        .unwrap();
+        let lock_args = ks.snapshot(VaultVariant::WotsC).vaults[0].lock_args_hex.clone();
+        let lock_file = acquire_instance_lock(&ks_path).unwrap();
+        let state = AppState {
+            keystore: Mutex::new(Some(ks)),
+            guard: Mutex::new(guard_st),
+            keystore_path: ks_path,
+            device_state_path: dev_path,
+            _instance_lock: lock_file,
+        };
+        (dir, state, pass, lock_args)
+    }
+
+    #[test]
+    fn test_locked_intent_monotonic_resume_survives_fee_and_utxo_drift_and_app_restart() {
+        let (dir, state, pass, lock_args) = setup_paired_app_state("all_resume");
+        let dep = find_deployment("testnet", VaultVariant::WotsC).unwrap();
+        let dest1 = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqt435c3epyrupszm7khk6weq5lrlyt52lg48ucew";
+        let dest2 = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvwg2cen8extgq8s5puft8vf40px3f599cytcyd8";
+
+        // 1. APPROVE QR MUST be rejected before intent is durably locked.
+        let before_err =
+            build_approve_session_from_locked_intent(&state, VaultVariant::WotsC, 0, None, None)
+                .unwrap_err();
+        assert!(before_err.contains("Lock sweep intent first"), "got: {before_err}");
+
+        let initial_cell = chain::LiveInputCell {
+            tx_hash: encode_0x(&[0x11; 32]),
+            index: 0,
+            capacity_shannons: 20_000_000_000,
+            lock: RpcScript {
+                code_hash: dep.code_hash.clone(),
+                hash_type: dep.hash_type.clone(),
+                args: lock_args.clone(),
+            },
+            type_script_present: false,
+            output_data: vec![],
+        };
+        let rpc = DynamicSweepRpc {
+            cells: Mutex::new(vec![initial_cell.clone()]),
+            fee_policy: Mutex::new(chain::NodeFeePolicy {
+                min_fee_rate_sh_per_kb: 1000,
+                min_rbf_rate_sh_per_kb: 1000,
+                low_sh_per_kb: 1000,
+                normal_sh_per_kb: 1500,
+                high_sh_per_kb: 2000,
+                source: "mock".into(),
+            }),
+            precheck_res: Mutex::new(Ok(9_500_000)),
+        };
+
+        let snap = {
+            let ks_g = state.keystore.lock().unwrap();
+            let e = ks_g.as_ref().unwrap().get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+            VaultPublicSnapshot {
+                variant: e.variant,
+                lock_args_hex: e.lock_args_hex.clone(),
+                pk_root_hex: e.pk_root_hex.clone(),
+                pub_seed_hex: e.pub_seed_hex.clone(),
+                randomizer_hex: e.randomizer_hex.clone(),
+            }
+        };
+        let (built1, _) = build_sweep_quote_from_rpc(
+            &rpc,
+            &dep,
+            &snap,
+            dest1,
+            SighashModeArg::All,
+            Some(1500),
+            "testnet",
+        )
+        .unwrap();
+
+        // 2. Lock intent D1 and compute phone's 6-digit APPROVE code.
+        let lock_res = lock_vault_sweep_intent_inner(
+            &state,
+            &rpc,
+            &dep,
+            LockSweepIntentArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: dest1,
+                sighash_mode: SighashModeArg::All,
+                fee_rate_sh_per_kb: Some(1500),
+                expected_message_digest_hex: &built1.message_digest_hex,
+                expected_output_shannons: &built1.output_shannons.to_string(),
+                expected_fee_shannons: built1.fee_shannons,
+                quoted_sponsor_fee_shannons: None,
+                locked_inputs: Some(&built1.partial_inputs),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(lock_res.locked_intent.message_digest_hex, built1.message_digest_hex);
+        let phone_code6 = {
+            let g = state.guard.lock().unwrap();
+            guard::compute_guard_code6(
+                g.active_pairing_secret_hex.as_deref().unwrap(),
+                "APPROVE",
+                &g.device_id,
+                &lock_args,
+                &built1.message_digest_hex,
+            )
+            .unwrap()
+        };
+
+        // 3. Monotonicity: trying to overwrite locked intent with dest2 (D2) MUST fail.
+        let (built2, _) = build_sweep_quote_from_rpc(
+            &rpc,
+            &dep,
+            &snap,
+            dest2,
+            SighashModeArg::All,
+            Some(1500),
+            "testnet",
+        )
+        .unwrap();
+        let overwrite_err = lock_vault_sweep_intent_inner(
+            &state,
+            &rpc,
+            &dep,
+            LockSweepIntentArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: dest2,
+                sighash_mode: SighashModeArg::All,
+                fee_rate_sh_per_kb: Some(1500),
+                expected_message_digest_hex: &built2.message_digest_hex,
+                expected_output_shannons: &built2.output_shannons.to_string(),
+                expected_fee_shannons: built2.fee_shannons,
+                quoted_sponsor_fee_shannons: None,
+                locked_inputs: Some(&built2.partial_inputs),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(overwrite_err.contains("monotonic state machine forbids overwriting"));
+
+        // 4. Simulate closing Desktop App, waiting 24h (original session expired), fee drift 1500->3000,
+        //    AND a brand new deposit UTXO arriving at the vault address.
+        let ks_path = state.keystore_path.clone();
+        let dev_path = state.device_state_path.clone();
+        {
+            let mut g = state.guard.lock().unwrap();
+            if let Some(sess) = g.pending_approval_session.as_mut() {
+                sess.created_at_unix = 1;
+                sess.expires_at_unix = 2; // expired long ago
+            }
+            g.save(&dev_path).unwrap();
+        }
+        drop(state);
+
+        let extra_deposit = chain::LiveInputCell {
+            tx_hash: encode_0x(&[0x22; 32]),
+            index: 1,
+            capacity_shannons: 50_000_000_000,
+            lock: initial_cell.lock.clone(),
+            type_script_present: false,
+            output_data: vec![],
+        };
+        rpc.cells.lock().unwrap().push(extra_deposit);
+        *rpc.fee_policy.lock().unwrap() = chain::NodeFeePolicy {
+            min_fee_rate_sh_per_kb: 1000,
+            min_rbf_rate_sh_per_kb: 1000,
+            low_sh_per_kb: 2000,
+            normal_sh_per_kb: 3000,
+            high_sh_per_kb: 5000,
+            source: "mock-drifted".into(),
+        };
+
+        // Reopen Desktop App from disk.
+        let reopened_ks = UnlockedKeystore::unlock(&ks_path, &pass).unwrap();
+        let reopened_g = DeviceGuardState::load_or_init(&dev_path, now_unix()).unwrap();
+        let reopened_state = AppState {
+            keystore: Mutex::new(Some(reopened_ks)),
+            guard: Mutex::new(reopened_g),
+            keystore_path: ks_path.clone(),
+            device_state_path: dev_path.clone(),
+            _instance_lock: acquire_instance_lock(&ks_path).unwrap(),
+        };
+
+        let resumed_intent = reopened_state
+            .keystore
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get_entry_summary(VaultVariant::WotsC, 0)
+            .unwrap()
+            .locked_intent
+            .clone()
+            .expect("locked_intent survived restart");
+        assert_eq!(resumed_intent.message_digest_hex, built1.message_digest_hex);
+
+        // Refresh APPROVE session offline from locked intent -> still exact D1.
+        let resumed_sess = build_approve_session_from_locked_intent(
+            &reopened_state,
+            VaultVariant::WotsC,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resumed_sess.digest_hex, built1.message_digest_hex);
+
+        // Sign using the ORIGINAL phone_code6 from before restart!
+        let sign_res = sign_and_precheck_inner(
+            &reopened_state,
+            &rpc,
+            &dep,
+            SignPrecheckArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: dest1,
+                sighash_mode: SighashModeArg::All,
+                fee_rate_sh_per_kb: Some(3000), // even if caller passes drifted rate
+                expected_message_digest_hex: &resumed_intent.message_digest_hex,
+                expected_output_shannons: &resumed_intent.output_shannons,
+                expected_fee_shannons: resumed_intent.fee_shannons,
+                sponsor_signed_tx_bytes_hex: None,
+                approval_session_id: resumed_sess.session_id.as_deref(),
+                guard_approval_code: Some(&phone_code6),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sign_res.burn_record.message_digest_hex, built1.message_digest_hex);
+
+        let disk_final = UnlockedKeystore::unlock(&ks_path, &pass).unwrap();
+        let entry_final = disk_final.get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+        assert!(entry_final.sk_seed_hex.is_none());
+        assert!(entry_final.locked_intent.is_none());
+        assert!(entry_final.burn_record.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_partial_locked_intent_allows_sponsor_fee_adjustment_after_restart_with_same_code6() {
+        use ckb_types::packed::{
+            Byte, Byte32, BytesOpt, BytesVec, CellInput, CellInputVec, CellOutput, CellOutputVec,
+            OutPoint, RawTransaction, Script, Transaction, Uint32, Uint64, WitnessArgs,
+        };
+        use ckb_types::prelude::Builder;
+
+        let (dir, state, pass, lock_args) = setup_paired_app_state("partial_fee_adj");
+        let dep = find_deployment("testnet", VaultVariant::WotsC).unwrap();
+        let dest = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqt435c3epyrupszm7khk6weq5lrlyt52lg48ucew";
+        let dest_script = parse_ckb_address(dest, "testnet").unwrap();
+
+        let vault_cell = chain::LiveInputCell {
+            tx_hash: encode_0x(&[0x33; 32]),
+            index: 0,
+            capacity_shannons: 20_000_000_000,
+            lock: RpcScript {
+                code_hash: dep.code_hash.clone(),
+                hash_type: dep.hash_type.clone(),
+                args: lock_args.clone(),
+            },
+            type_script_present: false,
+            output_data: vec![],
+        };
+        let rpc = DynamicSweepRpc {
+            cells: Mutex::new(vec![vault_cell.clone()]),
+            fee_policy: Mutex::new(chain::NodeFeePolicy {
+                min_fee_rate_sh_per_kb: 1000,
+                min_rbf_rate_sh_per_kb: 1000,
+                low_sh_per_kb: 1000,
+                normal_sh_per_kb: 2000,
+                high_sh_per_kb: 5000,
+                source: "mock".into(),
+            }),
+            precheck_res: Mutex::new(Ok(11_200_000)),
+        };
+
+        let snap = {
+            let ks_g = state.keystore.lock().unwrap();
+            let e = ks_g.as_ref().unwrap().get_entry_summary(VaultVariant::WotsC, 0).unwrap();
+            VaultPublicSnapshot {
+                variant: e.variant,
+                lock_args_hex: e.lock_args_hex.clone(),
+                pk_root_hex: e.pk_root_hex.clone(),
+                pub_seed_hex: e.pub_seed_hex.clone(),
+                randomizer_hex: e.randomizer_hex.clone(),
+            }
+        };
+        let (built, _) = build_sweep_quote_from_rpc(
+            &rpc,
+            &dep,
+            &snap,
+            dest,
+            SighashModeArg::Partial,
+            Some(1000),
+            "testnet",
+        )
+        .unwrap();
+
+        // Lock Partial intent with initial quoted sponsor fee "2000".
+        lock_vault_sweep_intent_inner(
+            &state,
+            &rpc,
+            &dep,
+            LockSweepIntentArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: dest,
+                sighash_mode: SighashModeArg::Partial,
+                fee_rate_sh_per_kb: Some(1000),
+                expected_message_digest_hex: &built.message_digest_hex,
+                expected_output_shannons: &built.output_shannons.to_string(),
+                expected_fee_shannons: 0,
+                quoted_sponsor_fee_shannons: Some("2000"),
+                locked_inputs: Some(&built.partial_inputs),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap();
+        let phone_code6 = {
+            let g = state.guard.lock().unwrap();
+            guard::compute_guard_code6(
+                g.active_pairing_secret_hex.as_deref().unwrap(),
+                "APPROVE",
+                &g.device_id,
+                &lock_args,
+                &built.message_digest_hex,
+            )
+            .unwrap()
+        };
+
+        // Simulate restart & sponsor fee bumped from 2000 -> 15000 shannons.
+        let ks_path = state.keystore_path.clone();
+        let dev_path = state.device_state_path.clone();
+        drop(state);
+
+        let reopened_state = AppState {
+            keystore: Mutex::new(Some(UnlockedKeystore::unlock(&ks_path, &pass).unwrap())),
+            guard: Mutex::new(DeviceGuardState::load_or_init(&dev_path, now_unix()).unwrap()),
+            keystore_path: ks_path.clone(),
+            device_state_path: dev_path.clone(),
+            _instance_lock: acquire_instance_lock(&ks_path).unwrap(),
+        };
+
+        let new_sess = build_approve_session_from_locked_intent(
+            &reopened_state,
+            VaultVariant::WotsC,
+            0,
+            Some("2000".to_string()),
+            None,
+        )
+        .unwrap();
+
+        // Build sponsor-signed partial tx (placeholder witness + sponsor input/change output).
+        let pack_u64 = |v: u64| Uint64::from_slice(&v.to_le_bytes()).unwrap();
+        let pack_u32 = |v: u32| Uint32::from_slice(&v.to_le_bytes()).unwrap();
+        let vault_op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x33; 32]).unwrap())
+            .index(pack_u32(0))
+            .build();
+        let sponsor_op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x99; 32]).unwrap())
+            .index(pack_u32(0))
+            .build();
+        let sponsor_lock = Script::new_builder()
+            .code_hash(Byte32::from_slice(&[0x44; 32]).unwrap())
+            .hash_type(Byte::new(1))
+            .args(ckb_types::packed::Bytes::default())
+            .build();
+        let out0 = CellOutput::new_builder()
+            .capacity(pack_u64(built.output_shannons))
+            .lock(dest_script)
+            .build();
+        let out1 = CellOutput::new_builder()
+            .capacity(pack_u64(10_000_000_000 - 15_000))
+            .lock(sponsor_lock)
+            .build();
+        let raw = RawTransaction::new_builder()
+            .version(pack_u32(0))
+            .inputs(
+                CellInputVec::new_builder()
+                    .push(CellInput::new_builder().previous_output(vault_op).since(pack_u64(0)).build())
+                    .push(CellInput::new_builder().previous_output(sponsor_op).since(pack_u64(0)).build())
+                    .build(),
+            )
+            .outputs(CellOutputVec::new_builder().push(out0).push(out1).build())
+            .outputs_data(
+                BytesVec::new_builder()
+                    .push(ckb_types::packed::Bytes::default())
+                    .push(ckb_types::packed::Bytes::default())
+                    .build(),
+            )
+            .build();
+        let dummy_lock: Vec<u8> = std::iter::once(0x01u8).chain(std::iter::repeat_n(0u8, 292)).collect();
+        let w0 = WitnessArgs::new_builder()
+            .lock(
+                BytesOpt::new_builder()
+                    .set(Some(
+                        ckb_types::packed::Bytes::new_builder()
+                            .set(dummy_lock.into_iter().map(Byte::new).collect())
+                            .build(),
+                    ))
+                    .build(),
+            )
+            .build();
+        let w1_bytes = ckb_types::packed::Bytes::new_builder()
+            .set(vec![Byte::new(0xaa); 65])
+            .build();
+        let sponsor_tx = Transaction::new_builder()
+            .raw(raw)
+            .witnesses(
+                BytesVec::new_builder()
+                    .push(
+                        ckb_types::packed::Bytes::new_builder()
+                            .set(w0.as_slice().iter().copied().map(Byte::new).collect())
+                            .build(),
+                    )
+                    .push(w1_bytes)
+                    .build(),
+            )
+            .build();
+        let sponsor_hex = encode_0x(sponsor_tx.as_slice());
+
+        // Sign with bumped sponsor fee (15000 != initial 2000) & SAME phone_code6!
+        let sign_res = sign_and_precheck_inner(
+            &reopened_state,
+            &rpc,
+            &dep,
+            SignPrecheckArgs {
+                variant: VaultVariant::WotsC,
+                index: 0,
+                destination: dest,
+                sighash_mode: SighashModeArg::Partial,
+                fee_rate_sh_per_kb: Some(5000),
+                expected_message_digest_hex: &built.message_digest_hex,
+                expected_output_shannons: &built.output_shannons.to_string(),
+                expected_fee_shannons: 15_000,
+                sponsor_signed_tx_bytes_hex: Some(&sponsor_hex),
+                approval_session_id: new_sess.session_id.as_deref(),
+                guard_approval_code: Some(&phone_code6),
+                network: "testnet",
+                script_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sign_res.burn_record.message_digest_hex, built.message_digest_hex);
+        assert_eq!(sign_res.burn_record.sighash_mode, SighashModeArg::Partial);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
