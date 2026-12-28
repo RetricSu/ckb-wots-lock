@@ -313,6 +313,69 @@ pub fn collect_verified_vault_inputs(
     Ok(verified_map.into_values().collect())
 }
 
+/// Re-verifies the exact locked `OutPoint` list directly against uncached `get_live_cell`,
+/// preserving the **exact slice order** so `RawTransaction.inputs` and `message_digest_hex`
+/// remain bit-for-bit stable even if new deposits arrive later.
+pub fn verify_locked_vault_inputs(
+    rpc: &dyn SweepRpcClient,
+    lock: &RpcScript,
+    locked_inputs: &[FrozenInputRef],
+    dep_tx_hash: &str,
+    dep_index: u32,
+) -> Result<Vec<LiveInputCell>, String> {
+    if locked_inputs.is_empty() {
+        return Err("locked_inputs must be non-empty".into());
+    }
+    rpc.verify_cell_dep_live(dep_tx_hash, dep_index)?;
+
+    let expected_lock = normalize_rpc_script(lock)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut verified = Vec::with_capacity(locked_inputs.len());
+
+    for item in locked_inputs {
+        let key = (item.tx_hash.trim().to_ascii_lowercase(), item.index);
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "duplicate out_point {}:{} in locked_inputs",
+                item.tx_hash, item.index
+            ));
+        }
+        let live = rpc.get_live_cell_uncached(&item.tx_hash, item.index)?;
+        let live_lock = normalize_rpc_script(&live.lock)?;
+        if live_lock != expected_lock {
+            return Err(format!(
+                "uncached locked cell {}:{} lock script mismatch against vault lock",
+                live.tx_hash, live.index
+            ));
+        }
+        if live.type_script_present {
+            return Err(format!(
+                "refusing to sweep type-scripted locked cell {}:{} (UDT/Spore/NFT safety guard)",
+                live.tx_hash, live.index
+            ));
+        }
+        if live.capacity_shannons.to_string() != item.capacity_shannons.trim() {
+            return Err(format!(
+                "locked cell {}:{} capacity changed (expected {}, live {})",
+                live.tx_hash,
+                live.index,
+                item.capacity_shannons.trim(),
+                live.capacity_shannons
+            ));
+        }
+        let live_data_hex = encode_0x(&live.output_data);
+        if !live_data_hex.eq_ignore_ascii_case(item.output_data_hex.trim()) {
+            return Err(format!(
+                "locked cell {}:{} output data changed",
+                live.tx_hash, live.index
+            ));
+        }
+        verified.push(live);
+    }
+
+    Ok(verified)
+}
+
 fn write_u32_le(length: usize, hasher: &mut Sha256) -> Result<(), String> {
     let len_u32 = u32::try_from(length).map_err(|_| "hash field exceeds u32 length".to_string())?;
     hasher.update(len_u32.to_le_bytes());
@@ -479,6 +542,7 @@ pub struct SweepBuildParams<'a> {
     pub dep_index: u32,
     pub dep_type: &'a str,
     pub requested_fee_rate_sh_per_kb: Option<u64>,
+    pub exact_fee_shannons: Option<u64>,
     pub fee_policy: &'a NodeFeePolicy,
     pub pq_code_hash: &'a [u8; 32],
     pub pq_hash_type_byte: u8,
@@ -629,17 +693,32 @@ pub fn build_unsigned_sweep_tx(params: SweepBuildParams<'_>) -> Result<BuiltUnsi
                 let fee_rate = params
                     .requested_fee_rate_sh_per_kb
                     .unwrap_or(params.fee_policy.normal_sh_per_kb);
-                if fee_rate < params.fee_policy.min_fee_rate_sh_per_kb {
-                    return Err(format!(
-                        "requested fee rate ({fee_rate} sh/KB) is below node minimum ({} sh/KB)",
-                        params.fee_policy.min_fee_rate_sh_per_kb
-                    ));
-                }
-                let fee_u128 =
-                    (size_in_block as u128).saturating_mul(fee_rate as u128).saturating_add(999)
+                let fee_shannons = if let Some(exact_fee) = params.exact_fee_shannons {
+                    let min_required_fee_u128 = (size_in_block as u128)
+                        .saturating_mul(params.fee_policy.min_fee_rate_sh_per_kb as u128)
+                        .saturating_add(999)
                         / 1000;
-                let fee_shannons = u64::try_from(fee_u128)
-                    .map_err(|_| "calculated fee overflows u64".to_string())?;
+                    if (exact_fee as u128) < min_required_fee_u128 {
+                        return Err(format!(
+                            "locked All-mode fee ({exact_fee} sh) is below node current minimum ({min_required_fee_u128} sh at {} sh/KB)",
+                            params.fee_policy.min_fee_rate_sh_per_kb
+                        ));
+                    }
+                    exact_fee
+                } else {
+                    if fee_rate < params.fee_policy.min_fee_rate_sh_per_kb {
+                        return Err(format!(
+                            "requested fee rate ({fee_rate} sh/KB) is below node minimum ({} sh/KB)",
+                            params.fee_policy.min_fee_rate_sh_per_kb
+                        ));
+                    }
+                    let fee_u128 = (size_in_block as u128)
+                        .saturating_mul(fee_rate as u128)
+                        .saturating_add(999)
+                        / 1000;
+                    u64::try_from(fee_u128)
+                        .map_err(|_| "calculated fee overflows u64".to_string())?
+                };
                 let output_shannons = total_input_shannons.checked_sub(fee_shannons).ok_or_else(
                     || {
                         format!(
@@ -1244,6 +1323,7 @@ mod tests {
                 dep_index: 0,
                 dep_type: "data2",
                 requested_fee_rate_sh_per_kb: Some(1499),
+                exact_fee_shannons: None,
                 fee_policy: &policy,
                 pq_code_hash: &pq_ch,
                 pq_hash_type_byte: 4,
@@ -1267,6 +1347,7 @@ mod tests {
                 dep_index: 0,
                 dep_type: "code",
                 requested_fee_rate_sh_per_kb: None,
+                exact_fee_shannons: None,
                 fee_policy: &policy,
                 pq_code_hash: &pq_ch,
                 pq_hash_type_byte: 4,
@@ -1315,6 +1396,7 @@ mod tests {
             dep_index: 0,
             dep_type: "code",
             requested_fee_rate_sh_per_kb: None,
+            exact_fee_shannons: None,
             fee_policy: &policy,
             pq_code_hash: &pq_ch,
             pq_hash_type_byte: 4,

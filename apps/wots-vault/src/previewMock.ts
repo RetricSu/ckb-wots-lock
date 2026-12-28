@@ -1,6 +1,7 @@
 import type {
   DeploymentConfig,
   DualChainInspection,
+  LockedSweepIntent,
   SighashMode,
   TxOnChainStatus,
   VaultChainStatus,
@@ -90,8 +91,51 @@ const PREVIEW_DIGEST_A =
 const PREVIEW_DIGEST_B =
   "0x7f4c9a18e2b50361d9c4f281a60e374d1b85f2c96a4103e7d8c21a90e3b47f12";
 
+const PREVIEW_LOCKED_INTENTS_KEY = "woov-desktop-preview-locked-intents-v1";
+
+export function loadPreviewLockedIntents(): Record<string, LockedSweepIntent> {
+  try {
+    const raw = localStorage.getItem(PREVIEW_LOCKED_INTENTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, LockedSweepIntent>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePreviewLockedIntent(
+  variant: VaultVariant,
+  index: number,
+  intent: LockedSweepIntent,
+): void {
+  const cur = loadPreviewLockedIntents();
+  cur[`${variant}:${index}`] = intent;
+  try {
+    localStorage.setItem(PREVIEW_LOCKED_INTENTS_KEY, JSON.stringify(cur));
+  } catch {
+    // ignore storage quota errors in dev preview
+  }
+}
+
+export function clearPreviewLockedIntent(
+  variant: VaultVariant,
+  index: number,
+): void {
+  const cur = loadPreviewLockedIntents();
+  delete cur[`${variant}:${index}`];
+  try {
+    localStorage.setItem(PREVIEW_LOCKED_INTENTS_KEY, JSON.stringify(cur));
+  } catch {
+    // ignore storage errors in dev preview
+  }
+}
+
 export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultState[]> {
-  return {
+  const savedIntents = loadPreviewLockedIntents();
+  const base: Record<VaultVariant, PreviewVaultState[]> = {
     "wots-c": [
       {
         info: {
@@ -269,6 +313,14 @@ export function createInitialPreviewState(): Record<VaultVariant, PreviewVaultSt
       },
     ],
   };
+  for (const variant of ["wots-c", "wots-plus"] as VaultVariant[]) {
+    base[variant] = base[variant].map((item) => {
+      if (item.info.burnRecord) return item;
+      const lockedIntent = savedIntents[`${variant}:${item.info.index}`] ?? null;
+      return lockedIntent ? { ...item, info: { ...item.info, lockedIntent } } : item;
+    });
+  }
+  return base;
 }
 
 export function previewToSnapshot(
