@@ -1185,19 +1185,18 @@ fn sign_and_precheck_inner<R: SweepRpcClient>(
         guard_st.ensure_vault_not_locked_out(&entry.lock_args_hex, now_a)?;
 
         let locked_intent = entry.locked_intent.clone();
-        if let Some(ref intent) = locked_intent {
-            if args.sighash_mode != intent.sighash_mode
+        if let Some(ref intent) = locked_intent
+            && (args.sighash_mode != intent.sighash_mode
                 || args.destination.trim() != intent.destination.trim()
                 || !expected_digest_hex.eq_ignore_ascii_case(&intent.message_digest_hex)
                 || args.expected_output_shannons != intent.output_shannons
                 || (intent.sighash_mode == SighashModeArg::All
-                    && args.expected_fee_shannons != intent.fee_shannons)
-            {
-                return Err(format!(
-                    "Vault #{} has a locked sweep intent (digest {}); refusing to sign mismatched parameters.",
-                    args.index, intent.message_digest_hex
-                ));
-            }
+                    && args.expected_fee_shannons != intent.fee_shannons))
+        {
+            return Err(format!(
+                "Vault #{} has a locked sweep intent (digest {}); refusing to sign mismatched parameters.",
+                args.index, intent.message_digest_hex
+            ));
         }
 
         let paired = guard_st.paired;
