@@ -14,6 +14,7 @@
  *   CHROME_BIN=/path/to/chrome
  */
 
+import { pasteGuardLink } from "./paste-guard-link.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -184,28 +185,14 @@ try {
   await tab2.evaluate(`location.reload(); 'ok'`);
   await sleep(2500);
 
-  async function scanAndOpenApprove(tab, uri) {
-    await tab.evaluate(`(() => {
-      const ta = document.querySelector('textarea');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, ${JSON.stringify(uri)});
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
-    })()`);
-    await tab.evaluate(`(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Process URI') || x.textContent.includes('解析 URI'));
-      b.click(); return true;
-    })()`);
-    await sleep(1200);
-  }
-
-  await scanAndOpenApprove(tab1, uri1);
-  await scanAndOpenApprove(tab2, uri2);
+  await pasteGuardLink(tab1.evaluate, uri1);
+  await pasteGuardLink(tab2.evaluate, uri2);
+  await sleep(1200);
 
   // Fire APPROVE clicks in BOTH tabs CONCURRENTLY (different digests for the same lock_args).
   await Promise.all([
-    tab1.evaluate(`(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Approve One-Time Sign') || x.textContent.includes('批准单次签发')); b.click(); return true; })()`),
-    tab2.evaluate(`(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Approve One-Time Sign') || x.textContent.includes('批准单次签发')); b.click(); return true; })()`),
+    tab1.evaluate(`document.querySelector('[data-testid="guard-confirm-approval"]').click()`),
+    tab2.evaluate(`document.querySelector('[data-testid="guard-confirm-approval"]').click()`),
   ]);
   await sleep(2000);
 
@@ -226,15 +213,19 @@ try {
   }
 
   // 2) Saving shadow backup from either tab must only update save markers (never erase approval).
-  await tab1.evaluate(`(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Save .woov Shadow Backup') || x.textContent.includes('保存 .woov 影子备份')); if (b && !b.disabled) b.click(); return true; })()`);
+  await tab1.evaluate(`document.querySelector('[data-testid="guard-done"], [data-testid="guard-back"]').click()`);
+  await tab1.evaluate(`document.querySelector('.mg-manage-card').open = true`);
+  await tab1.evaluate(`document.querySelector('[data-testid="guard-save-backup"]').click()`);
   await sleep(800);
   const afterSave = JSON.parse(await tab1.evaluate(`localStorage.getItem('woov-mobile-guard-state-v1')`));
+  assert.ok(afterSave.lastSavedAtUnix > 0, "backup download recorded");
   assert.equal(afterSave.approvedVaults[lockKey]?.sighashDigestHex, persistedDigest);
 
   // 3) Reload & scan conflicting digest -> hard double-sign block.
   await tab1.evaluate(`location.reload(); 'ok'`);
   await sleep(1500);
-  await scanAndOpenApprove(tab1, persistedDigest === p1.sighashDigestHex ? uri2 : uri1);
+  await pasteGuardLink(tab1.evaluate, persistedDigest === p1.sighashDigestHex ? uri2 : uri1);
+  await sleep(1200);
   const blockedAfterReload = await tab1.evaluate(`Boolean(document.querySelector('[data-testid="block-double-sign"]'))`);
   assert.equal(blockedAfterReload, true);
 
@@ -278,20 +269,11 @@ try {
   const locksMissing = await rawSend("Runtime.evaluate", { expression: "navigator.locks === undefined", returnByValue: true });
   assert.equal(locksMissing.result?.result?.value, true, "navigator.locks must be undefined in simulated no-lock tab");
 
-  await rawSend("Runtime.evaluate", {
-    expression: `(() => {
-      const ta = document.querySelector('textarea');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, ${JSON.stringify(uri1)});
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`,
-  });
-  await rawSend("Runtime.evaluate", {
-    expression: `(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Process URI') || x.textContent.includes('解析 URI'));
-      b.click();
-    })()`,
-  });
+  await pasteGuardLink(async expression => {
+    const result = await rawSend("Runtime.evaluate", { expression, returnByValue: true });
+    assert.ok(!result.result?.exceptionDetails);
+    return result.result?.result?.value;
+  }, uri1);
   await sleep(2000);
 
   const noLockCheck = await rawSend("Runtime.evaluate", {
@@ -360,16 +342,7 @@ try {
     await sleep(2000);
 
     // Tab 1 scans BACKUP QR (valid under old secret) and opens confirm card (before clicking confirm).
-    await tab1.evaluate(`(() => {
-      const ta = document.querySelector('textarea');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, ${JSON.stringify(backupCase.uri)});
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await tab1.evaluate(`(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Process URI') || x.textContent.includes('解析 URI'));
-      b.click();
-    })()`);
+    await pasteGuardLink(tab1.evaluate, backupCase.uri);
     await sleep(1200);
 
     // Tab 2 (another tab) re-pairs SAME deviceId with rotated pairing secret & new salt (clears patches like handleConfirmPair).
@@ -391,7 +364,7 @@ try {
 
     // Tab 1 now clicks Backup Confirm on the previously scanned (old-secret) card:
     const clickedBackupConfirm = await tab1.evaluate(`(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Save Encrypted Patch') || x.textContent.includes('保存加密增量'));
+      const b = document.querySelector('[data-testid="guard-confirm-backup"]');
       if (!b) return false;
       b.click(); return true;
     })()`);

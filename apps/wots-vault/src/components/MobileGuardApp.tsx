@@ -1,26 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import jsQR from "jsqr";
+import { GuardScanner, type InputMode } from "./GuardScanner";
 import {
   AlertTriangle,
-  Camera,
-  CameraOff,
+  ArrowLeft,
+  ChevronDown,
+  CircleHelp,
   CheckCircle2,
   Download,
   FileUp,
-  Image as ImageIcon,
+  FolderLock,
   Moon,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
-  Smartphone,
+  ScanLine,
   Sun,
   Upload,
   X,
 } from "lucide-react";
 import { CopyButton } from "./CopyButton";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { LOCALE_STORAGE_KEY, TRANSLATIONS, loadInitialLocale, type Locale } from "../i18n";
+import { LOCALE_STORAGE_KEY, TRANSLATIONS, loadInitialLocale, type Locale, type Translations } from "../i18n";
 import {
   GUARD_PROTOCOL_VERSION,
   MOBILE_GUARD_STORAGE_QUOTA_BYTES,
@@ -56,7 +57,7 @@ interface IssuedCodeState {
   domain: string;
   code6: string;
   subtitle: string;
-  note?: string;
+  note?: "pairIdempotentNote" | "handoverIdempotentNote";
 }
 
 interface NativeSandboxRuntimeInfo {
@@ -182,7 +183,7 @@ export function MobileGuardApp() {
     if (typeof window === "undefined") return null;
     return isValidHex64(new URLSearchParams(window.location.search).get("fp"));
   });
-  const [uriInput, setUriInput] = useState<string>("");
+  const [inputMode, setInputMode] = useState<InputMode>("home");
   const [pendingScan, setPendingScan] = useState<ParsedGuardUri | null>(null);
   const [scanAuthFailed, setScanAuthFailed] = useState<boolean>(false);
   const [pairAttachedEnv, setPairAttachedEnv] = useState<EncryptedEnvelope | null>(null);
@@ -192,24 +193,29 @@ export function MobileGuardApp() {
   const [issuedCode, setIssuedCode] = useState<IssuedCodeState | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [howToOpen, setHowToOpen] = useState<boolean>(false);
-  const [codeForScanSeq, setCodeForScanSeq] = useState<number | null>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState<boolean>(false);
   const [pendingImport, setPendingImport] = useState<MobileGuardState | null>(null);
-  const codeCardRef = useRef<HTMLElement | null>(null);
-  const scannerCardRef = useRef<HTMLElement | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const alertRef = useRef<HTMLDivElement>(null);
+  const confirmationRef = useRef<HTMLDivElement>(null);
+  const screen = issuedCode ? "code" : pendingScan ? "review" : inputMode;
 
   useEffect(() => {
-    if (!issuedCode) {
-      setCodeForScanSeq(null);
-      return;
+    // Keep the new step in view even when the previous one ended below the fold.
+    window.scrollTo(0, 0);
+    if (screen !== "paste") mainRef.current?.focus({ preventScroll: true });
+  }, [screen]);
+
+  useEffect(() => {
+    if (notice || storageError) alertRef.current?.scrollIntoView({ block: "nearest" });
+  }, [notice, storageError]);
+
+  useEffect(() => {
+    if (confirmResetOpen || pendingImport) {
+      confirmationRef.current?.focus({ preventScroll: true });
+      confirmationRef.current?.scrollIntoView({ block: "nearest" });
     }
-    setCodeForScanSeq(scanSeq);
-    const raf = requestAnimationFrame(() => {
-      codeCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [issuedCode, scanSeq]);
+  }, [confirmResetOpen, pendingImport]);
 
   const storageUsedBytes = useMemo(() => {
     try {
@@ -222,12 +228,6 @@ export function MobileGuardApp() {
     typeof window === "undefined" ||
     (window.isSecureContext && Boolean(globalThis.crypto?.subtle));
 
-  // Camera scanner refs & state
-  const [cameraActive, setCameraActive] = useState<boolean>(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
   const scanIdRef = useRef<number>(0);
   const guardStateRef = useRef<MobileGuardState>(guardState);
   guardStateRef.current = guardState;
@@ -241,22 +241,30 @@ export function MobileGuardApp() {
       pairAttachedEnv.kdf.saltB64 === pendingScan.payload.kdfSaltB64,
   );
 
-  const dismissScan = useCallback(() => {
+  const changeInput = useCallback((mode: InputMode) => {
     scanIdRef.current += 1;
     setPendingScan(null);
+    setIssuedCode(null);
+    setPairAttachedEnv(null);
+    setPairVerifiedDigest(null);
+    setNotice(null);
+    setConfirmResetOpen(false);
+    setPendingImport(null);
+    setInputMode(mode);
   }, []);
 
-  const handleScanNext = useCallback(() => {
-    setIssuedCode(null);
-    dismissScan();
-    setUriInput("");
-    requestAnimationFrame(() => {
-      scannerCardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  }, [dismissScan]);
+  const dismissScan = useCallback(() => changeInput("home"), [changeInput]);
+
+  const scannerError = useCallback((text: string) => {
+    setInputMode("home");
+    setNotice({ kind: "err", text });
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute(
+      "content", getComputedStyle(document.documentElement).getPropertyValue("--bg").trim(),
+    );
     try {
       localStorage.setItem("wots-vault-theme", theme);
     } catch {
@@ -265,6 +273,7 @@ export function MobileGuardApp() {
   }, [theme]);
 
   useEffect(() => {
+    document.title = t.mobile.title;
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
     try {
       localStorage.setItem(LOCALE_STORAGE_KEY, locale);
@@ -272,25 +281,6 @@ export function MobileGuardApp() {
       // ignore
     }
   }, [locale]);
-
-  const stopCamera = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
-      }
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setCameraActive(false);
-  }, []);
-
-  useEffect(() => stopCamera, [stopCamera]);
 
   // Native Tauri sandbox boot loader (fail-closed if unreadable/corrupt; auto-migrates legacy localStorage once).
   useEffect(() => {
@@ -602,26 +592,32 @@ export function MobileGuardApp() {
 
   const handleDecodedUri = useCallback(
     async (rawUri: string) => {
+      setNotice(null);
       const trimmedRaw = rawUri.trim();
       const parsedLan = parseLanEntryUrl(trimmedRaw);
       if (parsedLan) {
-        stopCamera();
+        const url = new URL(trimmedRaw);
+        // A generic website QR isn't the desktop's Guard entry code.
+        if (
+          inputMode !== "paste" &&
+          !isPrivateOrLoopbackHostname(url.hostname) &&
+          url.searchParams.get("mode") !== "guard" &&
+          !url.hash.toLowerCase().startsWith("#guard")
+        ) {
+          scannerError(t.mobile.invalidLink);
+          return;
+        }
+        setInputMode("home");
         setLanEntryUrl(trimmedRaw);
         if (parsedLan.fp) setLanCertFp(parsedLan.fp);
-        setUriInput("");
         setNotice({
           kind: "ok",
-          text: parsedLan.fp
-            ? locale === "zh"
-              ? `已保存电脑局域网地址与 TLS 指纹锁定 (${parsedLan.origin})。`
-              : `Saved PC LAN URL and TLS certificate pin (${parsedLan.origin}).`
-            : locale === "zh"
-              ? `已保存电脑局域网地址 (${parsedLan.origin})。`
-              : `Saved PC LAN URL (${parsedLan.origin}).`,
+          text: t.mobile.lanSaved(parsedLan.origin, Boolean(parsedLan.fp)),
         });
         return;
       }
       if (isTauriSandbox && !sandboxReady) {
+        setInputMode("home");
         setNotice({
           kind: "err",
           text:
@@ -635,10 +631,12 @@ export function MobileGuardApp() {
       const myScanId = scanIdRef.current;
       setScanSeq(myScanId);
       try {
-        const parsed = await parseGuardUri(rawUri);
+        const parsed = await parseGuardUri(trimmedRaw).catch(() => null);
         if (scanIdRef.current !== myScanId) return;
-        stopCamera();
-        setNotice(null);
+        if (!parsed) {
+          setNotice({ kind: "err", text: t.mobile.invalidLink });
+          return;
+        }
         setIssuedCode(null);
         setScanAuthFailed(false);
         setPairAttachedEnv(null);
@@ -678,6 +676,7 @@ export function MobileGuardApp() {
         // Verify full 256-bit HMAC origin tag on active-PC BACKUP / APPROVE / BURN QRs
         // BEFORE auto-displaying any idempotent code or enabling confirmation!
         const latestGuard = await readLatestGuardState();
+        if (scanIdRef.current !== myScanId) return;
         if (
           (parsed.action === "backup" ||
             parsed.action === "approve" ||
@@ -707,7 +706,6 @@ export function MobileGuardApp() {
 
         setPendingScan(parsed);
         pendingScanRef.current = parsed;
-        setUriInput("");
 
         // Idempotent auto-display of already-persisted codes ALSO runs inside the cross-tab
         // exclusive Web Lock and re-reads localStorage inside the lock. Without Web Locks this
@@ -748,8 +746,8 @@ export function MobileGuardApp() {
                 setIssuedCode({
                   domain: "PAIR",
                   code6,
-                  subtitle: `${p.deviceName} · Rev v${fresh.revision}`,
-                  note: t.mobile.pairIdempotentNote,
+                  subtitle: `${p.deviceName} · v${fresh.revision}`,
+                  note: "pairIdempotentNote",
                 });
               }
               return;
@@ -776,8 +774,8 @@ export function MobileGuardApp() {
                 setIssuedCode({
                   domain: "HANDOVER",
                   code6,
-                  subtitle: `${p.newDeviceName} · Rev v${fresh.revision}`,
-                  note: t.mobile.handoverIdempotentNote,
+                  subtitle: `${p.newDeviceName} · v${fresh.revision}`,
+                  note: "handoverIdempotentNote",
                 });
               }
               return;
@@ -816,7 +814,7 @@ export function MobileGuardApp() {
                 setIssuedCode({
                   domain: "APPROVE",
                   code6,
-                  subtitle: `Vault #${parsed.payload.index}`,
+                  subtitle: `#${parsed.payload.index}`,
                 });
               }
               return;
@@ -852,110 +850,34 @@ export function MobileGuardApp() {
                 setIssuedCode({
                   domain: "BACKUP",
                   code6,
-                  subtitle: `Vault #${parsed.payload.index}`,
+                  subtitle: `#${parsed.payload.index}`,
                 });
               }
             }
         });
 
       } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
+        if (scanIdRef.current === myScanId) {
+          setNotice({ kind: "err", text: String(err) });
+        }
+      } finally {
+        if (scanIdRef.current === myScanId) {
+          setInputMode(current => current === "camera" ? "home" : current);
+        }
       }
     },
     [
+      inputMode,
+      scannerError,
+      t.mobile.invalidLink,
+      t.mobile.lanSaved,
       locale,
       readLatestGuardState,
       runLocked,
       sandboxReady,
-      stopCamera,
       t.mobile.pairBaseMismatch,
-      t.mobile.pairIdempotentNote,
-      t.mobile.handoverIdempotentNote,
     ],
   );
-
-  const startCamera = async () => {
-    setNotice(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setNotice({ kind: "err", text: t.mobile.cameraError("mediaDevices unavailable") });
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-      requestAnimationFrame(() => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play();
-
-        const scanFrame = () => {
-          const v = videoRef.current;
-          const canvas = canvasRef.current;
-          if (!v || !canvas || !streamRef.current) return;
-          if (v.readyState === v.HAVE_ENOUGH_DATA && v.videoWidth > 0 && v.videoHeight > 0) {
-            canvas.width = v.videoWidth;
-            canvas.height = v.videoHeight;
-            const ctx = canvas.getContext("2d", { willReadFrequently: true });
-            if (ctx) {
-              ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-              const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-              const decoded = jsQR(imgData.data, imgData.width, imgData.height);
-              if (decoded?.data) {
-                setUriInput(decoded.data);
-                void handleDecodedUri(decoded.data);
-                return;
-              }
-            }
-          }
-          rafRef.current = requestAnimationFrame(scanFrame);
-        };
-        rafRef.current = requestAnimationFrame(scanFrame);
-      });
-    } catch (err) {
-      stopCamera();
-      setNotice({ kind: "err", text: t.mobile.cameraError(String(err)) });
-    }
-  };
-
-  const handlePhotoSelected = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("Canvas unavailable");
-        ctx.drawImage(img, 0, 0);
-        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const decoded = jsQR(data.data, data.width, data.height);
-        if (!decoded?.data) {
-          setNotice({ kind: "err", text: t.mobile.noQrInPhoto });
-        } else {
-          setUriInput(decoded.data);
-          void handleDecodedUri(decoded.data);
-        }
-      } catch (err) {
-        setNotice({ kind: "err", text: String(err) });
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      setNotice({ kind: "err", text: t.mobile.noQrInPhoto });
-    };
-    img.src = url;
-  };
 
   const applyVerifiedPairBase = async (
     parsed: EncryptedEnvelope,
@@ -1169,8 +1091,8 @@ export function MobileGuardApp() {
       setIssuedCode({
         domain: "PAIR",
         code6,
-        subtitle: `${p.deviceName} · Rev v${cur.revision}`,
-        note: t.mobile.pairIdempotentNote,
+        subtitle: `${p.deviceName} · v${cur.revision}`,
+        note: "pairIdempotentNote",
       });
     });
   };
@@ -1213,8 +1135,8 @@ export function MobileGuardApp() {
         setIssuedCode({
           domain: "PAIR",
           code6,
-          subtitle: `${p.deviceName} · Rev v${cur.revision}`,
-          note: t.mobile.pairIdempotentNote,
+          subtitle: `${p.deviceName} · v${cur.revision}`,
+          note: "pairIdempotentNote",
         });
         return;
       }
@@ -1266,7 +1188,7 @@ export function MobileGuardApp() {
       setIssuedCode({
         domain: "PAIR",
         code6,
-        subtitle: `${p.deviceName} · Rev v${next.revision}`,
+        subtitle: `${p.deviceName} · v${next.revision}`,
       });
     });
   };
@@ -1356,7 +1278,7 @@ export function MobileGuardApp() {
       setIssuedCode({
         domain: "BACKUP",
         code6,
-        subtitle: `Vault #${p.index} (${p.variant})`,
+        subtitle: `#${p.index} (${p.variant})`,
       });
     });
   };
@@ -1422,7 +1344,7 @@ export function MobileGuardApp() {
       setIssuedCode({
         domain: "APPROVE",
         code6,
-        subtitle: `Vault #${p.index} · ${formatShannonsAsCkb(p.amountShannons)}`,
+        subtitle: `#${p.index} · ${formatShannonsAsCkb(p.amountShannons)}`,
       });
     });
   };
@@ -1526,7 +1448,7 @@ export function MobileGuardApp() {
       setIssuedCode({
         domain: "BURN",
         code6,
-        subtitle: `Vault #${p.index} · Burned & Wiped`,
+        subtitle: `#${p.index}`,
       });
     });
   };
@@ -1560,8 +1482,8 @@ export function MobileGuardApp() {
       setIssuedCode({
         domain: "HANDOVER",
         code6,
-        subtitle: `${p.newDeviceName} · Rev v${cur.revision}`,
-        note: t.mobile.handoverIdempotentNote,
+        subtitle: `${p.newDeviceName} · v${cur.revision}`,
+        note: "handoverIdempotentNote",
       });
     });
   };
@@ -1618,7 +1540,7 @@ export function MobileGuardApp() {
         setIssuedCode({
           domain: "HANDOVER",
           code6,
-          subtitle: `${p.newDeviceName} · Rev v${committed.revision}`,
+          subtitle: `${p.newDeviceName} · v${committed.revision}`,
         });
       },
     );
@@ -1647,7 +1569,6 @@ export function MobileGuardApp() {
       },
       async () => {
         dismissScan();
-        setIssuedCode(null);
       },
       { allowDestructiveReplace: true },
     );
@@ -1735,7 +1656,6 @@ export function MobileGuardApp() {
     if (!ok) return;
     setPendingImport(null);
     dismissScan();
-    setIssuedCode(null);
     setNotice({ kind: "ok", text: t.mobile.stateImportedOk });
   };
 
@@ -1750,12 +1670,7 @@ export function MobileGuardApp() {
         setNotice({ kind: "err", text: t.mobile.importGuardInvalidErr(v.error) });
         return;
       }
-      const currentNonEmpty =
-        guardState.paired ||
-        Object.keys(guardState.incrementalPatches).length > 0 ||
-        Object.keys(guardState.approvedVaults).length > 0 ||
-        Object.keys(guardState.publicBurnReceipts).length > 0;
-      if (currentNonEmpty) {
+      if (isNonEmptyGuardState(guardState)) {
         setConfirmResetOpen(false);
         setPendingImport(v.state);
         return;
@@ -1781,9 +1696,72 @@ export function MobileGuardApp() {
     setConfirmResetOpen(false);
     setPendingImport(null);
     dismissScan();
-    setIssuedCode(null);
-    setUriInput("");
     setNotice({ kind: "ok", text: t.mobile.guardResetOk });
+  };
+
+  const pairSource = pendingScan?.action === "pair" && !pairDigestOk && (
+    <div className="mg-base-needed-box">
+      <span>{t.mobile.pairNeedBase}</span>
+      {(isTauriSandbox ||
+        (typeof window !== "undefined" &&
+          !isPrivateOrLoopbackHostname(window.location.hostname))) && (
+        <div className="mg-lan-url">
+          <label htmlFor="mg-lan-url">{t.mobile.lanUrlLabel}</label>
+          <input
+            id="mg-lan-url"
+            type="url"
+            autoCapitalize="none"
+            spellCheck={false}
+            className="ok-input"
+            placeholder="https://<LAN_IP>:17820/?mode=guard&fp=..."
+            value={lanEntryUrl}
+            onChange={(e) => {
+              const v = e.target.value;
+              setLanEntryUrl(v);
+              const parsedLan = parseLanEntryUrl(v);
+              if (parsedLan?.fp) setLanCertFp(parsedLan.fp);
+            }}
+            data-testid="pair-lan-entry-url-input"
+          />
+          {lanCertFp && (
+            <span className="ok-row-sub mono">
+              TLS pin: {lanCertFp.slice(0, 12)}…{lanCertFp.slice(-8)}
+            </span>
+          )}
+        </div>
+      )}
+      <div className="mg-inline-actions">
+        <button
+          type="button"
+          className="ok-btn ok-btn-primary"
+          aria-busy={pairBaseFetching}
+          disabled={pairBaseFetching}
+          onClick={() => void handleFetchPairBaseFromLan()}
+          data-testid="pair-fetch-base-lan-btn"
+        >
+          <Download size={13} />
+          <span>{pairBaseFetching ? t.mobile.fetchingBase : t.mobile.fetchBaseFromPcBtn}</span>
+        </button>
+        <label className="mg-link mg-file">
+          <Upload size={13} />
+          <span>{t.mobile.attachBaseBtn}</span>
+          <input
+            type="file"
+            accept=".woov,.json,application/json"
+            disabled={pairBaseFetching}
+            onChange={(e) => void handleAttachBaseEnvelopeForPair(e)}
+          />
+        </label>
+      </div>
+    </div>
+  );
+
+  const confirmRequest = {
+    pair: handleConfirmPair,
+    backup: handleConfirmBackup,
+    approve: handleConfirmApprove,
+    burn: handleConfirmBurn,
+    handover: handleConfirmHandover,
   };
 
   const patchCount = Object.keys(guardState.incrementalPatches).length;
@@ -1793,30 +1771,25 @@ export function MobileGuardApp() {
   return (
     <div className="mg-shell">
       <div className="mg-container">
-        {/* Top Bar */}
         <header className="mg-header">
-          <div className="ok-brand-left">
-            <div className="ok-logo" aria-hidden="true">
-              <Smartphone size={15} />
-            </div>
-            <div>
-              <div className="ok-brand-name">{t.mobile.title}</div>
-              <div className="ok-row-sub">{t.mobile.subtitle}</div>
-            </div>
+          <div className="mg-brand">
+            <ShieldCheck size={25} aria-hidden="true" />
+            <span><strong>WOOV</strong> Mobile Guard</span>
           </div>
-
           <div className="mg-header-actions">
             <button
               type="button"
-              className="ok-icon-btn"
+              className="mg-icon"
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
               aria-label={theme === "dark" ? t.nav.switchToLight : t.nav.switchToDark}
             >
-              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+              {theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
             </button>
             <button
               type="button"
-              className="ok-lang-pill"
+              className="mg-icon mg-language"
+              lang={locale === "en" ? "zh" : "en"}
+              aria-label={locale === "en" ? "切换到中文" : "Switch to English"}
               onClick={() => setLocale((l) => (l === "en" ? "zh" : "en"))}
             >
               {locale === "en" ? "中文" : "EN"}
@@ -1824,1124 +1797,840 @@ export function MobileGuardApp() {
           </div>
         </header>
 
-        {notice && (
-          <div className={`ok-toast mg-toast ${notice.kind === "err" ? "ok-toast-err" : "ok-toast-ok"}`}>
-            <span>{notice.text}</span>
-            <button
-              type="button"
-              className="ok-icon-btn"
-              onClick={() => setNotice(null)}
-              aria-label={t.common.close}
-            >
-              <X size={14} />
-            </button>
-          </div>
-        )}
-
-        {/* Persistent storage failure alert — never silently lose arbiter/backup state */}
-        {storageError && (
-          <section className="mg-card mg-alert-card" role="alert" data-testid="mobile-storage-error">
-            <div className="mg-block-head">
-              <ShieldAlert size={20} />
-              <strong>Storage Save Failed</strong>
-            </div>
-            <p>{storageError}</p>
-            <p className="ok-row-sub">{t.mobile.storageSelfRescueHint}</p>
-            <div className="mg-inline-actions">
-              <button type="button" className="ok-btn ok-btn-sm ok-btn-amber" onClick={handleExportGuardState}>
-                <Download size={12} />
-                <span>{t.mobile.exportStateBtn}</span>
+        <div ref={alertRef} className="mg-notices">
+          {notice && (
+            <div className="mg-toast" role={notice.kind === "err" ? "alert" : "status"}>
+              <span>{notice.text}</span>
+              <button
+                type="button"
+                className="mg-icon"
+                onClick={() => setNotice(null)}
+                aria-label={t.common.close}
+              >
+                <X size={14} />
               </button>
-              {guardState.baseEnvelope && (
-                <button type="button" className="ok-btn ok-btn-sm ok-btn-secondary" onClick={() => void handleSaveShadowBackup()}>
+            </div>
+          )}
+
+          {/* Persistent storage failure alert — never silently lose arbiter/backup state */}
+          {storageError && (
+            <section className="mg-block-card" role="alert" data-testid="mobile-storage-error">
+              <div className="mg-block-head">
+                <ShieldAlert size={20} />
+                <strong>{t.mobile.storageErrorTitle}</strong>
+              </div>
+              <p>{storageError}</p>
+              <p className="ok-row-sub">{t.mobile.storageSelfRescueHint}</p>
+              <div className="mg-inline-actions">
+                <button type="button" className="ok-btn ok-btn-sm ok-btn-amber" onClick={handleExportGuardState}>
                   <Download size={12} />
-                  <span>{t.mobile.saveShadowBtn}</span>
+                  <span>{t.mobile.exportStateBtn}</span>
                 </button>
-              )}
+                {guardState.baseEnvelope && (
+                  <button type="button" className="ok-btn ok-btn-sm ok-btn-secondary" onClick={() => void handleSaveShadowBackup()}>
+                    <Download size={12} />
+                    <span>{t.mobile.saveShadowBtn}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
+          {!isSecureCtx && !isTauriSandbox && (
+            <div className="ok-warn-strip" role="alert" data-testid="mobile-insecure-context">
+              {t.mobile.insecureContextWarn}
             </div>
-          </section>
-        )}
+          )}
 
-        {isTauriSandbox && (
-          <div
-            className="mg-ok-strip"
-            style={{ marginBottom: 10 }}
-            data-testid="mobile-native-sandbox-badge"
-          >
-            <ShieldCheck size={15} />
-            <span>
-              {locale === "zh"
-                ? "原生 App 文件沙盒（系统保护 · 无 5 MiB 配额限制）"
-                : "Native App File Sandbox (OS-Protected · No 5 MiB Quota)"}
-              {runtimeInfo ? ` · ${(runtimeInfo.stateBytes / 1024).toFixed(1)} KiB` : ""}
-            </span>
-          </div>
-        )}
-
-        {!isSecureCtx && !isTauriSandbox && (
-          <div className="ok-warn-strip" role="alert" data-testid="mobile-insecure-context">
-            {t.mobile.insecureContextWarn}
-          </div>
-        )}
-
-        {!isTauriSandbox && storageUsedBytes >= MOBILE_GUARD_STORAGE_WARN_BYTES && !storageError && (
-          <div className="ok-inline-info" role="status">
-            <span>
-              {t.mobile.storageQuotaWarn(
-                (storageUsedBytes / 1048576).toFixed(2),
-                (MOBILE_GUARD_STORAGE_QUOTA_BYTES / 1048576).toFixed(2),
-              )}
-            </span>
-          </div>
-        )}
-
-        {/* Issued 6-Digit Code Card — pinned near the top so it is always easy to find */}
-        {issuedCode && (
-          <section ref={codeCardRef} className="mg-card mg-code-card" aria-live="polite">
-            <div className="mg-code-head">
-              <span className="ok-badge ok-badge-funded">{t.mobile.codeCardTitle(issuedCode.domain)}</span>
-              <span className="ok-row-sub">{issuedCode.subtitle}</span>
+          {!isTauriSandbox && storageUsedBytes >= MOBILE_GUARD_STORAGE_WARN_BYTES && !storageError && (
+            <div className="ok-inline-info" role="status">
+              <span>
+                {t.mobile.storageQuotaWarn(
+                  (storageUsedBytes / 1048576).toFixed(2),
+                  (MOBILE_GUARD_STORAGE_QUOTA_BYTES / 1048576).toFixed(2),
+                )}
+              </span>
             </div>
-            <div className="mg-code-digits num-tabular mono" data-testid="guard-code6-display">
-              {formatGuardCode6(issuedCode.code6)}
-            </div>
-            <p className="muted" style={{ margin: 0, textAlign: "center" }}>
-              {issuedCode.note ?? t.mobile.codeCardHint}
-            </p>
-            <div className="mg-code-actions">
+          )}
+        </div>
+
+        <main className={`mg-main mg-main-${screen}`} ref={mainRef} tabIndex={-1}>
+          {issuedCode ? (
+            <section className="mg-code" aria-live="polite">
+              <CheckCircle2 className="mg-success" size={54} strokeWidth={1.6} />
+              <h1>{t.mobile.codeCardTitle(issuedCode.domain)}</h1>
+              <p className="mg-subtitle">
+                {["APPROVE", "BACKUP", "BURN"].includes(issuedCode.domain) && `${t.mobile.vaultLabel} `}
+                {issuedCode.subtitle}
+              </p>
+              <div className="mg-code-digits num-tabular" data-testid="guard-code6-display">
+                {formatGuardCode6(issuedCode.code6)}
+              </div>
+              <p>{t.mobile.codeCardHint}</p>
+              {issuedCode.note && <p className="mg-subtitle">{t.mobile[issuedCode.note]}</p>}
               <CopyButton
                 value={issuedCode.code6}
                 label={t.common.copy}
                 copiedLabel={t.common.copied}
+                failedLabel={t.mobile.copyFailed}
               />
-              <button
-                type="button"
-                className="ok-btn ok-btn-sm ok-btn-secondary"
-                onClick={handleScanNext}
-              >
-                {t.mobile.scanNextBtn}
+              <button type="button" className="ok-btn ok-btn-primary" data-testid="guard-done" onClick={dismissScan}>
+                {t.mobile.dismissBtn}
               </button>
-            </div>
-          </section>
-        )}
-
-        {/* Scanner Card — primary entry point, visible on first screen */}
-        <section ref={scannerCardRef} className="mg-card mg-scanner-card">
-          <div className="ok-sheet-head">
-            <h2 className="ok-sheet-title">{t.mobile.scannerTitle}</h2>
-          </div>
-
-          <div className="mg-scan-btns">
-            {!cameraActive ? (
-              <button
-                type="button"
-                className="ok-btn ok-btn-rect ok-btn-primary"
-                onClick={() => void startCamera()}
-              >
-                <Camera size={15} />
-                <span>{t.mobile.startCameraBtn}</span>
+              <button type="button" className="mg-link" onClick={() => changeInput("camera")}>
+                <ScanLine size={18} />{t.mobile.scanNextBtn}
               </button>
-            ) : (
-              <button
-                type="button"
-                className="ok-btn ok-btn-rect ok-btn-danger"
-                onClick={stopCamera}
-              >
-                <CameraOff size={15} />
-                <span>{t.mobile.stopCameraBtn}</span>
+            </section>
+          ) : pendingScan ? (
+            <section className="mg-review">
+              <button type="button" className="mg-link mg-back" data-testid="guard-back" onClick={dismissScan}>
+                <ArrowLeft size={19} />{t.mobile.backBtn}
               </button>
-            )}
-
-            <label className="ok-btn ok-btn-rect ok-btn-secondary" style={{ cursor: "pointer" }}>
-              <ImageIcon size={15} />
-              <span>{t.mobile.scanPhotoBtn}</span>
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                style={{ display: "none" }}
-                onChange={handlePhotoSelected}
-              />
-            </label>
-          </div>
-
-          {cameraActive && (
-            <div className="mg-camera-box">
-              <video ref={videoRef} playsInline muted className="mg-video" />
-              <canvas ref={canvasRef} style={{ display: "none" }} />
-            </div>
-          )}
-
-          <div className="ok-field mg-paste-field">
-            <textarea
-              className="ok-textarea"
-              rows={2}
-              placeholder={t.mobile.pastePlaceholder}
-              value={uriInput}
-              onChange={(e) => setUriInput(e.target.value)}
-            />
-            <button
-              type="button"
-              className="ok-btn ok-btn-sm ok-btn-secondary"
-              disabled={!uriInput.trim()}
-              onClick={() => void handleDecodedUri(uriInput)}
-            >
-              {t.mobile.processUriBtn}
-            </button>
-          </div>
-        </section>
-
-        {/* Active Scan Handler Card */}
-        {pendingScan &&
-          (issuedCode && codeForScanSeq === scanSeq ? (
-            <section className="mg-card mg-completed-card" aria-live="polite">
-              <CheckCircle2 size={20} className="mg-completed-icon" />
-              <div className="mg-completed-text">{t.mobile.codeReadyHint}</div>
+              <ErrorBoundary
+                resetKey={scanSeq}
+                title={t.guard.qrPanelErrorTitle}
+                dismissLabel={t.common.close}
+                onDismiss={dismissScan}
+              >
+                <GuardReview
+                  request={pendingScan}
+                  guardState={guardState}
+                  scanAuthFailed={scanAuthFailed}
+                  t={t}
+                  pairSource={pairSource}
+                  pairDigestOk={pairDigestOk}
+                  onReissuePair={handleReissuePairCode}
+                  onReissueHandover={handleReissueHandoverCode}
+                  onConfirm={confirmRequest[pendingScan.action]}
+                />
+              </ErrorBoundary>
             </section>
           ) : (
-          <section className="mg-card">
-            <ErrorBoundary
-              resetKey={scanSeq}
-              title={t.guard.qrPanelErrorTitle}
-              dismissLabel={t.common.close}
-              onDismiss={dismissScan}
-            >
-            {/* 1. PAIR */}
-            {pendingScan.action === "pair" && (() => {
-              const p = pendingScan.payload;
-              const otherPcBlock =
-                guardState.paired &&
-                guardState.activeDeviceId !== null &&
-                p.deviceId !== guardState.activeDeviceId;
-              const stalePairBlock = !otherPcBlock && guardState.paired && p.rev < guardState.revision;
-              const samePcRepair = !otherPcBlock && guardState.paired && guardState.activeDeviceId === p.deviceId;
-              const sameSecretAlreadyBound = Boolean(
-                samePcRepair &&
-                  guardState.baseEnvelope &&
-                  guardState.pairingSecretHex &&
-                  guardState.pairingSecretHex.toLowerCase() === p.pairingSecretHex.toLowerCase(),
-              );
+            <GuardScanner
+              mode={inputMode}
+              paired={guardState.paired}
+              deviceName={guardState.activeDeviceName || (guardState.activeDeviceId && truncateMiddle(guardState.activeDeviceId))}
+              labels={t.mobile}
+              onRead={handleDecodedUri}
+              onMode={changeInput}
+              onError={scannerError}
+            />
+          )}
+        </main>
 
-              if (otherPcBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-pair-other-pc">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockPairOtherPcTitle}</strong>
-                    </div>
-                    <p>
-                      {t.mobile.blockPairOtherPcDesc(
-                        truncateMiddle(p.deviceId, 10, 6),
-                        truncateMiddle(guardState.activeDeviceId ?? "", 10, 6),
-                      )}
-                    </p>
-                  </div>
-                );
+        {screen === "home" && (
+          <div className="mg-tools">
+            {guardState.baseEnvelope && guardState.unsavedChanges > 0 && (
+              <button type="button" className="mg-row mg-save" data-testid="guard-save-backup" onClick={() => void handleSaveShadowBackup()}>
+                <Download size={19} />
+                <span>{t.mobile.saveShadowBtn}</span>
+                <small>{t.mobile.saveShadowUnsaved(guardState.unsavedChanges)}</small>
+              </button>
+            )}
+            <details name="guard-tools" className="mg-manage-card" onToggle={event => {
+              if (event.currentTarget.open) {
+                event.currentTarget.scrollIntoView({ block: "nearest" });
+              } else {
+                setConfirmResetOpen(false);
+                setPendingImport(null);
               }
-              if (stalePairBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-stale-pair">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockStalePairTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockStalePairDesc(p.rev, guardState.revision)}</p>
-                  </div>
-                );
-              }
-
-              return (
-                <>
-                  <div className="ok-sheet-head">
-                    <h2 className="ok-sheet-title">
-                      {samePcRepair ? t.mobile.pairRepairTitle : t.mobile.pairTitle}
-                    </h2>
-                    <button
-                      type="button"
-                      className="ok-icon-btn"
-                      onClick={dismissScan}
-                      aria-label={t.common.close}
-                    >
-                      <X size={16} />
-                    </button>
-                  </div>
-
-                  <div className="ok-receipt">
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.mobile.activePc}</span>
-                      <span className="ok-receipt-v">
-                        <strong>{p.deviceName}</strong>
-                      </span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.guard.revisionLabel}</span>
-                      <span className="ok-receipt-v num-tabular">v{p.rev}</span>
-                    </div>
-                  </div>
-
-                  {p.inlineEnvelope || pairDigestOk ? (
-                    <div className="mg-ok-strip">
-                      <CheckCircle2 size={16} />
-                      <span>{p.inlineEnvelope ? t.mobile.pairInlineOk : t.mobile.pairBaseMatched}</span>
-                    </div>
-                  ) : sameSecretAlreadyBound ? (
-                    <div className="mg-ok-strip">
-                      <CheckCircle2 size={16} />
-                      <span>{t.mobile.pairIdempotentNote}</span>
-                    </div>
-                  ) : (
-                    <div className="mg-base-needed-box">
-                      <span>{t.mobile.pairNeedBase}</span>
-                      {(isTauriSandbox ||
-                        (typeof window !== "undefined" &&
-                          !isPrivateOrLoopbackHostname(window.location.hostname))) && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
-                          <input
-                            type="text"
-                            className="ok-input ok-input-sm mono"
-                            placeholder="https://<LAN_IP>:17820/?mode=guard&fp=..."
-                            value={lanEntryUrl}
-                            onChange={(e) => {
-                              const v = e.target.value;
-                              setLanEntryUrl(v);
-                              const parsedLan = parseLanEntryUrl(v);
-                              if (parsedLan?.fp) setLanCertFp(parsedLan.fp);
-                            }}
-                            aria-label="PC LAN Entry URL"
-                            data-testid="pair-lan-entry-url-input"
-                          />
-                          {lanCertFp && (
-                            <span className="ok-row-sub mono" style={{ fontSize: 10.5 }}>
-                              TLS pin: {lanCertFp.slice(0, 12)}…{lanCertFp.slice(-8)}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      <div className="mg-inline-actions">
-                        <button
-                          type="button"
-                          className="ok-btn ok-btn-sm ok-btn-secondary"
-                          disabled={pairBaseFetching}
-                          onClick={() => void handleFetchPairBaseFromLan()}
-                          data-testid="pair-fetch-base-lan-btn"
-                        >
-                          <Download size={13} />
-                          <span>{t.mobile.fetchBaseFromPcBtn}</span>
-                        </button>
-                        <label className="ok-btn ok-btn-sm ok-btn-secondary" style={{ cursor: "pointer" }}>
-                          <Upload size={13} />
-                          <span>{t.mobile.attachBaseBtn}</span>
-                          <input
-                            type="file"
-                            accept=".woov,.json,application/json"
-                            style={{ display: "none" }}
-                            onChange={(e) => void handleAttachBaseEnvelopeForPair(e)}
-                          />
-                        </label>
-                      </div>
-                    </div>
-                  )}
-
-                  {samePcRepair && !sameSecretAlreadyBound && (
-                    <div className="ok-inline-info">
-                      <span>{t.mobile.pairRebindNote}</span>
-                    </div>
-                  )}
-
-                  <details className="mg-tech-details">
-                    <summary>{t.mobile.showTechDetails}</summary>
-                    <div className="ok-receipt" style={{ marginTop: 6 }}>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">{t.guard.deviceIdLabel}</span>
-                        <span className="ok-receipt-v mono">{truncateMiddle(p.deviceId, 12, 8)}</span>
-                      </div>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">Keystore Digest</span>
-                        <span className="ok-receipt-v mono">
-                          {truncateMiddle(p.keystoreDigestHex, 12, 8)}
-                        </span>
-                      </div>
-                    </div>
-                  </details>
-
-                  {sameSecretAlreadyBound ? (
-                    <button
-                      type="button"
-                      className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                      onClick={() => void handleReissuePairCode()}
-                    >
-                      <ShieldCheck size={15} />
-                      <span>{t.mobile.pairConfirmBtn}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                      disabled={!pairDigestOk || !pairAttachedEnv}
-                      onClick={() => void handleConfirmPair()}
-                    >
-                      <ShieldCheck size={15} />
-                      <span>{t.mobile.pairConfirmBtn}</span>
-                    </button>
-                  )}
-                </>
-              );
-            })()}
-
-            {/* 2. BACKUP */}
-            {pendingScan.action === "backup" && (() => {
-              const p = pendingScan.payload;
-              const inactiveBlock = !guardState.paired || p.deviceId !== guardState.activeDeviceId;
-              const saltBlock =
-                !inactiveBlock &&
-                !scanAuthFailed &&
-                !backupSaltMatches(guardState.kdfSaltB64, p);
-              const key = p.lockArgsHex.toLowerCase();
-              const existing = guardState.incrementalPatches[key];
-              const sameKeyConflict = Boolean(
-                existing &&
-                  (existing.contentHashHex.toLowerCase() !== p.contentHashHex.toLowerCase() ||
-                    existing.variant !== p.variant ||
-                    existing.index !== p.index),
-              );
-              const otherSlotConflict = Object.values(guardState.incrementalPatches).some(
-                (other) =>
-                  other.variant === p.variant &&
-                  other.index === p.index &&
-                  other.lockArgsHex.toLowerCase() !== key,
-              );
-              const conflictBlock = !inactiveBlock && !scanAuthFailed && !saltBlock && (sameKeyConflict || otherSlotConflict);
-              const isIdempotent = !conflictBlock && Boolean(existing);
-
-              if (inactiveBlock) {
-                return (
-                  <div className="mg-block-card" role="alert">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={20} />
-                      <strong>{t.mobile.blockInactiveTitle}</strong>
-                    </div>
-                    <p>
-                      {t.mobile.blockInactiveDesc(
-                        truncateMiddle(p.deviceId, 10, 6),
-                        guardState.activeDeviceId
-                          ? truncateMiddle(guardState.activeDeviceId, 10, 6)
-                          : "none",
-                      )}
-                    </p>
-                    {!guardState.paired && (
-                      <p className="ok-row-sub" style={{ margin: 0 }}>
-                        {t.mobile.blockInactiveUnpairedHint}
-                      </p>
-                    )}
-                  </div>
-                );
-              }
-              if (scanAuthFailed) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-unauthenticated-qr">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockUnauthenticatedQrTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockUnauthenticatedQrDesc}</p>
-                  </div>
-                );
-              }
-              if (saltBlock) {
-                return (
-                  <div className="mg-block-card" role="alert">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={20} />
-                      <strong>{t.mobile.blockSaltMismatchTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockSaltMismatchDesc}</p>
-                  </div>
-                );
-              }
-              if (conflictBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-conflicting-backup">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockConflictingBackupTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockConflictingBackupDesc}</p>
-                  </div>
-                );
-              }
-
-              return (
-                <>
-                  <div className="ok-sheet-head">
-                    <h2 className="ok-sheet-title">{t.mobile.backupTitle(p.index)}</h2>
-                    <button
-                      type="button"
-                      className="ok-icon-btn"
-                      onClick={dismissScan}
-                      aria-label={t.common.close}
-                    >
-                      <X size={16} />
-                    </button>
-                  </div>
-
-                  <div className="mg-ok-strip">
-                    <CheckCircle2 size={16} />
-                    <span>{t.mobile.backupAuthOk}</span>
-                  </div>
-
-                  <div className="ok-receipt">
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.mobile.vaultLabel}</span>
-                      <span className="ok-receipt-v">
-                        <strong>#{p.index}</strong> · {p.variant === "wots-c" ? "WOTS+C" : "WOTS+"}
-                      </span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.mobile.activePc}</span>
-                      <span className="ok-receipt-v">
-                        {guardState.activeDeviceName || t.mobile.statusPaired}
-                      </span>
-                    </div>
-                  </div>
-
-                  {isIdempotent && <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.backupIdempotentNote}</p>}
-
-                  <details className="mg-tech-details">
-                    <summary>{t.mobile.showTechDetails}</summary>
-                    <div className="ok-receipt" style={{ marginTop: 6 }}>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">lock_args</span>
-                        <span className="ok-receipt-v mono">{truncateMiddle(p.lockArgsHex, 12, 8)}</span>
-                      </div>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">Content Hash</span>
-                        <span className="ok-receipt-v mono">
-                          {truncateMiddle(p.contentHashHex, 12, 8)}
-                        </span>
-                      </div>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">Revision</span>
-                        <span className="ok-receipt-v num-tabular">v{p.rev}</span>
-                      </div>
-                    </div>
-                  </details>
-
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                    onClick={() => void handleConfirmBackup()}
-                  >
-                    <ShieldCheck size={15} />
-                    <span>{t.mobile.backupConfirmBtn}</span>
+            }}>
+              <summary className="mg-row">
+                <FolderLock size={19} />
+                <span>{t.mobile.manageToolsTitle}</span>
+                <ChevronDown size={18} />
+              </summary>
+              <div className="mg-manage-body">
+                {guardState.paired && (
+                  <dl className="mg-stats num-tabular">
+                    <div><dt>{t.guard.revisionLabel}</dt><dd>v{guardState.revision}</dd></div>
+                    <div><dt>{t.mobile.statPatches}</dt><dd>{patchCount}</dd></div>
+                    <div><dt>{t.mobile.statApproved}</dt><dd>{approvedCount}</dd></div>
+                    <div><dt>{t.mobile.statBurned}</dt><dd>{burnedCount}</dd></div>
+                  </dl>
+                )}
+                {isTauriSandbox ? (
+                  <p className="mg-subtitle" data-testid="mobile-native-sandbox-badge">
+                    {t.mobile.sandboxLabel} · {((runtimeInfo?.stateBytes ?? storageUsedBytes) / 1024).toFixed(1)} KiB
+                  </p>
+                ) : (
+                  <p className="mg-subtitle">
+                    {t.mobile.itpWarning} {t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
+                  </p>
+                )}
+                {guardState.baseEnvelope && guardState.unsavedChanges === 0 && (
+                  <button type="button" className="ok-btn ok-btn-secondary" data-testid="guard-save-backup" onClick={() => void handleSaveShadowBackup()}>
+                    <Download size={17} />{t.mobile.saveShadowBtn}
                   </button>
-                </>
-              );
-            })()}
-
-            {/* 3. APPROVE */}
-            {pendingScan.action === "approve" && (() => {
-              const p = pendingScan.payload;
-              const inactiveBlock = !guardState.paired || p.deviceId !== guardState.activeDeviceId;
-              const key = p.lockArgsHex.toLowerCase();
-              const prev = guardState.approvedVaults[key];
-              const doubleSignBlock =
-                !inactiveBlock &&
-                !scanAuthFailed &&
-                Boolean(
-                  prev &&
-                    prev.sighashDigestHex.toLowerCase() !== p.sighashDigestHex.toLowerCase(),
-                );
-              const isIdempotent =
-                !inactiveBlock &&
-                !scanAuthFailed &&
-                Boolean(
-                  prev &&
-                    prev.sighashDigestHex.toLowerCase() === p.sighashDigestHex.toLowerCase(),
-                );
-
-              if (inactiveBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-inactive-device">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockInactiveTitle}</strong>
-                    </div>
-                    <p>
-                      {t.mobile.blockInactiveDesc(
-                        truncateMiddle(p.deviceId, 10, 6),
-                        guardState.activeDeviceId
-                          ? truncateMiddle(guardState.activeDeviceId, 10, 6)
-                          : "none",
-                      )}
-                    </p>
-                    {!guardState.paired && (
-                      <p className="ok-row-sub" style={{ margin: 0 }}>
-                        {t.mobile.blockInactiveUnpairedHint}
-                      </p>
-                    )}
-                  </div>
-                );
-              }
-
-              if (scanAuthFailed) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-unauthenticated-qr">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockUnauthenticatedQrTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockUnauthenticatedQrDesc}</p>
-                  </div>
-                );
-              }
-
-              if (doubleSignBlock && prev) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-double-sign">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockDoubleSignTitle}</strong>
-                    </div>
-                    <p>
-                      {t.mobile.blockDoubleSignDesc(
-                        truncateMiddle(prev.sighashDigestHex, 12, 8),
-                        truncateMiddle(p.sighashDigestHex, 12, 8),
-                      )}
-                    </p>
-                  </div>
-                );
-              }
-
-              return (
-                <>
-                  <div className="ok-sheet-head">
-                    <h2 className="ok-sheet-title">{t.mobile.approveTitle(p.index)}</h2>
-                    <button
-                      type="button"
-                      className="ok-icon-btn"
-                      onClick={dismissScan}
-                      aria-label={t.common.close}
-                    >
-                      <X size={16} />
+                )}
+                <div className="mg-util-row">
+                  <label className="mg-row mg-file">
+                    <FileUp size={17} />
+                    {t.mobile.attachBaseBtn}
+                    <input type="file" accept=".woov,.json,application/json"
+                      onChange={(e) => void handleAttachBaseEnvelopeStandalone(e)} />
+                  </label>
+                  <button type="button" className="mg-row" onClick={handleExportGuardState}>
+                    <Download size={17} />{t.mobile.exportStateBtn}
+                  </button>
+                  <label className="mg-row mg-file">
+                    <Upload size={17} />
+                    {t.mobile.importStateBtn}
+                    <input type="file" accept=".json,application/json"
+                      onChange={(e) => void handleImportGuardState(e)} />
+                  </label>
+                  {guardState.previousBinding && (
+                    <button type="button" className="mg-row" onClick={() => void handleUndoHandover()}>
+                      <RotateCcw size={17} />{t.mobile.undoHandoverBtn}
                     </button>
-                  </div>
-
-                  {isIdempotent && (
-                    <div className="ok-inline-info">
-                      <span>{t.mobile.approveIdempotentNote}</span>
-                    </div>
                   )}
+                  <button type="button" className="mg-row mg-reset"
+                    onClick={() => { setPendingImport(null); setConfirmResetOpen(true); }}
+                    data-testid="mobile-reset-guard-open-btn">
+                    <RotateCcw size={17} />{t.mobile.resetGuardBtn}
+                  </button>
+                </div>
 
-                  <div className="ok-receipt">
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.send.receiptAmount}</span>
-                      <span className="ok-receipt-v num-tabular">
-                        <strong>{formatShannonsAsCkb(p.amountShannons)}</strong>
-                      </span>
+                {confirmResetOpen && (
+                  <div ref={confirmationRef} tabIndex={-1} className="mg-block-card" role="alert" data-testid="mobile-reset-guard-confirm-box">
+                    <div className="mg-block-head">
+                      <ShieldAlert size={18} />
+                      <strong>{t.mobile.resetGuardConfirmTitle}</strong>
                     </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
-                      <span className="ok-receipt-v mono">{truncateMiddle(p.destination, 14, 10)}</span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">{t.send.receiptFee}</span>
-                      <span className="ok-receipt-v num-tabular">
-                        {Number(p.feeShannons).toLocaleString()} shannons
-                      </span>
-                    </div>
-                  </div>
-
-                  <details className="mg-tech-details">
-                    <summary>{t.mobile.showTechDetails}</summary>
-                    <div className="ok-receipt" style={{ marginTop: 6 }}>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">{t.send.receiptScheme}</span>
-                        <span className="ok-receipt-v">
-                          {p.variant} · {p.sighashMode === "partial" ? "Partial 0x01" : "All 0x00"}
-                        </span>
-                      </div>
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">{t.send.receiptDigest}</span>
-                        <span className="ok-receipt-v mono">
-                          {truncateMiddle(p.sighashDigestHex, 12, 10)}
-                        </span>
-                      </div>
-                    </div>
-                  </details>
-
-                  {!isIdempotent && (
-                    <>
-                      <div className="ok-warn-strip">{t.mobile.approveWarn}</div>
+                    <p>{t.mobile.resetGuardConfirmDesc}</p>
+                    <div className="mg-inline-actions">
                       <button
                         type="button"
-                        className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                        onClick={() => void handleConfirmApprove()}
+                        className="ok-btn ok-btn-sm ok-btn-danger"
+                        onClick={() => void handleResetGuard()}
+                        data-testid="mobile-reset-guard-confirm-btn"
                       >
-                        <ShieldCheck size={15} />
-                        <span>{t.mobile.approveConfirmBtn}</span>
+                        {t.mobile.resetGuardConfirmBtn}
                       </button>
-                    </>
-                  )}
-                </>
-              );
-            })()}
-
-            {/* 4. BURN */}
-            {pendingScan.action === "burn" && (() => {
-              const p = pendingScan.payload;
-              const inactiveBlock = !guardState.paired || p.deviceId !== guardState.activeDeviceId;
-              const unbroadcastBlock = !inactiveBlock && !scanAuthFailed && !isBurnReceiptConfirmedOnChain(p);
-              const isIdempotentBurn = Boolean(
-                !inactiveBlock &&
-                  !scanAuthFailed &&
-                  guardState.publicBurnReceipts[p.lockArgsHex.toLowerCase()]?.burnRecord?.txHash
-                    ?.toLowerCase() === p.burnRecord.txHash.toLowerCase(),
-              );
-
-              if (inactiveBlock) {
-                return (
-                  <div className="mg-block-card" role="alert">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={20} />
-                      <strong>{t.mobile.blockInactiveTitle}</strong>
-                    </div>
-                    <p>
-                      {t.mobile.blockInactiveDesc(
-                        truncateMiddle(p.deviceId, 10, 6),
-                        guardState.activeDeviceId
-                          ? truncateMiddle(guardState.activeDeviceId, 10, 6)
-                          : "none",
-                      )}
-                    </p>
-                    {!guardState.paired && (
-                      <p className="ok-row-sub" style={{ margin: 0 }}>
-                        {t.mobile.blockInactiveUnpairedHint}
-                      </p>
-                    )}
-                  </div>
-                );
-              }
-              if (scanAuthFailed) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-unauthenticated-qr">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockUnauthenticatedQrTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockUnauthenticatedQrDesc}</p>
-                  </div>
-                );
-              }
-              if (unbroadcastBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-unbroadcast-burn">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockUnbroadcastBurnTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockUnbroadcastBurnDesc}</p>
-                  </div>
-                );
-              }
-              return (
-                <>
-                  <div className="ok-sheet-head">
-                    <h2 className="ok-sheet-title">{t.mobile.burnTitle(p.index)}</h2>
-                    <button
-                      type="button"
-                      className="ok-icon-btn"
-                      onClick={dismissScan}
-                      aria-label={t.common.close}
-                    >
-                      <X size={16} />
-                    </button>
-                  </div>
-
-                  <div className="ok-receipt">
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Vault</span>
-                      <span className="ok-receipt-v">
-                        #{p.index} ({p.variant})
-                      </span>
-                    </div>
-                    {isIdempotentBurn && (
-                      <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.burnIdempotentNote}</p>
-                    )}
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Tx Hash</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.burnRecord.txHash, 12, 10)}
-                      </span>
-                    </div>
-                    {p.burnRecord.destination && (
-                      <div className="ok-receipt-row">
-                        <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
-                        <span className="ok-receipt-v mono">
-                          {truncateMiddle(p.burnRecord.destination, 12, 8)}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                    onClick={() => void handleConfirmBurn()}
-                  >
-                    <ShieldCheck size={15} />
-                    <span>{t.mobile.burnConfirmBtn}</span>
-                  </button>
-                </>
-              );
-            })()}
-
-            {/* 5. HANDOVER */}
-            {pendingScan.action === "handover" && (() => {
-              const p = pendingScan.payload;
-              const unpairedBlock = !guardState.paired || !guardState.activeDeviceId || !guardState.kdfSaltB64;
-              const samePcIdempotent = Boolean(
-                !unpairedBlock &&
-                  p.newDeviceId === guardState.activeDeviceId &&
-                  guardState.pairingSecretHex &&
-                  guardState.pairingSecretHex.toLowerCase() === p.newPairingSecretHex.toLowerCase(),
-              );
-              const samePcBlock = !unpairedBlock && p.newDeviceId === guardState.activeDeviceId && !samePcIdempotent;
-              const saltBlock = !unpairedBlock && !samePcBlock && p.kdfSaltB64 !== guardState.kdfSaltB64;
-              const staleBlock = !unpairedBlock && !samePcBlock && !saltBlock && p.rev < guardState.revision;
-              const revWindowBlock =
-                !unpairedBlock &&
-                !samePcBlock &&
-                !saltBlock &&
-                !staleBlock &&
-                (p.rev - guardState.revision > 10_000 || p.rev + 1 >= Number.MAX_SAFE_INTEGER);
-
-              if (revWindowBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-handover-rev-window">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockHandoverRevWindowTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockHandoverRevWindowDesc(p.rev, guardState.revision)}</p>
-                  </div>
-                );
-              }
-
-              if (unpairedBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-handover-unpaired">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockHandoverUnpairedTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockHandoverUnpairedDesc}</p>
-                  </div>
-                );
-              }
-              if (samePcBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-handover-same-pc">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockHandoverSamePcTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockHandoverSamePcDesc}</p>
-                  </div>
-                );
-              }
-              if (saltBlock) {
-                return (
-                  <div className="mg-block-card" role="alert">
-                    <div className="mg-block-head">
-                      <ShieldAlert size={22} />
-                      <strong>{t.mobile.blockSaltMismatchTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockSaltMismatchDesc}</p>
-                  </div>
-                );
-              }
-              if (staleBlock) {
-                return (
-                  <div className="mg-block-card" role="alert" data-testid="block-stale-handover">
-                    <div className="mg-block-head">
-                      <AlertTriangle size={22} />
-                      <strong>{t.mobile.blockStaleHandoverTitle}</strong>
-                    </div>
-                    <p>{t.mobile.blockStaleHandoverDesc(p.rev, guardState.revision)}</p>
-                  </div>
-                );
-              }
-              if (samePcIdempotent) {
-                return (
-                  <>
-                    <div className="ok-sheet-head">
-                      <h2 className="ok-sheet-title">{t.mobile.handoverTitle}</h2>
-                      <button type="button" className="ok-icon-btn" onClick={dismissScan} aria-label={t.common.close}>
-                        <X size={16} />
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-secondary"
+                        onClick={() => setConfirmResetOpen(false)}
+                      >
+                        {t.mobile.cancelBtn}
                       </button>
                     </div>
-                    <div className="mg-ok-strip">
-                      <CheckCircle2 size={16} />
-                      <span>{t.mobile.handoverIdempotentNote}</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                      onClick={() => void handleReissueHandoverCode()}
-                    >
-                      <ShieldCheck size={15} />
-                      <span>{t.mobile.handoverConfirmBtn}</span>
-                    </button>
-                  </>
-                );
-              }
-              return (
-                <>
-                  <div className="ok-sheet-head">
-                    <h2 className="ok-sheet-title">{t.mobile.handoverTitle}</h2>
-                    <button
-                      type="button"
-                      className="ok-icon-btn"
-                      onClick={dismissScan}
-                      aria-label={t.common.close}
-                    >
-                      <X size={16} />
-                    </button>
                   </div>
-
-                  <div className="ok-warn-strip">
-                    {t.mobile.handoverWarn(
-                      guardState.activeDeviceName ?? "Previous PC",
-                      p.newDeviceName,
-                    )}
-                  </div>
-
-                  <div className="ok-receipt">
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">New PC</span>
-                      <span className="ok-receipt-v">
-                        <strong>{p.newDeviceName}</strong>
-                      </span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">New Machine ID</span>
-                      <span className="ok-receipt-v mono">
-                        {truncateMiddle(p.newDeviceId, 12, 8)}
-                      </span>
-                    </div>
-                    <div className="ok-receipt-row">
-                      <span className="ok-receipt-k">Revision</span>
-                      <span className="ok-receipt-v num-tabular">
-                        v{p.rev} (Phone v{guardState.revision})
-                      </span>
-                    </div>
-                  </div>
-
-                  {p.rev > guardState.revision && (
-                    <div className="ok-inline-info">
-                      <span>{t.mobile.handoverRevAlignNote(p.rev, p.rev + 1)}</span>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
-                    onClick={() => void handleConfirmHandover()}
-                  >
-                    <ShieldCheck size={15} />
-                    <span>{t.mobile.handoverConfirmBtn}</span>
-                  </button>
-                </>
-              );
-            })()}
-            </ErrorBoundary>
-          </section>
-          ))}
-
-        {/* Compact Status & Shadow Backup Card */}
-        <section className="mg-card mg-status-card">
-          <div className="mg-status-row">
-            <div className="ok-account-line">
-              <span className={`ok-badge ${guardState.paired ? "ok-badge-funded" : "ok-badge-unused"}`}>
-                <ShieldCheck size={12} />
-                {guardState.paired ? t.mobile.statusPaired : t.mobile.statusUnpaired}
-              </span>
-              <span className="ok-badge ok-badge-muted num-tabular">
-                v{guardState.revision}
-              </span>
-            </div>
-            <span className="ok-row-sub">
-              {guardState.paired && guardState.activeDeviceId
-                ? guardState.activeDeviceName
-                : t.mobile.noActivePc}
-            </span>
-          </div>
-
-          {guardState.paired && (
-            <div className="mg-stats-grid num-tabular">
-              <div className="mg-stat-box">
-                <span className="metric-label">{t.mobile.statPatches}</span>
-                <strong className="metric-value">{patchCount}</strong>
-              </div>
-              <div className="mg-stat-box">
-                <span className="metric-label">{t.mobile.statApproved}</span>
-                <strong className="metric-value">{approvedCount}</strong>
-              </div>
-              <div className="mg-stat-box">
-                <span className="metric-label">{t.mobile.statBurned}</span>
-                <strong className="metric-value">{burnedCount}</strong>
-              </div>
-            </div>
-          )}
-
-          {!guardState.paired && (
-            <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.unpairedHint}</p>
-          )}
-
-          {guardState.baseEnvelope && (
-            <div className="mg-shadow-save-row">
-              <button
-                type="button"
-                className={`ok-btn ok-btn-rect ${
-                  guardState.unsavedChanges > 0 ? "ok-btn-amber" : "ok-btn-secondary"
-                }`}
-                disabled={!guardState.baseEnvelope}
-                onClick={() => void handleSaveShadowBackup()}
-              >
-                <Download size={14} />
-                <span>{t.mobile.saveShadowBtn}</span>
-                {guardState.unsavedChanges > 0 && (
-                  <span className="ok-badge ok-badge-pending num-tabular">
-                    {t.mobile.saveShadowUnsaved(guardState.unsavedChanges)}
-                  </span>
                 )}
-              </button>
-              <span className="ok-row-sub num-tabular" style={{ fontSize: 11 }}>
-                {isTauriSandbox
-                  ? locale === "zh"
-                    ? `原生沙盒 ${(storageUsedBytes / 1024).toFixed(1)} KiB`
-                    : `Native sandbox ${(storageUsedBytes / 1024).toFixed(1)} KiB`
-                  : t.mobile.storageUsageLabel((storageUsedBytes / 1048576).toFixed(2))}
-              </span>
-            </div>
-          )}
-        </section>
 
-        {/* Backup Files & State Management — tucked away by default */}
-        <details className="mg-card mg-manage-card">
-          <summary className="mg-howto-summary">{t.mobile.manageToolsTitle}</summary>
-          <div className="mg-manage-body">
-            {!isTauriSandbox && (
-              <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.itpWarning}</p>
-            )}
-            <div className="mg-util-row">
-              <label className="ok-chip" style={{ cursor: "pointer" }}>
-                <FileUp size={11} style={{ marginRight: 4 }} />
-                {t.mobile.attachBaseBtn}
-                <input
-                  type="file"
-                  accept=".woov,.json,application/json"
-                  style={{ display: "none" }}
-                  onChange={(e) => void handleAttachBaseEnvelopeStandalone(e)}
-                />
-              </label>
-              <button type="button" className="ok-chip" onClick={handleExportGuardState}>
-                <Download size={11} style={{ marginRight: 4 }} />
-                {t.mobile.exportStateBtn}
-              </button>
-              <label className="ok-chip" style={{ cursor: "pointer" }}>
-                <Upload size={11} style={{ marginRight: 4 }} />
-                {t.mobile.importStateBtn}
-                <input
-                  type="file"
-                  accept=".json,application/json"
-                  style={{ display: "none" }}
-                  onChange={(e) => void handleImportGuardState(e)}
-                />
-              </label>
-              {guardState.previousBinding && (
-                <button type="button" className="ok-chip" onClick={() => void handleUndoHandover()}>
-                  <RotateCcw size={11} style={{ marginRight: 4 }} />
-                  {t.mobile.undoHandoverBtn}
-                </button>
-              )}
-              <button type="button" className="ok-chip" onClick={() => { setPendingImport(null); setConfirmResetOpen(true); }} data-testid="mobile-reset-guard-open-btn">
-                <RotateCcw size={11} style={{ marginRight: 4 }} />
-                {t.mobile.resetGuardBtn}
-              </button>
-            </div>
-
-            {confirmResetOpen && (
-              <div className="mg-block-card" role="alert" data-testid="mobile-reset-guard-confirm-box" style={{ marginTop: 10 }}>
-                <div className="mg-block-head">
-                  <ShieldAlert size={18} />
-                  <strong>{t.mobile.resetGuardConfirmTitle}</strong>
-                </div>
-                <p>{t.mobile.resetGuardConfirmDesc}</p>
-                <div className="mg-inline-actions">
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-sm ok-btn-danger"
-                    onClick={() => void handleResetGuard()}
-                    data-testid="mobile-reset-guard-confirm-btn"
-                  >
-                    {t.mobile.resetGuardConfirmBtn}
-                  </button>
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-sm ok-btn-secondary"
-                    onClick={() => setConfirmResetOpen(false)}
-                  >
-                    {t.mobile.cancelBtn}
-                  </button>
-                </div>
+                {pendingImport && (
+                  <div ref={confirmationRef} tabIndex={-1} className="mg-block-card" role="alert" data-testid="mobile-import-guard-confirm-box">
+                    <div className="mg-block-head">
+                      <AlertTriangle size={18} />
+                      <strong>{t.mobile.importGuardConfirmTitle}</strong>
+                    </div>
+                    <p>{t.mobile.importGuardConfirmDesc}</p>
+                    <div className="mg-inline-actions">
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-amber"
+                        onClick={() => void applyImportedState(pendingImport)}
+                        data-testid="mobile-import-guard-confirm-btn"
+                      >
+                        {t.mobile.importGuardConfirmBtn}
+                      </button>
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn-sm ok-btn-secondary"
+                        onClick={() => setPendingImport(null)}
+                      >
+                        {t.mobile.cancelBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-
-            {pendingImport && (
-              <div className="mg-block-card" role="alert" data-testid="mobile-import-guard-confirm-box" style={{ marginTop: 10 }}>
-                <div className="mg-block-head">
-                  <AlertTriangle size={18} />
-                  <strong>{t.mobile.importGuardConfirmTitle}</strong>
-                </div>
-                <p>{t.mobile.importGuardConfirmDesc}</p>
-                <div className="mg-inline-actions">
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-sm ok-btn-amber"
-                    onClick={() => void applyImportedState(pendingImport)}
-                    data-testid="mobile-import-guard-confirm-btn"
-                  >
-                    {t.mobile.importGuardConfirmBtn}
-                  </button>
-                  <button
-                    type="button"
-                    className="ok-btn ok-btn-sm ok-btn-secondary"
-                    onClick={() => setPendingImport(null)}
-                  >
-                    {t.mobile.cancelBtn}
-                  </button>
-                </div>
-              </div>
-            )}
+            </details>
+            <details name="guard-tools" onToggle={event => {
+              if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest" });
+            }}>
+              <summary className="mg-row">
+                <CircleHelp size={19} />
+                <span>{t.mobile.howToUseTitle}</span>
+                <ChevronDown size={18} />
+              </summary>
+              <ol className="mg-howto">
+                <li>{t.mobile.howToUseStep1}</li>
+                <li>{t.mobile.howToUseStep2}</li>
+                <li>{t.mobile.howToUseStep3}</li>
+                <li>{t.mobile.howToUseStep4}</li>
+              </ol>
+            </details>
           </div>
-        </details>
-
-        {/* How-to-use guide — collapsed by default */}
-        <details
-          className="mg-card mg-howto-card"
-          open={howToOpen}
-          onToggle={(e) => setHowToOpen(e.currentTarget.open)}
-        >
-          <summary className="mg-howto-summary">{t.mobile.howToUseTitle}</summary>
-          <ol className="mg-howto-list">
-            <li>{t.mobile.howToUseStep1}</li>
-            <li>{t.mobile.howToUseStep2}</li>
-            <li>{t.mobile.howToUseStep3}</li>
-            <li>{t.mobile.howToUseStep4}</li>
-          </ol>
-        </details>
+        )}
       </div>
     </div>
   );
+}
+
+interface GuardReviewProps {
+  request: ParsedGuardUri;
+  guardState: MobileGuardState;
+  scanAuthFailed: boolean;
+  t: Translations;
+  pairSource: ReactNode;
+  pairDigestOk: boolean;
+  onReissuePair: () => Promise<void>;
+  onReissueHandover: () => Promise<void>;
+  onConfirm: () => Promise<void>;
+}
+
+// Keep rendering inside the local error boundary. Confirmation handlers always
+// recheck the request against fresh guard state before writing or issuing a code.
+function GuardReview({
+  request, guardState, scanAuthFailed, t, pairSource, pairDigestOk,
+  onReissuePair, onReissueHandover, onConfirm,
+}: GuardReviewProps) {
+  // BACKUP, APPROVE and BURN share the same device and origin checks.
+  if (request.action === "backup" || request.action === "approve" || request.action === "burn") {
+    const { deviceId } = request.payload;
+    const active = guardState.paired && guardState.activeDeviceId;
+    if (!active || deviceId !== active) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-inactive-device">
+          <div className="mg-block-head">
+            <ShieldAlert size={22} />
+            <strong>{active ? t.mobile.blockInactiveTitle : t.mobile.pairFirst}</strong>
+          </div>
+          <p>
+            {active
+              ? t.mobile.blockInactiveDesc(truncateMiddle(deviceId, 10, 6), truncateMiddle(active, 10, 6))
+              : t.mobile.blockInactiveUnpairedHint}
+          </p>
+        </div>
+      );
+    }
+    if (scanAuthFailed) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-unauthenticated-qr">
+          <div className="mg-block-head">
+            <ShieldAlert size={22} />
+            <strong>{t.mobile.blockUnauthenticatedQrTitle}</strong>
+          </div>
+          <p>{t.mobile.blockUnauthenticatedQrDesc}</p>
+        </div>
+      );
+    }
+  }
+
+  if (request.action === "pair") {
+    const p = request.payload;
+    const otherPcBlock =
+      guardState.paired &&
+      guardState.activeDeviceId !== null &&
+      p.deviceId !== guardState.activeDeviceId;
+    const stalePairBlock = !otherPcBlock && guardState.paired && p.rev < guardState.revision;
+    const samePcRepair = !otherPcBlock && guardState.paired && guardState.activeDeviceId === p.deviceId;
+    const sameSecretAlreadyBound = Boolean(
+      samePcRepair &&
+        guardState.baseEnvelope &&
+        guardState.pairingSecretHex &&
+        guardState.pairingSecretHex.toLowerCase() === p.pairingSecretHex.toLowerCase(),
+    );
+
+    if (otherPcBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-pair-other-pc">
+          <div className="mg-block-head">
+            <ShieldAlert size={22} />
+            <strong>{t.mobile.blockPairOtherPcTitle}</strong>
+          </div>
+          <p>
+            {t.mobile.blockPairOtherPcDesc(
+              truncateMiddle(p.deviceId, 10, 6),
+              truncateMiddle(guardState.activeDeviceId ?? "", 10, 6),
+            )}
+          </p>
+        </div>
+      );
+    }
+    if (stalePairBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-stale-pair">
+          <div className="mg-block-head">
+            <AlertTriangle size={22} />
+            <strong>{t.mobile.blockStalePairTitle}</strong>
+          </div>
+          <p>{t.mobile.blockStalePairDesc(p.rev, guardState.revision)}</p>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        <h1>{samePcRepair ? t.mobile.pairRepairTitle : t.mobile.pairTitle}</h1>
+
+        <div className="ok-receipt">
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.mobile.activePc}</span>
+            <span className="ok-receipt-v">
+              <strong>{p.deviceName}</strong>
+            </span>
+          </div>
+        </div>
+
+        {p.inlineEnvelope || pairDigestOk ? (
+          <div className="mg-ok-strip">
+            <CheckCircle2 size={16} />
+            <span>{p.inlineEnvelope ? t.mobile.pairInlineOk : t.mobile.pairBaseMatched}</span>
+          </div>
+        ) : sameSecretAlreadyBound ? (
+          <div className="mg-ok-strip">
+            <CheckCircle2 size={16} />
+            <span>{t.mobile.pairIdempotentNote}</span>
+          </div>
+        ) : (
+          pairSource
+        )}
+
+        {samePcRepair && !sameSecretAlreadyBound && (
+          <div className="ok-inline-info">
+            <span>{t.mobile.pairRebindNote}</span>
+          </div>
+        )}
+
+        <details className="mg-tech-details">
+          <summary>{t.mobile.showTechDetails}</summary>
+          <div className="ok-receipt" style={{ marginTop: 6 }}>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">{t.guard.revisionLabel}</span>
+              <span className="ok-receipt-v num-tabular">v{p.rev}</span>
+            </div>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">{t.guard.deviceIdLabel}</span>
+              <span className="ok-receipt-v mono">{truncateMiddle(p.deviceId, 12, 8)}</span>
+            </div>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">Keystore Digest</span>
+              <span className="ok-receipt-v mono">
+                {truncateMiddle(p.keystoreDigestHex, 12, 8)}
+              </span>
+            </div>
+          </div>
+        </details>
+
+        {sameSecretAlreadyBound ? (
+          <button
+            type="button"
+            className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+            onClick={() => void onReissuePair()}
+          >
+            <ShieldCheck size={15} />
+            <span>{t.mobile.pairConfirmBtn}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+            disabled={!pairDigestOk}
+            data-testid="guard-confirm-pair"
+            onClick={() => void onConfirm()}
+          >
+            <ShieldCheck size={15} />
+            <span>{t.mobile.pairConfirmBtn}</span>
+          </button>
+        )}
+      </>
+    );
+  }
+
+  if (request.action === "backup") {
+    const p = request.payload;
+    const saltBlock = !backupSaltMatches(guardState.kdfSaltB64, p);
+    const key = p.lockArgsHex.toLowerCase();
+    const existing = guardState.incrementalPatches[key];
+    const sameKeyConflict = Boolean(
+      existing &&
+        (existing.contentHashHex.toLowerCase() !== p.contentHashHex.toLowerCase() ||
+          existing.variant !== p.variant ||
+          existing.index !== p.index),
+    );
+    const otherSlotConflict = Object.values(guardState.incrementalPatches).some(
+      (other) =>
+        other.variant === p.variant &&
+        other.index === p.index &&
+        other.lockArgsHex.toLowerCase() !== key,
+    );
+    const conflictBlock = sameKeyConflict || otherSlotConflict;
+    const isIdempotent = Boolean(existing);
+
+    if (saltBlock) {
+      return (
+        <div className="mg-block-card" role="alert">
+          <div className="mg-block-head">
+            <ShieldAlert size={20} />
+            <strong>{t.mobile.blockSaltMismatchTitle}</strong>
+          </div>
+          <p>{t.mobile.blockSaltMismatchDesc}</p>
+        </div>
+      );
+    }
+    if (conflictBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-conflicting-backup">
+          <div className="mg-block-head">
+            <AlertTriangle size={22} />
+            <strong>{t.mobile.blockConflictingBackupTitle}</strong>
+          </div>
+          <p>{t.mobile.blockConflictingBackupDesc}</p>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        <h1>{t.mobile.backupTitle(p.index)}</h1>
+
+        <div className="mg-ok-strip">
+          <CheckCircle2 size={16} />
+          <span>{t.mobile.backupAuthOk}</span>
+        </div>
+
+        <div className="ok-receipt">
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.mobile.vaultLabel}</span>
+            <span className="ok-receipt-v">
+              <strong>#{p.index}</strong> · {p.variant === "wots-c" ? "WOTS+C" : "WOTS+"}
+            </span>
+          </div>
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.mobile.activePc}</span>
+            <span className="ok-receipt-v">
+              {guardState.activeDeviceName || t.mobile.statusPaired}
+            </span>
+          </div>
+        </div>
+
+        {isIdempotent && <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.backupIdempotentNote}</p>}
+
+        <details className="mg-tech-details">
+          <summary>{t.mobile.showTechDetails}</summary>
+          <div className="ok-receipt" style={{ marginTop: 6 }}>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">lock_args</span>
+              <span className="ok-receipt-v mono">{truncateMiddle(p.lockArgsHex, 12, 8)}</span>
+            </div>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">Content Hash</span>
+              <span className="ok-receipt-v mono">
+                {truncateMiddle(p.contentHashHex, 12, 8)}
+              </span>
+            </div>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">{t.guard.revisionLabel}</span>
+              <span className="ok-receipt-v num-tabular">v{p.rev}</span>
+            </div>
+          </div>
+        </details>
+
+        <button
+          type="button"
+          className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+          data-testid="guard-confirm-backup"
+          onClick={() => void onConfirm()}
+        >
+          <ShieldCheck size={15} />
+          <span>{t.mobile.backupConfirmBtn}</span>
+        </button>
+      </>
+    );
+  }
+
+  if (request.action === "approve") {
+    const p = request.payload;
+    const key = p.lockArgsHex.toLowerCase();
+    const prev = guardState.approvedVaults[key];
+    const isIdempotent = prev?.sighashDigestHex.toLowerCase() === p.sighashDigestHex.toLowerCase();
+
+    if (prev && !isIdempotent) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-double-sign">
+          <div className="mg-block-head">
+            <AlertTriangle size={22} />
+            <strong>{t.mobile.blockDoubleSignTitle}</strong>
+          </div>
+          <p>
+            {t.mobile.blockDoubleSignDesc(
+              truncateMiddle(prev.sighashDigestHex, 12, 8),
+              truncateMiddle(p.sighashDigestHex, 12, 8),
+            )}
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        <h1>{t.mobile.approveTitle(p.index)}</h1>
+
+        {isIdempotent && (
+          <div className="ok-inline-info">
+            <span>{t.mobile.approveIdempotentNote}</span>
+          </div>
+        )}
+
+        <div className="ok-receipt">
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.send.receiptAmount}</span>
+            <span className="ok-receipt-v num-tabular">
+              <strong>{formatShannonsAsCkb(p.amountShannons)}</strong>
+            </span>
+          </div>
+          <div className="ok-receipt-row mg-address">
+            <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
+            <bdi className="ok-receipt-v mono">{p.destination}</bdi>
+          </div>
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.send.receiptFee}</span>
+            <span className="ok-receipt-v num-tabular">
+              {formatShannonsAsCkb(p.feeShannons)}
+            </span>
+          </div>
+        </div>
+
+        <details className="mg-tech-details">
+          <summary>{t.mobile.showTechDetails}</summary>
+          <div className="ok-receipt" style={{ marginTop: 6 }}>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">{t.send.receiptScheme}</span>
+              <span className="ok-receipt-v">
+                {p.variant} · {p.sighashMode === "partial" ? "Partial 0x01" : "All 0x00"}
+              </span>
+            </div>
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">{t.send.receiptDigest}</span>
+              <span className="ok-receipt-v mono">
+                {truncateMiddle(p.sighashDigestHex, 12, 10)}
+              </span>
+            </div>
+          </div>
+        </details>
+
+        {!isIdempotent && (
+          <>
+            <div className="ok-warn-strip">{t.mobile.approveWarn}</div>
+            <button
+              type="button"
+              className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+              data-testid="guard-confirm-approval"
+              onClick={() => void onConfirm()}
+            >
+              <ShieldCheck size={15} />
+              <span>{t.mobile.approveConfirmBtn}</span>
+            </button>
+          </>
+        )}
+      </>
+    );
+  }
+
+  if (request.action === "burn") {
+    const p = request.payload;
+    const unbroadcastBlock = !isBurnReceiptConfirmedOnChain(p);
+    const isIdempotentBurn = Boolean(
+      guardState.publicBurnReceipts[p.lockArgsHex.toLowerCase()]?.burnRecord?.txHash
+        ?.toLowerCase() === p.burnRecord.txHash.toLowerCase(),
+    );
+
+    if (unbroadcastBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-unbroadcast-burn">
+          <div className="mg-block-head">
+            <AlertTriangle size={22} />
+            <strong>{t.mobile.blockUnbroadcastBurnTitle}</strong>
+          </div>
+          <p>{t.mobile.blockUnbroadcastBurnDesc}</p>
+        </div>
+      );
+    }
+    return (
+      <>
+        <h1>{t.mobile.burnTitle(p.index)}</h1>
+
+        <div className="ok-receipt">
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.mobile.vaultLabel}</span>
+            <span className="ok-receipt-v">
+              #{p.index} ({p.variant})
+            </span>
+          </div>
+          {isIdempotentBurn && (
+            <p className="ok-row-sub" style={{ margin: 0 }}>{t.mobile.burnIdempotentNote}</p>
+          )}
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">Tx Hash</span>
+            <span className="ok-receipt-v mono">
+              {truncateMiddle(p.burnRecord.txHash, 12, 10)}
+            </span>
+          </div>
+          {p.burnRecord.destination && (
+            <div className="ok-receipt-row">
+              <span className="ok-receipt-k">{t.send.receiptRecipient}</span>
+              <span className="ok-receipt-v mono">
+                {truncateMiddle(p.burnRecord.destination, 12, 8)}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+          onClick={() => void onConfirm()}
+        >
+          <ShieldCheck size={15} />
+          <span>{t.mobile.burnConfirmBtn}</span>
+        </button>
+      </>
+    );
+  }
+
+  if (request.action === "handover") {
+    const p = request.payload;
+    const unpairedBlock = !guardState.paired || !guardState.activeDeviceId || !guardState.kdfSaltB64;
+    const samePcIdempotent = Boolean(
+      !unpairedBlock &&
+        p.newDeviceId === guardState.activeDeviceId &&
+        guardState.pairingSecretHex &&
+        guardState.pairingSecretHex.toLowerCase() === p.newPairingSecretHex.toLowerCase(),
+    );
+    const samePcBlock = !unpairedBlock && p.newDeviceId === guardState.activeDeviceId && !samePcIdempotent;
+    const saltBlock = !unpairedBlock && !samePcBlock && p.kdfSaltB64 !== guardState.kdfSaltB64;
+    const staleBlock = !unpairedBlock && !samePcBlock && !saltBlock && p.rev < guardState.revision;
+    const revWindowBlock =
+      !unpairedBlock &&
+      !samePcBlock &&
+      !saltBlock &&
+      !staleBlock &&
+      (p.rev - guardState.revision > 10_000 || p.rev + 1 >= Number.MAX_SAFE_INTEGER);
+
+    if (revWindowBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-handover-rev-window">
+          <div className="mg-block-head">
+            <AlertTriangle size={22} />
+            <strong>{t.mobile.blockHandoverRevWindowTitle}</strong>
+          </div>
+          <p>{t.mobile.blockHandoverRevWindowDesc(p.rev, guardState.revision)}</p>
+        </div>
+      );
+    }
+
+    if (unpairedBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-handover-unpaired">
+          <div className="mg-block-head">
+            <ShieldAlert size={22} />
+            <strong>{t.mobile.blockHandoverUnpairedTitle}</strong>
+          </div>
+          <p>{t.mobile.blockHandoverUnpairedDesc}</p>
+        </div>
+      );
+    }
+    if (samePcBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-handover-same-pc">
+          <div className="mg-block-head">
+            <ShieldAlert size={22} />
+            <strong>{t.mobile.blockHandoverSamePcTitle}</strong>
+          </div>
+          <p>{t.mobile.blockHandoverSamePcDesc}</p>
+        </div>
+      );
+    }
+    if (saltBlock) {
+      return (
+        <div className="mg-block-card" role="alert">
+          <div className="mg-block-head">
+            <ShieldAlert size={22} />
+            <strong>{t.mobile.blockSaltMismatchTitle}</strong>
+          </div>
+          <p>{t.mobile.blockSaltMismatchDesc}</p>
+        </div>
+      );
+    }
+    if (staleBlock) {
+      return (
+        <div className="mg-block-card" role="alert" data-testid="block-stale-handover">
+          <div className="mg-block-head">
+            <AlertTriangle size={22} />
+            <strong>{t.mobile.blockStaleHandoverTitle}</strong>
+          </div>
+          <p>{t.mobile.blockStaleHandoverDesc(p.rev, guardState.revision)}</p>
+        </div>
+      );
+    }
+    if (samePcIdempotent) {
+      return (
+        <>
+          <h1>{t.mobile.handoverTitle}</h1>
+          <div className="mg-ok-strip">
+            <CheckCircle2 size={16} />
+            <span>{t.mobile.handoverIdempotentNote}</span>
+          </div>
+          <button
+            type="button"
+            className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+            onClick={() => void onReissueHandover()}
+          >
+            <ShieldCheck size={15} />
+            <span>{t.mobile.handoverConfirmBtn}</span>
+          </button>
+        </>
+      );
+    }
+    return (
+      <>
+        <h1>{t.mobile.handoverTitle}</h1>
+
+        <div className="ok-warn-strip">
+          {t.mobile.handoverWarn(
+            guardState.activeDeviceName ?? "Previous PC",
+            p.newDeviceName,
+          )}
+        </div>
+
+        <div className="ok-receipt">
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.mobile.newComputer}</span>
+            <span className="ok-receipt-v">
+              <strong>{p.newDeviceName}</strong>
+            </span>
+          </div>
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.guard.deviceIdLabel}</span>
+            <span className="ok-receipt-v mono">
+              {truncateMiddle(p.newDeviceId, 12, 8)}
+            </span>
+          </div>
+          <div className="ok-receipt-row">
+            <span className="ok-receipt-k">{t.guard.revisionLabel}</span>
+            <span className="ok-receipt-v num-tabular">
+              v{p.rev} ({t.mobile.phoneRevision} v{guardState.revision})
+            </span>
+          </div>
+        </div>
+
+        {p.rev > guardState.revision && (
+          <div className="ok-inline-info">
+            <span>{t.mobile.handoverRevAlignNote(p.rev, p.rev + 1)}</span>
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="ok-btn ok-btn-rect ok-btn-primary ok-btn-full"
+          onClick={() => void onConfirm()}
+        >
+          <ShieldCheck size={15} />
+          <span>{t.mobile.handoverConfirmBtn}</span>
+        </button>
+      </>
+    );
+  }
 }
