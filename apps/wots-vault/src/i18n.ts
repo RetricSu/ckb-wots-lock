@@ -516,12 +516,8 @@ export interface Translations {
   };
   mobile: {
     title: string;
-    subtitle: string;
-    backToDesktop: string;
     statusPaired: string;
-    statusUnpaired: string;
     activePc: string;
-    noActivePc: string;
     statPatches: string;
     statApproved: string;
     statBurned: string;
@@ -538,10 +534,11 @@ export interface Translations {
     scanPhotoBtn: string;
     pastePlaceholder: string;
     processUriBtn: string;
-    cameraError: (err: string) => string;
+    cameraError: string;
     noQrInPhoto: string;
     codeCardTitle: (domain: string) => string;
     codeCardHint: string;
+    copyFailed: string;
     dismissBtn: string;
     pairTitle: string;
     pairRepairTitle: string;
@@ -566,6 +563,7 @@ export interface Translations {
     approveIdempotentNote: string;
     approveConfirmBtn: string;
     approveWarn: string;
+    pairFirst: string;
     blockInactiveTitle: string;
     blockInactiveDesc: (incomingId: string, activeId: string) => string;
     blockInactiveUnpairedHint: string;
@@ -617,7 +615,6 @@ export interface Translations {
     unpairedHint: string;
     vaultLabel: string;
     backupAuthOk: string;
-    codeReadyHint: string;
     scanNextBtn: string;
     showTechDetails: string;
     handoverRevAlignNote: (incomingRev: number, nextRev: number) => string;
@@ -630,6 +627,21 @@ export interface Translations {
     importGuardConfirmBtn: string;
     importGuardInvalidErr: (detail: string) => string;
     cancelBtn: string;
+    pairStartTitle: string;
+    scanPairBtn: string;
+    cameraTitle: string;
+    readingPhoto: string;
+    pasteBtn: string;
+    pasteTitle: string;
+    invalidLink: string;
+    backBtn: string;
+    storageErrorTitle: string;
+    sandboxLabel: string;
+    newComputer: string;
+    phoneRevision: string;
+    lanUrlLabel: string;
+    fetchingBase: string;
+    lanSaved: (origin: string, pinned: boolean) => string;
   };
 }
 
@@ -1213,159 +1225,155 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     },
     mobile: {
       title: "WOOV Mobile Guard",
-      subtitle: "Encrypted Backup · Double-Sign Guard",
-      backToDesktop: "Desktop Wallet",
       statusPaired: "Paired",
-      statusUnpaired: "Not Paired",
-      activePc: "Active PC",
-      noActivePc: "No paired desktop yet",
-      statPatches: "Patches",
-      statApproved: "Approved",
-      statBurned: "Burned",
-      saveShadowBtn: "Save .woov Shadow Backup",
+      activePc: "Computer",
+      statPatches: "Backup updates",
+      statApproved: "Approvals",
+      statBurned: "Archived",
+      saveShadowBtn: "Save .woov backup",
       saveShadowUnsaved: (n) => `${n} unsaved`,
-      itpWarning:
-        "Browser storage may be cleared by iOS — save .woov shadow backup files regularly.",
-      attachBaseBtn: "Attach Base .woov",
-      exportStateBtn: "Export Guard State",
-      importStateBtn: "Import Guard State",
-      resetGuardBtn: "Reset Guard",
-      scannerTitle: "Scan Desktop QR",
-      startCameraBtn: "Open Camera",
-      stopCameraBtn: "Stop Camera",
-      scanPhotoBtn: "Photo / Album",
-      pastePlaceholder: "Or paste woov://guard/... URI directly",
-      processUriBtn: "Process URI",
-      cameraError: (e) => `Camera unavailable: ${e}. Use Scan Photo or paste URI below.`,
-      noQrInPhoto: "No QR code detected in that image.",
-      codeCardTitle: (d) => `${d} Confirmation Code`,
-      codeCardHint: "Type these 6 digits into WOOV Desktop to complete this step.",
+      itpWarning: "Your browser can clear local data. Save a .woov backup to Files regularly.",
+      attachBaseBtn: "Choose a .woov file",
+      exportStateBtn: "Export Guard data (.json)",
+      importStateBtn: "Import Guard data (.json)",
+      resetGuardBtn: "Clear Guard data",
+      scannerTitle: "Scan a WOOV code",
+      startCameraBtn: "Open camera",
+      stopCameraBtn: "Cancel scan",
+      scanPhotoBtn: "From photos",
+      pastePlaceholder: "woov://guard/… or https://…",
+      processUriBtn: "Continue",
+      cameraError: "Camera unavailable. Allow camera access in your browser, choose a photo or paste a link.",
+      noQrInPhoto: "No QR code found. Try a clear photo of the entire code.",
+      codeCardTitle: (domain) => ({ PAIR: "Pairing code", APPROVE: "Approval code", BACKUP: "Backup code", BURN: "Receipt code", HANDOVER: "Handover code" })[domain] ?? "Confirmation code",
+      codeCardHint: "Enter these six digits on your computer.",
+      copyFailed: "Copy failed. Enter the code manually.",
       dismissBtn: "Done",
-      pairTitle: "Pair New Desktop PC",
-      pairRepairTitle: "Re-Pair This Desktop PC",
-      pairRebindNote:
-        "This PC is already paired on your phone. Confirming updates the pairing key to match this latest QR from the same PC; existing shadow backups and approvals are kept.",
-      pairIdempotentNote:
-        "Already paired with this exact session — re-showing the same PAIR code (no need to fetch base .woov again).",
-      handoverIdempotentNote:
-        "Handover already saved on this phone — re-showing the same HANDOVER code. Enter it on the new PC to finish.",
+      pairTitle: "Pair this computer?",
+      pairRepairTitle: "Pair this computer again?",
+      pairRebindNote: "This PC is already paired on your phone. Pairing again updates the key and keeps approval records.",
+      pairIdempotentNote: "Already paired on this phone. The code hasn't changed.",
+      handoverIdempotentNote: "This phone has already switched computers. Use the same code on the new computer.",
       pairStateChangedRetryErr:
         "Pairing state on this phone just changed (possibly in another tab). Review the updated prompt and try again.",
       handoverStateChangedRetryErr:
         "Active PC or handover state on this phone changed — re-check the prompt before confirming again.",
-      pairInlineOk: "Compact encrypted base .woov included inside QR.",
-      pairNeedBase:
-        "Base .woov file needed to finish pairing — fetch from PC or pick the exported .woov file.",
+      pairInlineOk: "Encrypted backup verified.",
+      pairNeedBase: "Get the encrypted backup from the computer to verify this pairing. Keep the pairing window open.",
       fetchBaseFromPcBtn: "Fetch from PC (LAN)",
-      fetchBaseFromPcFailed:
-        "Could not fetch base .woov from this page's server. Confirm the phone opened the page via the PC's LAN entry QR and the PC pairing dialog is still open — or attach the .woov file manually.",
-      fetchBaseNoSessionErr:
-        "PC is reachable, but there is no active PAIR session mounted on it. On PC, reopen the Pair (or Lost Phone Recovery) QR dialog and keep it open, then tap Fetch again — or attach an exported .woov manually.",
-      fetchBaseTimeoutErr:
-        "Timed out fetching base .woov from PC. Check that phone and PC are on the same Wi-Fi (not 5G / VPN isolation) and the PC PAIR dialog is still open, or attach .woov manually.",
-      pairBaseMatched: "Base .woov ready — checksum verified",
-      pairBaseMismatch:
-        "The fetched/attached .woov does NOT match this PAIR QR's checksum. It may come from an older pairing dialog — reopen Pair on PC, re-scan the newest PAIR QR, then fetch or attach again.",
-      pairConfirmBtn: "Bind PC & Show PAIR Code",
-      backupTitle: (i) => `Encrypted Shadow Backup · Vault #${i}`,
+      fetchBaseFromPcFailed: "Couldn't get the backup. Open this page from the computer's LAN QR code and keep the pairing window open. You can also choose a .woov file.",
+      fetchBaseNoSessionErr: "Pairing isn't active on the computer. Reopen the pairing window and scan the latest code.",
+      fetchBaseTimeoutErr: "The computer didn't respond. Check that both devices use the same Wi-Fi and keep the pairing window open, or choose a .woov file.",
+      pairBaseMatched: "Encrypted backup verified.",
+      pairBaseMismatch: "This backup doesn't match the code. Reopen pairing on the computer, scan the new code and get the backup again.",
+      pairConfirmBtn: "Pair computer",
+      backupTitle: (i) => `Back up vault #${i}?`,
       backupIdempotentNote: "Already backed up — showing the matching code again.",
-      backupConfirmBtn: "Save Encrypted Patch & Show Code",
-      approveTitle: (i) => `Approve One-Time Sign · Vault #${i}`,
+      backupConfirmBtn: "Save encrypted backup",
+      approveTitle: (i) => `Review transfer · Vault #${i}`,
       approveIdempotentNote: "Identical transaction already approved — showing same code.",
-      approveConfirmBtn: "Approve One-Time Sign",
-      approveWarn:
-        "Approving binds this vault to one digest on honest clients. Boundary: address/amount shown above come from the PC QR and are NOT re-hashed against the digest; Mobile Guard prevents user mistakes, NOT malware that fully controls the PC.",
-      blockInactiveTitle: "INACTIVE DEVICE BLOCKED",
-      blockInactiveDesc: (inc, act) =>
-        `Request came from ${inc}, but this Mobile Guard is locked to active PC ${act}. No approval code can be issued.`,
-      blockInactiveUnpairedHint:
-        "Tip: this phone is currently unpaired. On PC open Settings → Mobile Guard → 'Re-Pair Phone' (or 'Pair Mobile Guard') and scan that PAIR QR here.",
-      blockDoubleSignTitle: "CRITICAL WOTS DOUBLE-SIGN BLOCKED",
+      approveConfirmBtn: "Approve one-time signature",
+      approveWarn: "Approval binds this vault to one transaction digest. The computer supplied the address and amount. Your phone hasn't checked them against the digest and can't protect you if the computer is compromised.",
+      pairFirst: "Pair your computer first",
+      blockInactiveTitle: "Request from another computer",
+      blockInactiveDesc:
+        (inc, act) => `This request came from ${inc}. Use the paired computer (${act}) to get a code.`,
+      blockInactiveUnpairedHint: "On the computer, open Settings → Mobile Guard. Choose Pair Mobile Guard or Re-Pair Phone, then scan the pairing code here.",
+      blockDoubleSignTitle: "Double signing blocked",
       blockDoubleSignDesc: (prev, next) =>
         `This vault was already approved for digest ${prev}, but this request asks to sign a DIFFERENT digest ${next}. Signing twice leaks WOTS private hash chains!`,
-      blockStaleHandoverTitle: "STALE BACKUP HANDOVER BLOCKED",
+      blockStaleHandoverTitle: "Backup out of date",
       blockStaleHandoverDesc: (inc, ph) =>
         `Incoming PC revision (v${inc}) is older than this phone's revision (v${ph}). Export the latest .woov from this phone first.`,
-      blockHandoverRevWindowTitle: "FORGED HANDOVER REVISION BLOCKED",
+      blockHandoverRevWindowTitle: "Unexpected revision number",
       blockHandoverRevWindowDesc: (inc, ph) =>
         `Incoming PC revision (v${inc}) exceeds the safe handover alignment window above phone revision (v${ph}, max jump +10,000). Export the latest .woov from this phone and re-import on PC, or re-pair/resync before handover.`,
-      blockHandoverSamePcTitle: "HANDOVER REQUIRES A DIFFERENT PC",
+      blockHandoverSamePcTitle: "Use a different computer",
       blockHandoverSamePcDesc:
-        "Incoming machine ID matches the already-active PC. If you just confirmed handover but lost the code (e.g. page reloaded), re-scan the exact same original HANDOVER QR to re-show it — or use 'Undo Last Handover' below to restart cleanly. If pairing keys diverged instead, use Re-Pair on this PC.",
-      blockHandoverUnpairedTitle: "NO ACTIVE PC TO HAND OVER FROM",
+        "This computer is already paired. Scan the original handover code again, or return to Backups & devices to undo the switch. If the keys changed, choose Re-Pair Phone on your computer.",
+      blockHandoverUnpairedTitle: "No computer paired",
       blockHandoverUnpairedDesc:
-        "This Mobile Guard is not paired yet. Use PAIR from your primary PC instead of HANDOVER.",
-      blockPairOtherPcTitle: "ALREADY PAIRED TO ANOTHER PC — USE HANDOVER",
+        "Pair your original computer before switching to a new one.",
+      blockPairOtherPcTitle: "Already paired to another computer",
       blockPairOtherPcDesc: (inc, act) =>
         `This phone is already bound to active PC ${act} and refuses ordinary PAIR from ${inc}. To replace a PC, export .woov and run HANDOVER instead.`,
-      blockStalePairTitle: "STALE PAIR REVISION BLOCKED",
+      blockStalePairTitle: "Outdated pairing code",
       blockStalePairDesc: (inc, ph) =>
         `Incoming PAIR revision (v${inc}) is older than this phone's revision (v${ph}). Refusing downgrade.`,
-      blockUnauthenticatedQrTitle: "UNAUTHENTICATED OR FORGED QR BLOCKED",
+      blockUnauthenticatedQrTitle: "Could not verify this code",
       blockUnauthenticatedQrDesc:
-        "The QR origin HMAC authentication tag is missing or invalid for the active PC's pairing secret. This QR may have been forged or tampered with.",
-      blockUnbroadcastBurnTitle: "UNCONFIRMED TRANSACTION — BURN SYNC BLOCKED",
+        "This code may have been changed or come from another computer. Stop here and scan a fresh code on your paired computer.",
+      blockUnbroadcastBurnTitle: "Receipt blocked until the transaction is confirmed",
       blockUnbroadcastBurnDesc:
         "This receipt lacks the authenticated on-chain confirmation flag (uncached RPC committed with >= 6 confirmations). Refusing to delete the shadow key patch; use Retry on desktop if the tx is pending, unknown, or dropped.",
-      blockConflictingBackupTitle: "CONFLICTING VAULT PATCH BLOCKED",
+      blockConflictingBackupTitle: "Backup conflict",
       blockConflictingBackupDesc:
-        "A different encrypted vault patch already exists for this lock_args or (variant, index). Refusing to overwrite shadow backup history.",
-      blockSaltMismatchTitle: "KEYSTORE KDF SALT MISMATCH",
+        "A different encrypted backup already exists for this vault or slot. Nothing was overwritten.",
+      blockSaltMismatchTitle: "Backup does not match this wallet",
       blockSaltMismatchDesc:
-        "Incoming patch uses a different keystore KDF salt (passphrase was rotated or wrong wallet). Re-pair first.",
-      burnTitle: (i) => `Sync Burn Receipt · Vault #${i}`,
+        "This backup may belong to a different wallet or use a previous password. Check the wallet and pair again.",
+      burnTitle: (i) => `Archive receipt · Vault #${i}`,
       burnIdempotentNote:
         "Burn receipt already archived on phone — tap below to re-show the same 6-digit BURN code.",
-      burnConfirmBtn: "Wipe Shadow Patch & Archive Receipt",
-      handoverTitle: "Switch Active Desktop PC (Handover)",
+      burnConfirmBtn: "Erase backup patch and archive receipt",
+      handoverTitle: "Switch computers?",
       handoverWarn: (oldName, newName) =>
         `Deactivate "${oldName}" and transfer single-active signing authority to "${newName}".`,
-      handoverConfirmBtn: "Confirm Handover & Show Code",
+      handoverConfirmBtn: "Confirm Handover",
       savedShadowOk: (f) => `Downloaded shadow backup: ${f}`,
       stateImportedOk: "Imported Mobile Guard state",
       stateExportedOk: "Exported Mobile Guard state JSON",
       guardResetOk: "Mobile Guard state cleared",
       baseAttachedOk: "Base .woov envelope attached",
       storageQuotaFullErr:
-        "Phone browser localStorage is FULL (5 MiB quota) — this change was NOT saved. Do NOT enter codes from unsaved screens. Immediately export Guard State JSON and save the .woov shadow backup below, then free space or import into a fresh browser/PWA profile.",
-      storageSaveErr: (d) =>
-        `Failed to persist Mobile Guard state to browser storage (change NOT saved, no code issued): ${d}. Export Guard State JSON now to protect your data.`,
-      storageQuotaWarn: (used, quota) =>
-        `Phone storage is approaching its limit (~${used} MiB used of ${quota} MiB localStorage quota). Regularly Save .woov Shadow Backup and Export Guard State to Files / iCloud so you never lose backups or approvals.`,
+        "Browser storage is full. This change was not saved. Do not use a code for this action. Export your data before freeing up space or restoring in a new browser.",
+      storageSaveErr:
+        (d) => `Could not save data. No code was issued. ${d}`,
+      storageQuotaWarn:
+        (used, quota) => `Storage almost full (${used} / ${quota} MiB). Save a .woov backup and export Guard data before you continue.`,
       storageUsageLabel: (used) => `Storage ~${used} / 5.00 MiB`,
-      storageSelfRescueHint: "Unsaved changes are not shown as codes. Export Guard State JSON below for self-rescue:",
+      storageSelfRescueHint:
+        "Export your Guard data and save any available .woov backup now.",
       insecureContextWarn:
-        "Insecure context detected (not HTTPS or localhost): browser camera (getUserMedia) and WebCrypto (crypto.subtle) are disabled by the browser. Open this page via an https:// URL (or http://localhost on the same machine) to scan and compute 6-digit codes.",
-      howToUseTitle: "How to use & tips",
-      howToUseStep1:
-        "Open this Guard page first (via the PC's LAN entry QR or an HTTPS URL). System Camera cannot handle woov:// business QRs.",
-      howToUseStep2:
-        "Tap Open Camera and point at the desktop QR, or use Photo / Album or paste the URI text.",
-      howToUseStep3:
-        "Review and confirm on phone, then type the 6-digit code shown at the top into the PC dialog.",
-      howToUseStep4:
-        "Keep the same browser address so phone storage persists, and save shadow backups to Files regularly.",
-      manageToolsTitle: "Backup files & state management",
-      unpairedHint:
-        "Scan a Pair QR from PC Settings → Mobile Guard. If PC still shows 'Paired' from an earlier setup whose phone data was cleared, click 'Re-Pair Phone' there.",
+        "Camera and code generation are unavailable here. Open the HTTPS link from your computer, or use localhost on the same device.",
+      howToUseTitle: "How to use Mobile Guard",
+      howToUseStep1: "Open this page using the LAN code on your computer. For the pairing code and all later codes, use the scanner on this page.",
+      howToUseStep2: "If your phone lost its data but the computer still shows Paired, choose Re-Pair Phone in Settings → Mobile Guard.",
+      howToUseStep3: "Review each request on the phone. After confirming, enter the six digits on the computer.",
+      howToUseStep4: "Use the same browser and address each time. Save .woov backups to Files regularly.",
+      manageToolsTitle: "Backups & devices",
+      unpairedHint: "In WOOV on your computer, open\nSettings → Mobile Guard.",
       vaultLabel: "Vault",
-      backupAuthOk: "Encrypted backup verified — tap below to save",
-      codeReadyHint: "Saved — enter the 6-digit code at the top on your PC.",
-      scanNextBtn: "Scan Next QR",
-      showTechDetails: "Technical details",
+      backupAuthOk: "Backup verified. Save it on this phone.",
+      scanNextBtn: "Scan next code",
+      showTechDetails: "Verification details",
       handoverRevAlignNote: (inc, next) =>
         `Revision alignment: new PC is at v${inc} (ahead of phone). Confirming this handover automatically aligns phone to v${next}. Previous binding is kept so you can undo if needed.`,
-      undoHandoverBtn: "Undo Last Handover (Restore Previous PC)",
-      resetGuardConfirmTitle: "Erase all Guard state on this phone?",
-      resetGuardConfirmDesc:
-        "This permanently deletes local shadow key patches, approved-digest double-sign history and pairing keys from this browser. Any shadow patch not exported to a file cannot be recovered! Export Guard State / .woov first if unsure.",
+      undoHandoverBtn: "Undo last computer switch",
+      resetGuardConfirmTitle: "Clear all Guard data on this phone?",
+      resetGuardConfirmDesc: "This permanently removes pairing keys, encrypted backup updates and approval history used to prevent double signing. Export your Guard data and save a .woov backup first.",
       resetGuardConfirmBtn: "Yes, Erase Everything",
-      importGuardConfirmTitle: "Replace current Guard state with imported file?",
+      importGuardConfirmTitle: "Replace this phone's Guard data?",
       importGuardConfirmDesc:
         "Importing replaces the active PC binding, double-sign approval records and shadow patches on this phone. Importing an OLDER export can roll back double-sign protection! Continue only when restoring a lost or wiped phone browser.",
       importGuardConfirmBtn: "Confirm Import & Replace",
       importGuardInvalidErr: (detail) => `Invalid Guard state file: ${detail}`,
       cancelBtn: "Cancel",
+      pairStartTitle: "Pair your computer",
+      scanPairBtn: "Scan pairing code",
+      cameraTitle: "Center the QR code",
+      readingPhoto: "Reading image…",
+      pasteBtn: "Paste link",
+      pasteTitle: "Paste a WOOV link",
+      invalidLink: "This isn't a valid WOOV code. Try the latest QR code from your computer.",
+      backBtn: "Back",
+      storageErrorTitle: "Couldn't save changes",
+      sandboxLabel: "Native app storage",
+      newComputer: "New computer",
+      phoneRevision: "Phone",
+      lanUrlLabel: "Computer's LAN address",
+      fetchingBase: "Getting backup…",
+      lanSaved: (origin, pinned) => `Saved ${origin}${pinned ? " and its certificate fingerprint" : ""}. Now scan the WOOV code inside this page.`,
     },
   },
   zh: {
@@ -1939,72 +1947,60 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     },
     mobile: {
       title: "WOOV Mobile Guard",
-      subtitle: "加密影子备份 · 防止重复签名",
-      backToDesktop: "返回桌面端",
       statusPaired: "已配对",
-      statusUnpaired: "未配对",
-      activePc: "当前活跃主机",
-      noActivePc: "尚未绑定主力电脑",
+      activePc: "电脑",
       statPatches: "增量备份",
-      statApproved: "已批签名",
+      statApproved: "已批准",
       statBurned: "已归档",
-      saveShadowBtn: "保存 .woov 影子备份",
-      saveShadowUnsaved: (n) => `${n} 项未落盘`,
-      itpWarning: "浏览器缓存可能被系统清理，请定期保存 .woov 影子备份文件。",
-      attachBaseBtn: "附加基础 .woov",
-      exportStateBtn: "导出裁判状态",
-      importStateBtn: "导入裁判状态",
-      resetGuardBtn: "清空重置",
-      scannerTitle: "扫描桌面端二维码",
-      startCameraBtn: "打开摄像头扫码",
-      stopCameraBtn: "停止扫码",
-      scanPhotoBtn: "拍照识别",
-      pastePlaceholder: "或直接粘贴 woov://guard/... URI",
-      processUriBtn: "解析 URI",
-      cameraError: (e) => `无法打开摄像头：${e}。请改用「拍照识别」或粘贴 URI。`,
-      noQrInPhoto: "图片中未检测到有效二维码。",
-      codeCardTitle: (d) => `${d} 6 位确认码`,
-      codeCardHint: "请将以下 6 位数字输入到 WOOV 桌面端完成确认。",
+      saveShadowBtn: "保存 .woov 备份",
+      saveShadowUnsaved: (n) => `${n} 项待保存`,
+      itpWarning: "浏览器可能清除本地数据，请定期把 .woov 备份保存到文件。",
+      attachBaseBtn: "选择 .woov 文件",
+      exportStateBtn: "导出 Guard 数据 (.json)",
+      importStateBtn: "导入 Guard 数据 (.json)",
+      resetGuardBtn: "清空 Guard 数据",
+      scannerTitle: "扫描电脑上的二维码",
+      startCameraBtn: "打开相机扫码",
+      stopCameraBtn: "取消扫码",
+      scanPhotoBtn: "从相册选择",
+      pastePlaceholder: "woov://guard/… 或 https://…",
+      processUriBtn: "继续",
+      cameraError: "无法打开相机。请允许浏览器使用相机，或选择相册、粘贴链接。",
+      noQrInPhoto: "未识别到二维码，请选择清晰、完整的二维码图片。",
+      codeCardTitle: (domain) => ({ PAIR: "配对确认码", APPROVE: "签名确认码", BACKUP: "备份确认码", BURN: "归档确认码", HANDOVER: "交接确认码" })[domain] ?? "确认码",
+      codeCardHint: "在电脑上输入这 6 位数字。",
+      copyFailed: "复制失败，请手动输入",
       dismissBtn: "完成",
-      pairTitle: "配对新主力电脑",
-      pairRepairTitle: "重新配对此电脑",
-      pairRebindNote:
-        "手机当前已绑定这台电脑。确认后将配对密钥更新为本次最新二维码的密钥，已保存的影子备份与审批记录均会保留。",
-      pairIdempotentNote:
-        "手机已完成本次配对——正在重新显示同一组 PAIR 码（无需再次拉取基座 .woov）。",
-      handoverIdempotentNote:
-        "交接已保存在本手机——正在重新显示同一组 HANDOVER 码，请在新电脑上输入以完成交接。",
+      pairTitle: "配对这台电脑？",
+      pairRepairTitle: "重新配对这台电脑？",
+      pairRebindNote: "手机已绑定这台电脑。重新配对会更新密钥，保留审批记录。",
+      pairIdempotentNote: "手机已完成配对，确认码保持不变。",
+      handoverIdempotentNote: "手机已完成交接，请在新电脑上输入这组确认码。",
       pairStateChangedRetryErr:
         "本手机的配对状态刚刚发生变化（可能在另一个标签页操作过），请核对更新后的页面提示后重试。",
       handoverStateChangedRetryErr:
         "本手机的活跃主机或交接状态已变化，请重新核对页面提示后再确认。",
-      pairInlineOk: "二维码已内嵌精简加密基础 .woov 快照。",
-      pairNeedBase:
-        "配对还需要基座 .woov 文件：可从电脑直接获取，或选择已导出的 .woov 文件。",
+      pairInlineOk: "已校验二维码中的加密备份。",
+      pairNeedBase: "请保持电脑上的配对窗口打开，获取加密备份以验证配对。",
       fetchBaseFromPcBtn: "从电脑获取基础 .woov",
-      fetchBaseFromPcFailed:
-        "未能从当前网页所在服务器获取基础 .woov。请确认手机是通过电脑上的局域网入口二维码打开本页，且电脑端配对窗口仍在进行（也可手动选择 .woov 文件附加）。",
-      fetchBaseNoSessionErr:
-        "能连上电脑服务，但电脑端当前没有正在进行的配对会话。请在电脑上重新打开「配对 Mobile Guard」（或丢失手机恢复）二维码弹窗并保持打开，再点一次获取；也可手动附加 .woov 文件。",
-      fetchBaseTimeoutErr:
-        "从电脑获取基座 .woov 超时。请确认手机与电脑在同一 Wi-Fi（未开 5G / VPN 隔离）且电脑配对弹窗保持打开，或改用手动附加 .woov。",
-      pairBaseMatched: "基础备份已就位，校验通过",
-      pairBaseMismatch:
-        "获取或附加的 .woov 与当前配对二维码校验摘要不一致（可能来自之前未关闭的旧配对会话）。请在电脑上重新打开配对弹窗、重新扫最新配对码后再获取。",
-      pairConfirmBtn: "绑定主机并显示 PAIR 码",
-      backupTitle: (i) => `加密影子备份 · 保险库 #${i}`,
+      fetchBaseFromPcFailed: "无法获取备份。请用电脑上的局域网入口码打开本页，并保持配对窗口打开。也可手动选择 .woov 文件。",
+      fetchBaseNoSessionErr: "电脑上未开启配对，请重新打开配对窗口并扫描最新的配对码。",
+      fetchBaseTimeoutErr: "连接超时。请确认两台设备连到同一 Wi-Fi，保持配对窗口打开，或手动选择 .woov 文件。",
+      pairBaseMatched: "加密备份已校验。",
+      pairBaseMismatch: "备份与配对码不匹配。请在电脑上重新打开配对窗口，扫描新码并重新获取备份。",
+      pairConfirmBtn: "确认配对",
+      backupTitle: (i) => `备份保险库 #${i}？`,
       backupIdempotentNote: "该备份已保存过，下面重新显示相同确认码。",
-      backupConfirmBtn: "保存加密增量并显示确认码",
-      approveTitle: (i) => `批准单次签发 · 保险库 #${i}`,
+      backupConfirmBtn: "保存加密备份",
+      approveTitle: (i) => `核对转账 · 保险库 #${i}`,
       approveIdempotentNote: "相同交易此前已批准过，重新显示同一组确认码。",
-      approveConfirmBtn: "批准单次签发",
-      approveWarn:
-        "确认后将在软件诚实前提下把该金库绑定到这一笔摘要。边界提示：上方地址与金额来自电脑二维码字段，手机未用交易重算摘要核对；本工具防误操作，不能防御已完全控制电脑的恶意软件。",
-      blockInactiveTitle: "非活跃旧电脑已被拦截",
-      blockInactiveDesc: (inc, act) =>
-        `请求来自 ${inc}，但当前唯一活跃主机为 ${act}。拒绝签发审批码！`,
-      blockInactiveUnpairedHint:
-        "提示：本手机当前处于未配对状态。请在电脑「设置 → Mobile Guard」点击「重新配对手机」（或「配对 Mobile Guard」）并在此处扫描新的配对码。",
+      approveConfirmBtn: "批准一次签名",
+      approveWarn: "批准后，此保险库将绑定到本次交易摘要。地址和金额由电脑提供，手机未用交易摘要核验。若电脑已被恶意软件控制，手机无法提供保护。",
+      pairFirst: "请先配对电脑",
+      blockInactiveTitle: "已拦截其他电脑的请求",
+      blockInactiveDesc:
+        (inc, act) => `请求来自 ${inc}。请用已配对的电脑 ${act} 重新发起操作。`,
+      blockInactiveUnpairedHint: "请在电脑的「设置 → Mobile Guard」中选择「配对 Mobile Guard」或「重新配对手机」，再用本页扫描配对码。",
       blockDoubleSignTitle: "严重警告：已拦截 WOTS 双签风险",
       blockDoubleSignDesc: (prev, next) =>
         `该保险库此前已批准摘要 ${prev}，而本次请求要求签署不同的摘要 ${next}。重复签名将暴露 WOTS 私钥链！`,
@@ -2016,80 +2012,90 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
         `新电脑版本 (v${inc}) 超出手机端版本 (v${ph}) 的安全对齐窗口（最大允许领先 +10,000）。请先从手机导出最新 .woov 到新电脑导入，或先重新同步后再交接，拒绝异常版本号投毒。`,
       blockHandoverSamePcTitle: "交接仅限新电脑执行",
       blockHandoverSamePcDesc:
-        "新电脑 ID 与当前已活跃主机相同。若你刚完成交接但误丢了确认码（如页面刷新），请重新扫同一张原交接二维码即可找回确认码，或在下方「撤回上次交接」后重新发起；若配对密钥已不一致，请改用电脑端「重新配对手机」。",
+        "这台电脑已经配对。请重扫原交接码，或返回「备份与设备」撤回交接。若配对密钥已变更，请在电脑上选择「重新配对手机」。",
       blockHandoverUnpairedTitle: "当前尚未配对任何主机",
-      blockHandoverUnpairedDesc: "手机裁判端尚未配对主力电脑，请先使用 PAIR 流程配对。",
-      blockPairOtherPcTitle: "已绑定其他主机 — 请使用换机交接",
+      blockHandoverUnpairedDesc:
+        "请先配对原电脑，再发起换机交接。",
+      blockPairOtherPcTitle: "已配对其他电脑，请使用换机交接",
       blockPairOtherPcDesc: (inc, act) =>
         `当前手机已锁定主力主机 ${act}，拒绝来自 ${inc} 的普通 PAIR 请求。如需更换电脑，请导出 .woov 并走 HANDOVER 流程。`,
       blockStalePairTitle: "已拦截旧版本配对降级",
       blockStalePairDesc: (inc, ph) =>
         `配对二维码版本 (v${inc}) 低于手机当前版本 (v${ph})，已拒绝降级覆盖。`,
-      blockUnauthenticatedQrTitle: "已拦截未认证或被篡改的二维码",
+      blockUnauthenticatedQrTitle: "无法验证二维码来源",
       blockUnauthenticatedQrDesc:
-        "二维码来源 HMAC 认证标签缺失或校验失败，该二维码并非当前活跃主机签发或内容已被篡改。",
+        "此码可能来自其他电脑或已被篡改。请停止操作，在已配对的电脑上重新生成二维码。",
       blockUnbroadcastBurnTitle: "交易未确认上链 — 已拦截 BURN 同步",
       blockUnbroadcastBurnDesc:
         "该回执缺少经过认证的链上确认标志（要求无缓存 RPC 查询 committed 且 ≥ 6 个区块确认）。为防止永久锁币，拒绝删除手机影子私钥补丁；若交易 pending、unknown 或被丢弃，请在桌面端重推冻结交易。",
       blockConflictingBackupTitle: "已拦截冲突的保险库备份覆盖",
       blockConflictingBackupDesc:
-        "该 lock_args 或 (variant, index) 已存在不同内容哈希的加密备份，拒绝覆盖影子备份记录。",
-      blockSaltMismatchTitle: "密钥库 KDF 盐值不匹配",
+        "同一保险库或位置已有不同的加密备份，未覆盖现有数据。",
+      blockSaltMismatchTitle: "备份与当前钱包不匹配",
       blockSaltMismatchDesc:
-        "该增量备份使用的 KDF 盐值与手机端不符（可能已修改密码或来自其他密钥库），请先重新配对。",
-      burnTitle: (i) => `同步烧毁回执 · 保险库 #${i}`,
+        "这份备份可能来自其他钱包，或仍在使用旧密码。请核对钱包并重新配对。",
+      burnTitle: (i) => `归档回执 · 保险库 #${i}`,
       burnIdempotentNote:
         "该烧毁回执此前已归档——点击下方按钮可重新显示同一组 6 位确认码。",
-      burnConfirmBtn: "抹除影子密文并归档回执",
-      handoverTitle: "交接活跃主机权限（Handover）",
+      burnConfirmBtn: "抹除备份密文并归档回执",
+      handoverTitle: "更换配对电脑？",
       handoverWarn: (oldName, newName) =>
         `将使「${oldName}」立即失效，并将唯一活跃主机权限移交至「${newName}」。`,
-      handoverConfirmBtn: "确认交接并显示 HANDOVER 码",
+      handoverConfirmBtn: "确认交接",
       savedShadowOk: (f) => `已保存最新影子备份：${f}`,
       stateImportedOk: "已导入 Mobile Guard 状态",
       stateExportedOk: "已导出 Mobile Guard 状态 JSON",
       guardResetOk: "Mobile Guard 本地状态已清空",
-      baseAttachedOk: "已附加基础 .woov 加密信封",
+      baseAttachedOk: "已添加 .woov 加密备份",
       storageQuotaFullErr:
-        "手机浏览器本地存储已满（localStorage 5 MiB 上限）——本次变更未保存！请勿使用未落盘页面显示的确认码。请立即点击下方按钮导出裁判状态 JSON 并保存 .woov 影子备份，然后清理浏览器空间或在新的浏览器/主屏幕 PWA 环境中导入恢复。",
-      storageSaveErr: (d) =>
-        `写入手机浏览器存储失败（变更未保存、不发放确认码）：${d}。请立即导出裁判状态 JSON 备份数据。`,
-      storageQuotaWarn: (used, quota) =>
-        `手机存储空间接近上限（已用约 ${used} MiB / 配额 ${quota} MiB）。请定期「保存 .woov 影子备份」并「导出裁判状态」到「文件 / iCloud」，防止数据丢失或写入失败。`,
+        "浏览器空间已满，本次更改未保存，请勿使用本次操作的确认码。请先导出数据，再清理空间或在新浏览器中恢复。",
+      storageSaveErr:
+        (d) => `保存失败，未生成确认码。${d}`,
+      storageQuotaWarn:
+        (used, quota) => `存储空间接近上限（${used} / ${quota} MiB）。请先保存 .woov 备份并导出 Guard 数据。`,
       storageUsageLabel: (used) => `存储占用 约 ${used} / 5.00 MiB`,
-      storageSelfRescueHint: "未落盘的变更不会显示确认码。可先通过下方按钮自救导出当前状态：",
+      storageSelfRescueHint:
+        "请立即导出 Guard 数据。如有 .woov 备份，也请保存。",
       insecureContextWarn:
-        "当前页面不是安全上下文（非 HTTPS 也非 localhost）：浏览器禁止访问摄像头（getUserMedia）和加密计算接口（crypto.subtle）。请改用 https:// 地址（或本机 http://localhost）打开此页面后再扫码和生成确认码。",
-      howToUseTitle: "使用说明与小提示",
-      howToUseStep1:
-        "先用手机打开本 Guard 页面（扫电脑上的局域网入口码或 HTTPS 地址）。业务二维码需在页面内扫，自带相机直扫 woov:// 只会显示文字。",
-      howToUseStep2:
-        "点上方「打开摄像头扫码」对准电脑屏幕，或用「拍照识别 / 粘贴链接」导入二维码。",
-      howToUseStep3:
-        "核对信息并点确认后，把页面顶部绿色框里的 6 位数字输入电脑弹窗。",
-      howToUseStep4:
-        "尽量固定用同一个网址打开本页（手机存储按网址分开），并定期导出影子备份文件留存。",
-      manageToolsTitle: "备份文件与状态管理",
-      unpairedHint:
-        "扫描电脑「设置 → Mobile Guard」里的配对二维码即可绑定。若电脑仍显示旧配对状态（手机数据已丢失/清理），请点击电脑上的「重新配对手机」。",
+        "此页面无法使用相机或生成确认码。请打开电脑提供的 HTTPS 链接，或在本机使用 localhost。",
+      howToUseTitle: "使用帮助",
+      howToUseStep1: "用系统相机扫描电脑上的局域网入口码打开本页。配对码和后续二维码都在本页扫描。",
+      howToUseStep2: "如果手机数据被清除，但电脑仍显示已配对，请在电脑「设置 → Mobile Guard」选择「重新配对手机」。",
+      howToUseStep3: "在手机上核对请求并确认，再把 6 位确认码输入电脑。",
+      howToUseStep4: "每次用同一浏览器和网址打开本页，定期将 .woov 备份保存到文件。",
+      manageToolsTitle: "备份与设备",
+      unpairedHint: "在电脑上打开 WOOV，进入\n「设置 → Mobile Guard」查看配对码。",
       vaultLabel: "保险库",
-      backupAuthOk: "备份签名验证通过，点击下方保存到本机",
-      codeReadyHint: "已处理完成，请把上方 6 位确认码输入电脑。",
-      scanNextBtn: "继续扫下一码",
-      showTechDetails: "查看校验详情",
+      backupAuthOk: "已验证备份来源，可保存到这部手机。",
+      scanNextBtn: "继续扫码",
+      showTechDetails: "校验详情",
       handoverRevAlignNote: (inc, next) =>
         `版本号自动对齐：新电脑当前版本 v${inc} 领先于手机，确认交接后手机版本将自动对齐至 v${next}（已保留原绑定快照，如需撤回可点击恢复）。`,
-      undoHandoverBtn: "撤回上次交接（恢复原主力电脑）",
-      resetGuardConfirmTitle: "确定清空本手机上的全部裁判数据？",
-      resetGuardConfirmDesc:
-        "这会永久删除浏览器内的加密影子私钥补丁、已批摘要防双签记录和配对密钥。尚未导出成文件的影子补丁将永久不可恢复！不确定时请先导出裁判状态 JSON 或 .woov。",
+      undoHandoverBtn: "撤回上次交接",
+      resetGuardConfirmTitle: "清空此手机上的全部 Guard 数据？",
+      resetGuardConfirmDesc: "将永久删除配对密钥、加密备份和防止重复签名的审批记录。未导出的备份将无法恢复，请先导出 Guard 数据并保存 .woov 文件。",
       resetGuardConfirmBtn: "确认全部清空",
-      importGuardConfirmTitle: "用导入文件覆盖当前裁判状态？",
+      importGuardConfirmTitle: "覆盖此手机的 Guard 数据？",
       importGuardConfirmDesc:
         "导入会覆盖本手机当前绑定的主机、防双签审批记录和影子备份。导入较旧的导出文件可能导致防双签记录回滚！仅在手机浏览器数据丢失/重置后恢复时才建议继续。",
       importGuardConfirmBtn: "确认导入并覆盖",
-      importGuardInvalidErr: (detail) => `裁判状态文件无效：${detail}`,
+      importGuardInvalidErr: (detail) => `Guard 数据文件无效：${detail}`,
       cancelBtn: "取消",
+      pairStartTitle: "配对电脑",
+      scanPairBtn: "扫描配对码",
+      cameraTitle: "将二维码对准取景框",
+      readingPhoto: "正在识别图片…",
+      pasteBtn: "粘贴链接",
+      pasteTitle: "粘贴 WOOV 链接",
+      invalidLink: "无法识别该链接，请使用电脑上最新的 WOOV 二维码。",
+      backBtn: "返回",
+      storageErrorTitle: "未能保存更改",
+      sandboxLabel: "原生应用存储",
+      newComputer: "新电脑",
+      phoneRevision: "手机",
+      lanUrlLabel: "电脑的局域网地址",
+      fetchingBase: "正在获取备份…",
+      lanSaved: (origin, pinned) => `已记录 ${origin}${pinned ? " 和证书指纹" : ""}。请在本页继续扫描 WOOV 操作码。`,
     },
   },
 };

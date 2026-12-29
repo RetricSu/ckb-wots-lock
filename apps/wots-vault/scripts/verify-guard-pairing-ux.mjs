@@ -30,6 +30,8 @@
  * Optional env: CHROME_BIN=/path/to/chrome
  */
 
+import QRCode from "qrcode";
+import { pasteGuardLink } from "./paste-guard-link.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -235,21 +237,64 @@ try {
     await sleep(1600);
   };
 
-  const scanUri = async (tab, uri) => {
-    await tab.evaluate(`(() => {
-      const ta = document.querySelector('textarea');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, ${JSON.stringify(uri)});
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Process URI') || x.textContent.includes('解析 URI'));
-      b.click();
-      return true;
-    })()`);
-  };
-
   const readShownCode = async (tab) => {
     return tab.evaluate(`(document.querySelector('[data-testid="guard-code6-display"]')?.textContent || '').replace(/\\s+/g, '') || null`);
   };
+
+  // The mobile landing page is a single scan task. Use a phone-size viewport.
+  await phone.send("Emulation.setDeviceMetricsOverride", {
+    width: 320, height: 568, deviceScaleFactor: 2, mobile: true,
+  });
+  const home = await phone.evaluate(`({
+    fits: document.documentElement.scrollWidth <= innerWidth,
+    cameraVisible: document.querySelector('[data-testid="guard-open-camera"]').getBoundingClientRect().bottom <= innerHeight,
+    manualEntryClosed: !document.querySelector('textarea'),
+    toolsClosed: !document.querySelector('.mg-tools details[open]'),
+  })`);
+  assert.deepEqual(home, { fits: true, cameraVisible: true, manualEntryClosed: true, toolsClosed: true });
+  await pasteGuardLink(phone.evaluate, "ordinary text");
+  await waitFor(() => phone.evaluate(`Boolean(document.querySelector('.mg-toast[role="alert"]'))`));
+  assert.equal(await readShownCode(phone), null);
+  await phone.evaluate(`document.querySelector('.mg-paste button[type="button"]').click()`);
+  await waitFor(() => phone.evaluate(`Boolean(document.querySelector('[data-testid="guard-open-camera"]'))`));
+
+  await phone.evaluate(`document.querySelector('[data-testid="guard-open-paste"]').click()`);
+  assert.equal(await phone.evaluate(`document.querySelector('#mg-link').value`), "", "cancel forgets the pasted link");
+  await phone.evaluate(`document.querySelector('.mg-paste button[type="button"]').click()`);
+
+  // Exercise video decoding with a canvas stream. No physical camera permission needed.
+  const openCamera = () => phone.evaluate(`document.querySelector('[data-testid="guard-open-camera"]').click()`);
+  await phone.evaluate(`navigator.mediaDevices.getUserMedia = async () => {
+    throw new DOMException("Camera denied", "NotAllowedError");
+  }; true`);
+  await openCamera();
+  await waitFor(() => phone.evaluate(`Boolean(document.querySelector('.mg-toast[role="alert"]'))`));
+  assert.equal(await phone.evaluate(`Boolean(document.querySelector('video'))`), false);
+
+  const scanVideo = async value => {
+    const qr = await QRCode.toDataURL(value, { width: 480 });
+    await phone.evaluate(`navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 480;
+      const image = new Image();
+      image.src = ${JSON.stringify(qr)};
+      await image.decode();
+      const stream = canvas.captureStream(10);
+      window.guardTrack = stream.getVideoTracks()[0];
+      canvas.getContext("2d").drawImage(image, 0, 0);
+      return stream;
+    }; window.guardTrack = null; true`);
+    await openCamera();
+    await waitFor(() => phone.evaluate(`window.guardTrack?.readyState === "ended" && !document.querySelector("video")`),
+      6000, "camera released after scan");
+  };
+  await scanVideo("ordinary text");
+  assert.equal(await phone.evaluate(`Boolean(document.querySelector('.mg-toast[role="alert"]'))`), true);
+  assert.equal(await readShownCode(phone), null);
+  await scanVideo(pairCase.uri);
+  assert.equal(await phone.evaluate(`Boolean(document.querySelector('[data-testid="pair-fetch-base-lan-btn"]'))`), true);
+  assert.equal(await readShownCode(phone), null);
+  console.log("PASS B0: narrow landing, invalid link, denied camera, ordinary QR, then a valid PAIR video frame");
 
   // --- B1. PAIR idempotent re-show after reload (no base .woov needed) ---
   const seededPairState = {
@@ -263,7 +308,7 @@ try {
     baseEnvelope: null,
   };
   await seedPhone(seededPairState);
-  await scanUri(phone, pairCase.uri);
+  await pasteGuardLink(phone.evaluate, pairCase.uri);
   const shownPairCode = await waitFor(() => readShownCode(phone), 8000, "idempotent PAIR code");
   assert.equal(shownPairCode, pairCase.expected_code6);
   const pairCompletedNoBaseFetch = await phone.evaluate(
@@ -271,10 +316,21 @@ try {
   );
   assert.equal(pairCompletedNoBaseFetch, true, "idempotent PAIR must not demand base fetch again");
 
+  assert.equal(await phone.evaluate(`Boolean(document.querySelector('.mg-review, .mg-tools, .mg-home, textarea'))`), false);
+  await phone.evaluate(`Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: async () => { throw new DOMException("Denied", "NotAllowedError"); } },
+  }); document.querySelector('.mg-code .copy-btn').click()`);
+  await waitFor(() => phone.evaluate(`/Copy failed|复制失败/.test(document.querySelector('.mg-code .copy-btn').innerText)`));
+  assert.equal(await readShownCode(phone), pairCase.expected_code6);
+  await phone.evaluate(`document.querySelector('[data-testid="guard-done"]').click()`);
+  await waitFor(() => phone.evaluate(`Boolean(document.querySelector('.mg-home'))`));
+  assert.equal(await readShownCode(phone), null);
+
   // Reload again and re-scan once more (simulates repeated refresh before entering code on PC).
   await phone.evaluate(`location.reload(); 'ok'`);
   await sleep(1600);
-  await scanUri(phone, pairCase.uri);
+  await pasteGuardLink(phone.evaluate, pairCase.uri);
   assert.equal(await waitFor(() => readShownCode(phone), 8000, "PAIdempotent PAIR code after 2nd reload"), pairCase.expected_code6);
   console.log("PASS B1: PAIR idempotent re-show across phone tab reloads without base fetch");
 
@@ -287,11 +343,11 @@ try {
   };
   const rebindUri = proto.encodeGuardUri("pair", pRebind);
   await seedPhone(seededPairState);
-  await scanUri(phone, rebindUri);
+  await pasteGuardLink(phone.evaluate, rebindUri);
   await sleep(1200);
   const rebindUi = await phone.evaluate(`({
     text: document.body.innerText,
-    confirmDisabled: [...document.querySelectorAll('button')].find(x => x.textContent.includes('Bind PC') || x.textContent.includes('绑定主机'))?.disabled,
+    confirmDisabled: document.querySelector('[data-testid="guard-confirm-pair"]')?.disabled,
     fetchBtn: Boolean(document.querySelector('[data-testid="pair-fetch-base-lan-btn"]')),
   })`);
   assert.equal(rebindUi.confirmDisabled, true, "new-secret re-pair must verify base first");
@@ -301,6 +357,11 @@ try {
     `re-bind note must be shown (got ${rebindUi.text.slice(0, 400)})`,
   );
   console.log("PASS B2: same-PC new-secret Re-Pair shows note and gates on base verification");
+
+  assert.equal(await phone.evaluate(`document.documentElement.scrollWidth <= innerWidth`), true);
+  await phone.evaluate(`document.querySelector('[data-testid="guard-back"]').click()`);
+  await waitFor(() => phone.evaluate(`Boolean(document.querySelector('.mg-home'))`));
+  assert.equal(await readShownCode(phone), null);
 
   // --- B3. HANDOVER two-phase reload recovery ---
   const oldDeviceId = "dev_" + "ab".repeat(16);
@@ -315,7 +376,7 @@ try {
     kdfSaltB64: handoverP.kdfSaltB64,
   };
   await seedPhone(phoneBeforeHandover);
-  await scanUri(phone, handoverCase.uri);
+  await pasteGuardLink(phone.evaluate, handoverCase.uri);
   await sleep(1000);
   await phone.evaluate(`(() => {
     const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Confirm Handover') || x.textContent.includes('确认交接'));
@@ -334,7 +395,7 @@ try {
   // Phone browser tab reloads BEFORE code is typed on the new PC.
   await phone.evaluate(`location.reload(); 'ok'`);
   await sleep(1600);
-  await scanUri(phone, handoverCase.uri);
+  await pasteGuardLink(phone.evaluate, handoverCase.uri);
   const reloadedHandoverCode = await waitFor(
     () => readShownCode(phone),
     8000,
@@ -356,7 +417,7 @@ try {
   await phone.evaluate(`localStorage.removeItem(${JSON.stringify(proto.MOBILE_GUARD_STORAGE_KEY)}); 'ok'`);
   await phone.evaluate(`location.reload(); 'ok'`);
   await sleep(1500);
-  await scanUri(phone, approveCase.uri);
+  await pasteGuardLink(phone.evaluate, approveCase.uri);
   await sleep(1200);
   const unpairedInactive = await phone.evaluate(`(() => {
     const el = document.querySelector('[data-testid="block-inactive-device"]');
@@ -429,7 +490,7 @@ try {
     bodyHasErrorBoundary: document.body.innerText.includes('unexpected error'),
     stored: JSON.parse(localStorage.getItem(${JSON.stringify(proto.MOBILE_GUARD_STORAGE_KEY)})),
   })`);
-  assert.ok(badImportUi.toast.includes("Invalid Guard state file") || badImportUi.toast.includes("裁判状态文件无效"));
+  assert.ok(badImportUi.toast.includes("Invalid Guard state file") || badImportUi.toast.includes("Guard 数据文件无效"));
   assert.equal(badImportUi.bodyHasErrorBoundary, false);
   assert.equal(badImportUi.stored.paired, true, "bad import must not replace existing paired state");
   assert.equal(badImportUi.stored.activeDeviceId, pairP.deviceId);
@@ -667,13 +728,13 @@ try {
     revision: b9Info.rev || 1,
     kdfSaltB64: b9Info.kdfSaltB64 || "AAAA",
   });
-  await scanUri(phone, b9Info.approveUri);
+  await pasteGuardLink(phone.evaluate, b9Info.approveUri);
   await waitFor(
-    () => phone.evaluate(`Boolean(document.querySelector('.ok-btn-primary.ok-btn-full'))`),
+    () => phone.evaluate(`Boolean(document.querySelector('[data-testid="guard-confirm-approval"]'))`),
     8000,
     "phone approve confirm button",
   );
-  await phone.evaluate(`document.querySelector('.ok-btn-primary.ok-btn-full').click(); true`);
+  await phone.evaluate(`document.querySelector('[data-testid="guard-confirm-approval"]').click(); true`);
   const phoneIssuedCode = await waitFor(() => readShownCode(phone), 8000, "phone APPROVE code");
   assert.equal(phoneIssuedCode, codeC1, "phone APPROVE code must match Desktop HMAC code");
 
@@ -707,7 +768,7 @@ try {
   await phone.send("Page.bringToFront");
   await phone.evaluate(`location.reload(); 'ok'`);
   await sleep(1400);
-  await scanUri(phone, resumedApproveUri);
+  await pasteGuardLink(phone.evaluate, resumedApproveUri);
   const phoneResumedCode = await waitFor(() => readShownCode(phone), 8000, "idempotent phone APPROVE code");
   assert.equal(phoneResumedCode, codeC1, "resumed APPROVE QR must idempotently re-show exact same 6-digit code");
 

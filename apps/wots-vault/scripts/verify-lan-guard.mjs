@@ -22,6 +22,7 @@
  * Optional env: CHROME_BIN=/path/to/chrome
  */
 
+import { pasteGuardLink } from "./paste-guard-link.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -241,6 +242,12 @@ try {
 
   // Step B: Simulate user clicking "Continue / Proceed" on the self-signed cert prompt.
   await send("Security.setIgnoreCertificateErrors", { ignore: true });
+  await send("Page.navigate", { url: new URL("/", guardUrl).href });
+  await sleep(2000);
+  assert.equal(
+    await evaluate(`Boolean(document.querySelector('[data-testid="guard-open-camera"]'))`),
+    true, "opening the production web root without a query should show Guard",
+  );
   await send("Page.navigate", { url: guardUrl });
   await sleep(3000);
 
@@ -251,7 +258,7 @@ try {
     locks: !!navigator.locks,
     media: !!navigator.mediaDevices?.getUserMedia,
     insecureBanner: Boolean(document.querySelector('[data-testid="mobile-insecure-context"]')),
-    hasTextarea: Boolean(document.querySelector('textarea')),
+    hasScanButton: Boolean(document.querySelector('[data-testid="guard-open-camera"]')),
     scripts: performance.getEntriesByType('resource').filter(e => e.name.includes('/assets/')).length,
   })`);
   console.log("Phone page environment on LAN HTTPS:", envCheck);
@@ -260,20 +267,11 @@ try {
   assert.equal(envCheck.locks, true, "navigator.locks must be available");
   assert.equal(envCheck.media, true, "getUserMedia must be exposed on secure context");
   assert.equal(envCheck.insecureBanner, false, "insecure context warning banner must NOT be shown");
-  assert.equal(envCheck.hasTextarea, true, "MobileGuardApp must mount from ?mode=guard");
+  assert.equal(envCheck.hasScanButton, true, "MobileGuardApp must mount from ?mode=guard");
   assert.ok(envCheck.scripts >= 2, "embedded JS and CSS bundles must be fetched over LAN HTTPS");
 
   // Step C: Scan (paste) PAIR URI -> Fetch base .woov from LAN -> digest verified -> Confirm -> 6-digit code.
-  const typed = await evaluate(`(() => {
-    const ta = document.querySelector('textarea');
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-    setter.call(ta, ${JSON.stringify(probeInfo.pairUri)});
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
-    const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Process URI') || x.textContent.includes('解析 URI'));
-    b.click();
-    return true;
-  })()`);
-  assert.ok(typed);
+  await pasteGuardLink(evaluate, probeInfo.pairUri);
 
   let fetchBtnReady = false;
   for (let i = 0; i < 40; i++) {
@@ -286,20 +284,13 @@ try {
 
   let pairConfirmEnabled = false;
   for (let i = 0; i < 40; i++) {
-    pairConfirmEnabled = await evaluate(`(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Bind PC & Show PAIR Code') || x.textContent.includes('绑定主机并显示 PAIR 码'));
-      return Boolean(b && !b.disabled);
-    })()`);
+    pairConfirmEnabled = await evaluate(`Boolean(document.querySelector('[data-testid="guard-confirm-pair"]:enabled'))`);
     if (pairConfirmEnabled) break;
     await sleep(200);
   }
   assert.ok(pairConfirmEnabled, "Fetch from PC (LAN) must verify base digest & enable PAIR confirm");
 
-  await evaluate(`(() => {
-    const b = [...document.querySelectorAll('button')].find(x => x.textContent.includes('Bind PC & Show PAIR Code') || x.textContent.includes('绑定主机并显示 PAIR 码'));
-    b.click();
-    return true;
-  })()`);
+  await evaluate(`document.querySelector('[data-testid="guard-confirm-pair"]').click()`);
 
   let shownCode = null;
   for (let i = 0; i < 40; i++) {
